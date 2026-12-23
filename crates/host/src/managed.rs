@@ -1539,17 +1539,35 @@ fn accelerated(cfg: &Definition) -> (Command, &'static str, String, String) {
     };
     #[cfg(target_os = "macos")]
     let engine = {
-        // The saved CPU model names an x86 host's. An emulated guest gets QEMU's own CPU, as in an emulated live session.
+        // Apple Arm guests use the host CPU. Emulated x86-64 guests use the same model as a TCG live preview.
         let _ = cpu;
         match cfg.architecture.resolved() {
             Architecture::Aarch64 => (tools::command(Tool::QemuAarch64), "hvf", "host".into(), cfg.cpus.to_string()),
             Architecture::X86 => (tools::command(Tool::QemuX86_64), "tcg", "qemu32".into(), smp),
-            _ => (tools::command(Tool::QemuX86_64), "tcg", "max".into(), smp),
+            _ => {
+                (tools::command(Tool::QemuX86_64), "tcg", super::emulation::x86_64_cpu(cfg.processor.model).into(), smp)
+            }
         }
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let engine = (tools::command(Tool::QemuX86_64), "kvm", cpu, smp);
     engine
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn mac_qemu_disk_selects_the_saved_cpu_model_only_for_x86_64() {
+    use boxcraft_model::{CpuModel, Processor};
+    let args = |architecture, model| {
+        let config =
+            Definition { architecture, processor: Processor { model, ..Default::default() }, ..Default::default() };
+        let (_, accel, cpu, _) = accelerated(&config);
+        (accel, cpu)
+    };
+    assert_eq!(args(Architecture::X86_64, CpuModel::Host), ("tcg", "max".into()));
+    assert_eq!(args(Architecture::X86_64, CpuModel::Baseline), ("tcg", "Nehalem-v1,+nx".into()));
+    assert_eq!(args(Architecture::X86, CpuModel::Baseline), ("tcg", "qemu32".into()));
+    assert_eq!(args(Architecture::Aarch64, CpuModel::Baseline), ("hvf", "host".into()));
 }
 
 /// The saved settings a start from a QEMU disk refuses on this host, each with the member of the definition
@@ -1710,11 +1728,11 @@ pub fn network_card(cfg: &Definition) -> (&'static str, &'static str) {
     }
 }
 
-/// Whether a QEMU disk guest on this host gets the saved CPU model and nesting, and the saved sockets. A Mac
-/// gives an Arm64 guest its own processor in one socket and an x86 guest QEMU's emulated one, see `accelerated`.
-pub fn processor_read(cfg: &Definition) -> (bool, bool) {
+/// Whether a QEMU disk guest on this host gets the saved CPU model, nesting and sockets.
+pub fn processor_read(cfg: &Definition) -> (bool, bool, bool) {
     let mac = cfg!(target_os = "macos");
-    (!mac, !(mac && cfg.architecture.resolved() == Architecture::Aarch64))
+    let arch = cfg.architecture.resolved();
+    (!mac || arch == Architecture::X86_64, !mac, !(mac && arch == Architecture::Aarch64))
 }
 
 /// A setting that a QEMU disk guest has on a Linux x86-64 host only so far. Off Linux, a start from disk is
