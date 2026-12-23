@@ -177,6 +177,9 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
         return qemu_reads(machine, runner == Runner::Linux, key);
     }
     let _ = (machine, key);
+    if key == "config.guest_reset" && runner == Runner::Native {
+        return Here::Unused;
+    }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
 }
 
@@ -310,6 +313,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Starts this machine in the background when the BoxCraft desktop opens.",
             General,
             true,
+        ),
+        row(
+            "config.guest_reset",
+            "On guest reset",
+            c.guest_reset.label().into(),
+            "Whether a QEMU disk guest restarts or powers off when it resets. Installer restarts are unchanged.",
+            General,
+            false,
         ),
         row(
             "config.keep_running_on_close",
