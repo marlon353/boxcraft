@@ -338,6 +338,8 @@ Not yet run on hardware: built for Windows x64 and Arm64 and checked by unit tes
 
 ## Cross-architecture software emulation
 
+For an x86-64 guest under software emulation, the default CPU choice uses QEMU's maximum model, not host passthrough. Choose **Baseline (Nehalem, with NX)** when the guest needs a fixed model. From the CLI, set `--cpu-model baseline` on `create` or `edit`.
+
 The default providers stay hardware accelerated. [QEMU's TCG accelerator](https://www.qemu.org/docs/master/system/introduction.html#virtualisation-accelerators) can instead emulate the CPU in software. It is slower than native virtualization, but can run a 32-bit or 64-bit x86 guest on an Arm host. It is not a fallback when a native VM fails.
 
 Use a current, trusted installation of QEMU with its x86 system emulator. Linux x86-64, Windows x64 and Apple silicon Macs need VNC support and no display front end. Homebrew's `qemu` package and QEMU for Windows have it. BoxCraft does not install or elevate QEMU.
