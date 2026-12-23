@@ -825,6 +825,9 @@ struct Options {
     /// true or false. Closing the desktop window leaves this Linux disk guest running without asking.
     #[arg(long)]
     keep_running_on_close: Option<bool>,
+    /// On a QEMU disk guest reset: restart (default) or power-off. Does not change installer restarts.
+    #[arg(long)]
+    guest_reset: Option<boxcraft_engine::GuestReset>,
     /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
     /// systems with no e1000 driver).
     #[arg(long)]
@@ -930,6 +933,7 @@ impl Options {
             autostart: self.autostart.unwrap_or(current.autostart),
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
+            guest_reset: self.guest_reset.unwrap_or(current.guest_reset),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
             guest_agent: self.guest_agent.or(current.guest_agent),
