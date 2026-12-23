@@ -173,6 +173,19 @@ mod qemu {
         "This machine is suspended. Start it to resume it, or discard its saved state, before changing it.";
     const NATIVE_SUSPEND: &str = "Suspend to disk is available for QEMU disk guests only so far. A guest of Apple's Virtualization framework or of Hyper-V can be paused or shut down.";
 
+    fn check_guided_disk(recipe: &guided::Recipe, disk_gib: u32) -> Result<(), String> {
+        if disk_gib < recipe.disk_gib { Err(recipe.requirements()) } else { Ok(()) }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn debian_arm64_refuses_eight_gib_before_guided_setup() {
+        let recipe = guided::RECIPES.iter().find(|r| r.image == "debian-arm").unwrap();
+        let refusal = check_guided_disk(recipe, 8).expect_err("8 GiB cannot fit the ARM64 partition layout");
+        assert!(refusal.contains("9 GiB disk or larger"), "{refusal}");
+        assert!(check_guided_disk(recipe, 9).is_ok());
+    }
+
     impl Manager {
         pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
             if let Some(live) = self.live_instance(id) {
@@ -820,10 +833,10 @@ mod qemu {
                 || windows_board
                 || cfg.cpus < recipe.cpus
                 || cfg.memory_mib < recipe.memory_mib
-                || cfg.disk_gib < recipe.disk_gib
             {
                 return Err(recipe.requirements());
             }
+            check_guided_disk(recipe, cfg.disk_gib)?;
             managed::preflight(cfg, true)?;
             // Only QEMU starts setup this way. Ask before anything is staged, so a refusal leaves nothing behind.
             crate::storage::new_disk(cfg, crate::EngineChoice::Qemu)
