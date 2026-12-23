@@ -20,7 +20,7 @@ fn shortfall(gib: u32, held: u64, free: u64) -> Option<String> {
     };
     ((u64::from(gib) * GIB).saturating_sub(held) > free).then(|| {
         format!(
-            "A {gib} GiB disk does not fit: the library's volume has {free_gib} free. Choose a smaller size or free up space."
+            "The library's volume has {free_gib} free. A disk grows as the guest writes, but BoxCraft checks that there is room for its full {gib} GiB capacity. Choose a smaller capacity or free up space."
         )
     })
 }
@@ -1228,6 +1228,7 @@ mod tests {
         assert_eq!(shortfall(10, 0, free), None);
         let refusal = shortfall(11, 0, free).unwrap();
         assert!(refusal.contains("11 GiB") && refusal.contains("10 GiB free"), "{refusal}");
+        assert!(refusal.contains("capacity") && refusal.contains("grows as the guest writes"), "{refusal}");
         // A disk that already holds host space asks only for the rest.
         assert_eq!(shortfall(15, 5 * GIB, free), None);
         assert!(shortfall(16, 5 * GIB, free).is_some());
