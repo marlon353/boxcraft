@@ -10,7 +10,8 @@ pub static RECIPE: Recipe = Recipe {
     arch: Architecture::Aarch64,
     cpus: 1,
     memory_mib: 1024,
-    disk_gib: 8,
+    // The ARM64 UEFI atomic layout rejected 8 GiB and partitioned 9 GiB.
+    disk_gib: 9,
     kernel: "/install.a64/vmlinuz",
     initrd: "/install.a64/initrd.gz",
     // Without `acpi=nospcr` the kernel takes the serial port QEMU's firmware tables name as its console,
