@@ -92,6 +92,10 @@ QEMU is always started with `-display none`. A live guest started by `boxcraft-c
 
 On Windows the desktop console sends the pointer to Hyper-V's synthetic mouse: absolute position, left, middle and right buttons pressed and released separately so drags work, and one wheel step per notch. Frames and input share one loop, so only the latest position before a click, key or frame is sent. A guest that has not loaded a Hyper-V mouse driver has no pointer. That covers boot menus, FreeDOS and older systems in a Generation 1 VM. The first click there says "No pointer" in the status line, and the keyboard still works.
 
+### Connect to a guest serial socket
+
+`boxcraft-cli serial-socket UUID` prints the private serial socket and whether it is listening. On macOS, if `socket` is too long for a Unix socket client, the command also prints `socket_relative.directory` and `socket_relative.path`. While the guest is listening, change into that directory (quote the directory if it contains spaces) and connect with `nc -U serial`, using the relative path. This is the same socket and only one client can connect at a time.
+
 ## Remote display
 
 On Linux, and on an Apple silicon Mac for a disk QEMU runs, **Machine → Remote display…** lets another VNC client see and control a disk guest while it runs. It is off for every machine until you turn it on. On a Mac the menu item is unavailable for a disk run by Apple's Virtualization framework, and Settings → Display says why. It is not shown on Windows.
