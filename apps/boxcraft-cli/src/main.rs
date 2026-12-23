@@ -38,7 +38,7 @@ enum Snapshot {
 }
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(version, about = "Manage BoxCraft definitions and inspect the host")]
@@ -339,7 +339,7 @@ enum Command {
     /// The guest chooses this text. It can contain secrets.
     SerialLog { id: MachineId },
     /// Print the private Unix socket of a disk guest's serial port (Linux x86-64 or a QEMU disk on an Apple silicon Mac, serial set to socket).
-    /// Connect a local tool to it while the guest runs. One client at a time.
+    /// On macOS, a long path also gets a directory and relative path for local tools. One client at a time.
     SerialSocket { id: MachineId },
     /// Read CPU count, memory, disk I/O counters and device presence for the current boot.
     Activity { id: MachineId },
@@ -987,6 +987,46 @@ fn imported(manager: &Manager, id: MachineId, tpm_left_out: bool) -> Result<Valu
     Ok(json!({ "id": id, "machine": machine, "not_carried": notes }))
 }
 
+fn serial_socket_response(id: MachineId, socket: &Path, listening: bool, macos: bool) -> Value {
+    let mut response = json!({"id":id,"listening":listening,"socket":socket});
+    // macOS sockaddr_un.sun_path has 104 bytes including the terminating NUL.
+    if macos
+        && socket.as_os_str().as_encoded_bytes().len() > 103
+        && let (Some(directory), Some(name)) = (socket.parent(), socket.file_name())
+    {
+        response["socket_relative"] = json!({"directory":directory,"path":Path::new(name)});
+        response["hint"] = json!(
+            "The absolute path is too long for a Unix socket on macOS. In socket_relative.directory, connect to socket_relative.path with a local tool such as nc -U serial."
+        );
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {
+        let id = "6ca08a5b-259c-46ff-b9a6-5d1b95406f33".parse().unwrap();
+        let fits_dir = format!("/{}", "a".repeat(95));
+        let long_dir = format!("/{}é", "a".repeat(94));
+        let fits = Path::new(&fits_dir).join("serial");
+        let long = Path::new(&long_dir).join("serial");
+        assert!(serial_socket_response(id, &fits, true, true).get("socket_relative").is_none());
+        assert!(serial_socket_response(id, &long, true, false).get("socket_relative").is_none());
+
+        let answer = serial_socket_response(id, &long, true, true);
+        assert_eq!(answer["socket"], json!(long));
+        assert_eq!(answer["listening"], true);
+        let relative = &answer["socket_relative"];
+        let directory = Path::new(relative["directory"].as_str().unwrap());
+        let name = Path::new(relative["path"].as_str().unwrap());
+        assert!(name.is_relative());
+        assert_eq!(directory.join(name), long);
+    }
+}
+
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     // Read only: nothing is created. What is wrong with the file goes to stderr, as every diagnostic does.
     let (preferred, notes, _) = boxcraft_engine::PreferenceStore::read();
@@ -1393,7 +1433,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let manager = open()?;
             let socket = manager.serial_socket(id)?;
             // QEMU leaves the socket file behind when it stops.
-            json!({"id":id,"listening":manager.is_running(id) && socket.exists(),"socket":socket})
+            serial_socket_response(id, &socket, manager.is_running(id) && socket.exists(), cfg!(target_os = "macos"))
         }
         Command::Autostart => {
             let (mut started, mut failed) = (Vec::new(), Vec::new());
