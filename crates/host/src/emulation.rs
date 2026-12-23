@@ -2,7 +2,7 @@
 
 use crate::LiveSession;
 use boxcraft_model::tools::{self, Tool};
-use boxcraft_model::{Architecture, Definition, Firmware};
+use boxcraft_model::{Architecture, CpuModel, Definition, Firmware};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -85,6 +85,14 @@ pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, St
     Ok(session)
 }
 
+/// Host passthrough is not available to TCG. The default remains QEMU's maximum CPU.
+pub(crate) fn x86_64_cpu(model: CpuModel) -> &'static str {
+    match model {
+        CpuModel::Host => "max",
+        CpuModel::Baseline => "Nehalem-v1,+nx",
+    }
+}
+
 /// The checked command. `headless` leaves the display to the caller's private sockets.
 pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bool) -> Result<Command, String> {
     config.validate().map_err(|error| error.to_string())?;
@@ -97,11 +105,12 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
         ));
     }
     crate::no_secure_boot(config)?;
+    let x86_64_cpu = x86_64_cpu(config.processor.model);
     let (machine, cpu) = match (config.architecture.resolved(), config.firmware) {
         (Architecture::X86, Firmware::Auto | Firmware::Bios) => ("pc", "qemu32"),
-        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", "max"),
+        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", x86_64_cpu),
         // The firmware files come from the same lookup as KVM guests. Windows has no such lookup yet.
-        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", "max"),
+        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", x86_64_cpu),
         // Not emulation: Apple's hypervisor runs the guest's CPU, QEMU supplies the devices.
         (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi)
             if cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
@@ -323,6 +332,30 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(boot_emulated(&config, &iso, &qemu).is_err_and(|e| e.contains("BoxCraft's console")));
         }
+    }
+
+    #[test]
+    fn x86_64_software_emulation_honors_the_baseline_cpu_model() {
+        use boxcraft_model::{CpuModel, Processor};
+        let home = tempfile::tempdir().unwrap();
+        let (iso, qemu) = (home.path().join("test.iso"), home.path().join("qemu"));
+        std::fs::write(&iso, "").unwrap();
+        std::fs::write(&qemu, "").unwrap();
+        let cpu = |architecture, model| {
+            let config = Definition {
+                name: "Test".into(),
+                architecture,
+                memory_mib: 512,
+                processor: Processor { model, ..Default::default() },
+                ..Default::default()
+            };
+            let cmd = prepare(&config, &iso, &qemu, true).unwrap();
+            let args: Vec<_> = cmd.get_args().collect();
+            args.windows(2).find(|pair| pair[0] == "-cpu").unwrap()[1].to_string_lossy().into_owned()
+        };
+        assert_eq!(cpu(Architecture::X86_64, CpuModel::Host), "max");
+        assert_eq!(cpu(Architecture::X86_64, CpuModel::Baseline), "Nehalem-v1,+nx");
+        assert_eq!(cpu(Architecture::X86, CpuModel::Baseline), "qemu32");
     }
 
     #[test]
