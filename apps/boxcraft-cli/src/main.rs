@@ -743,7 +743,7 @@ struct Options {
     /// Sockets the virtual CPUs are split across evenly, for QEMU guests on Linux. 1 is the default.
     #[arg(long)]
     sockets: Option<u16>,
-    /// CPU model for QEMU guests on Linux: host (passthrough, the default) or baseline (Nehalem).
+    /// CPU model for QEMU: host (default) or baseline (Nehalem). Under x86-64 emulation, host means QEMU's maximum.
     #[arg(long)]
     cpu_model: Option<boxcraft_engine::CpuModel>,
     /// true or false. Expose or hide the host's virtualization extension in a QEMU guest on Linux.
