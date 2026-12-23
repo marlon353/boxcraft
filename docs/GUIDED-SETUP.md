@@ -139,7 +139,7 @@ On an Apple silicon Mac with Homebrew's QEMU (`brew install qemu xorriso`), guid
 
 | Recipe | Catalog image | Minimum | Answers |
 | --- | --- | --- | --- |
-| Debian 13.8 arm64 netinst | `debian-arm` | 1 CPU, 1024 MiB, 8 GiB | The [Debian](#install-debian-unattended) preseed in the initrd |
+| Debian 13.8 arm64 netinst | `debian-arm` | 1 CPU, 1024 MiB, 9 GiB | The [Debian](#install-debian-unattended) preseed in the initrd |
 | Ubuntu Server 24.04.5 arm64 | `ubuntu-server-arm` | 2 CPUs, 2048 MiB, 12 GiB | The [Ubuntu Server](#install-ubuntu-server-unattended) seed disc |
 | Ubuntu Server 26.04.1 arm64 | `ubuntu-server-2604-arm` | 2 CPUs, 2048 MiB, 12 GiB | The same |
 | Ubuntu Desktop 26.04.1 arm64 | `ubuntu-2604-arm` | 2 CPUs, 4096 MiB, 20 GiB | The [Ubuntu Desktop](#install-ubuntu-desktop-unattended) seed disc |
