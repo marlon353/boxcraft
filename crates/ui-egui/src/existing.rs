@@ -71,9 +71,10 @@ pub(super) fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
 pub(super) fn dialog() -> FileDialog {
     FileDialog::open()
         .title("Add an existing machine or disk")
-        .filter("Machines and disks", &["vbox", "vmx", "vdi", "vhd", "vmdk"])
+        .filter("Machines and disks", &["vbox", "vmx", "img", "raw", "vdi", "vhd", "vmdk"])
         .filter("VirtualBox machine (.vbox)", &["vbox"])
         .filter("VMware machine (.vmx)", &["vmx"])
+        .filter("Raw disk (.img, .raw)", &["img", "raw"])
         .filter("Virtual disk (.vdi, .vhd, .vmdk)", &["vdi", "vhd", "vmdk"])
 }
 
@@ -131,6 +132,9 @@ impl Review {
                 });
                 Text::new(value.to_owned()).show(ui);
             });
+        }
+        if !machine && !self.found.disk_bytes.is_multiple_of(1 << 30) {
+            caption(ui, "The managed disk capacity rounds up to a whole GiB.");
         }
         for bytes in &self.found.data_disk_bytes {
             ui.horizontal(|ui| {
