@@ -827,7 +827,7 @@ mod platform {
         file.read_exact(&mut magic)?;
         file.seek(IoSeekFrom::Current(-4))?;
         if &magic == b"QFI\xfb" || &magic == b"KDMV" {
-            return Err(Error::Appliance("The appliance declares raw media, but the disk appears to be a container"));
+            return Err(Error::Appliance("The source is declared raw, but the disk appears to be a container"));
         }
         Ok(())
     }
@@ -910,9 +910,29 @@ mod platform {
         read_standalone(path, source_file(path)?)
     }
 
-    fn read_standalone(path: &Path, file: File) -> Result<RawAppliance, Error> {
+    fn read_standalone(path: &Path, mut file: File) -> Result<RawAppliance, Error> {
         let source_stamp = stamp(&file)?;
         let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+        // A standalone raw file records no configuration and needs no decoder. Only the existing
+        // raw copy path can give its bytes to qemu-img, always with an explicit input format.
+        if extension.eq_ignore_ascii_case("img") || extension.eq_ignore_ascii_case("raw") {
+            let bytes = source_stamp.length;
+            if bytes == 0 || bytes > raw::MAX_DISK || !bytes.is_multiple_of(512) {
+                return Err(Error::Appliance("Choose a non-empty, sector-aligned raw disk up to 128 GiB"));
+            }
+            reject_structured_media(&mut file)?;
+            if source_stamp != stamp(&file)? {
+                return Err(Error::Disk("Source disk changed during import; no machine was registered".into()));
+            }
+            return Ok(RawAppliance {
+                name: "Imported raw disk".into(),
+                bytes,
+                declared: Default::default(),
+                file,
+                decoder: None,
+                source_stamp,
+            });
+        }
         let (bytes, decoder): (u64, Box<dyn Read + Send>) = if extension.eq_ignore_ascii_case("vdi") {
             let decoder = crate::appliance::vdi::Decoder::open(file.try_clone()?, source_stamp.length)?;
             (decoder.virtual_size(), Box::new(decoder))
@@ -922,7 +942,7 @@ mod platform {
             let decoder = crate::appliance::vmdk::Decoder::open_standalone(file.try_clone()?, source_stamp.length)?;
             (decoder.virtual_size(), Box::new(decoder))
         } else {
-            return Err(Error::Appliance("Choose a standalone .vdi, .vhd or sparse .vmdk disk"));
+            return Err(Error::Appliance("Choose a standalone .img, .raw, .vdi, .vhd or sparse .vmdk disk"));
         };
         if source_stamp != stamp(&file)? {
             return Err(Error::Disk("Source disk changed during import; no machine was registered".into()));
