@@ -1725,8 +1725,15 @@ impl Editor {
         // Only QEMU reads the processor settings. Hyper-V and Apple guests get the count alone.
         if super::PERSISTENT_HOST {
             self.processor(ui);
+        } else if super::APPLE_MANAGED_HOST && self.architecture.resolved() == Architecture::X86_64 {
+            self.cpu_model(ui, true);
         }
         checked_field(ui, "Memory (MiB)", &mut self.memory, "MiB", &mut self.problem, Field::Memory);
+    }
+
+    fn cpu_model(&mut self, ui: &mut Ui, emulated: bool) {
+        let label = if emulated { CpuModel::emulated_label } else { CpuModel::label };
+        choices(ui, "CPU model", &mut self.processor.model, CpuModel::ALL, label);
     }
 
     fn processor(&mut self, ui: &mut Ui) {
@@ -1736,7 +1743,7 @@ impl Editor {
             _ => "The sockets must divide the virtual CPUs evenly".into(),
         };
         readout(ui, "Cores per socket", &cores);
-        choices(ui, "CPU model", &mut self.processor.model, CpuModel::ALL, CpuModel::label);
+        self.cpu_model(ui, false);
         let host = &*super::NESTED;
         ui.horizontal_wrapped(|ui| {
             field_label(ui, "Nested virtualization");
