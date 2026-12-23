@@ -159,9 +159,10 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
             (false, false) => Here::Unused,
         };
     }
-    let (model, sockets) = processor_read(c);
+    let (model, nested, sockets) = processor_read(c);
     let unused = match key {
-        "config.processor.model" | "config.processor.nested" => !model,
+        "config.processor.model" => !model,
+        "config.processor.nested" => !nested,
         "config.processor.sockets" => !sockets,
         // The desktop starts marked machines, and checks free memory before a start, on Linux only.
         "config.autostart" | "config.overcommit" => true,
@@ -230,6 +231,8 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
         linux_only,
         here: reads(machine, runner, key, linux_only),
     };
+    let emulated_x86 =
+        runner == Runner::Qemu && crate::emulates(c) && c.architecture.resolved() == crate::Architecture::X86_64;
     let sockets = match c.cpus.checked_div(c.processor.sockets) {
         Some(cores) if c.processor.sockets > 1 => format!("{}, with {cores} cores each", c.processor.sockets),
         _ => c.processor.sockets.to_string(),
@@ -368,10 +371,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
         row(
             "config.processor.model",
             "CPU model",
-            c.processor.model.label().into(),
-            "Host passthrough shows the guest this computer's processor. Baseline is a fixed older Intel model.",
+            if emulated_x86 { c.processor.model.emulated_label() } else { c.processor.model.label() }.into(),
+            if emulated_x86 {
+                "Emulator maximum uses the features QEMU provides. Baseline uses a fixed Nehalem CPU with NX."
+            } else {
+                "Host passthrough shows the guest this computer's processor. Baseline is a fixed older Intel model."
+            },
             System,
-            true,
+            !emulated_x86,
         ),
         row(
             "config.processor.nested",
@@ -718,6 +725,20 @@ mod tests {
             assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn mac_qemu_explains_the_emulated_x86_64_cpu_model_and_not_nesting() {
+        let config = machine(json!({"architecture":"x86_64", "processor":{"model":"baseline"}}));
+        let settings = describe_for(&config, Runner::Qemu);
+        let model = settings.iter().find(|setting| setting.key == "config.processor.model").unwrap();
+        assert_eq!(
+            (model.here, model.linux_only, model.value.as_str()),
+            (Here::Used, false, "Baseline (Nehalem, with NX)")
+        );
+        let nested = settings.iter().find(|setting| setting.key == "config.processor.nested").unwrap();
+        assert_eq!(nested.here, Here::Unused);
     }
 
     #[test]
