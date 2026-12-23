@@ -1,8 +1,8 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware, Machine,
-    MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan, Status,
-    agent_by_default, describe, live_compatibility,
+    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware,
+    GuestReset, Machine, MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan,
+    Status, agent_by_default, describe, live_compatibility,
 };
 use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
@@ -343,6 +343,7 @@ pub struct Editor {
     autostart: bool,
     clock: Clock,
     keep_running_on_close: bool,
+    guest_reset: GuestReset,
     network_card: NetworkCard,
     disk_controller: DiskController,
     /// None follows the guest label, as the saved definition does.
@@ -469,6 +470,7 @@ impl Editor {
             gpu_partition: config.gpu_partition,
             gpu_report: super::HYPERV_MANAGED_HOST.then(boxcraft_engine::gpu_partition::host_report),
             keep_running_on_close: config.keep_running_on_close,
+            guest_reset: config.guest_reset,
         }
     }
 
@@ -659,6 +661,7 @@ impl Editor {
             autostart: self.autostart,
             clock: self.clock,
             keep_running_on_close: self.keep_running_on_close,
+            guest_reset: self.guest_reset,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
             // A choice that matches the label's default is not saved, so it follows a later change of label.
@@ -1063,6 +1066,15 @@ impl Editor {
         ui.add_enabled_ui(editable, |ui| self.clipboard_section(ui));
         ui.add_space(14.);
         super::section(ui, "Starting and closing");
+        if self.runs_on_qemu || super::PERSISTENT_HOST {
+            ui.add_enabled_ui(editable, |ui| {
+                choices(ui, "On guest reset", &mut self.guest_reset, GuestReset::ALL, GuestReset::label);
+                caption(
+                    ui,
+                    "Power off ends a QEMU disk session when the guest resets. Installer restarts are unchanged.",
+                );
+            });
+        }
         // A QEMU disk guest on Linux and on a Mac, and a Hyper-V disk guest on Windows, keeps running without its
         // window. Only Linux starts with BoxCraft.
         let keeps = super::PERSISTENT_HOST
