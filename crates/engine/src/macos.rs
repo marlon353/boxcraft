@@ -107,15 +107,20 @@ fn macos_shortfall(disk_gib: Option<u32>, library_free: u64, download: Option<Do
     let needed = working.max(disk).saturating_add(image);
     if needed > library_free {
         let room = match disk_gib {
-            Some(size) if disk > working => format!("the new {size} GiB disk, which grows to that size"),
+            Some(size) if disk > working => format!("the new disk's full {size} GiB capacity"),
             _ => format!("{} of working space for Apple's installer", gib(working)),
         };
         let parts = match image {
             0 => room,
             bytes => format!("the {} download and {room}", gib(bytes)),
         };
+        let capacity_note = if disk > working {
+            " The disk grows as the guest writes, but BoxCraft checks that there is room for its full capacity."
+        } else {
+            ""
+        };
         return Some(format!(
-            "macOS does not fit: installing it needs {} free on the library's volume for {parts}, and it has {}. Free up space first.",
+            "macOS does not fit: installing it needs {} free on the library's volume for {parts}, and it has {}.{capacity_note} Free up space first.",
             gib(needed),
             gib(library_free)
         ));
@@ -409,6 +414,7 @@ mod tests {
         assert!(free > image + GIB, "the download alone fits");
         let refusal = macos_shortfall(Some(MACOS_DISK_GIB), free, shared(free)).expect("refused");
         assert!(refusal.contains("49.0 GiB") && refusal.contains("library's volume"), "{refusal}");
+        assert!(refusal.contains("capacity") && refusal.contains("grows as the guest writes"), "{refusal}");
         // The same download kept on another volume leaves the library its space.
         let elsewhere = Some(Download { bytes: image, free: 40 * GIB, shared: false });
         assert!(macos_shortfall(Some(40), free, elsewhere).is_none());
