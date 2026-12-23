@@ -145,6 +145,14 @@ fn is_one(value: &u16) -> bool {
 }
 
 impl CpuModel {
+    /// What the same saved choice means to an x86-64 software emulator.
+    pub fn emulated_label(self) -> &'static str {
+        match self {
+            Self::Host => "Emulator maximum",
+            Self::Baseline => "Baseline (Nehalem, with NX)",
+        }
+    }
+
     fn is_host(&self) -> bool {
         *self == Self::Host
     }
