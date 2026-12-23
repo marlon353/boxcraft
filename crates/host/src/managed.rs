@@ -2032,6 +2032,13 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             cmd.arg("-virtfs").arg(virtfs(share, index)?);
         }
     }
+    // Guided setup decides for itself whether an installer needs to reboot.
+    if !plan.setup.as_ref().map_or_else(
+        || plan.installer || cfg.guest_reset == boxcraft_model::GuestReset::Restart,
+        |setup| setup.restarts,
+    ) {
+        cmd.arg("-no-reboot");
+    }
     if let Some(setup) = &plan.setup {
         if let Some(seed) = setup.seed {
             // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
@@ -2052,9 +2059,6 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         cmd.args(["-serial", "file:install.log"]);
         if let (Some(kernel), Some(initrd)) = (setup.kernel, setup.initrd) {
             cmd.arg("-kernel").arg(kernel).arg("-initrd").arg(initrd).args(["-append", setup.append]);
-        }
-        if !setup.restarts {
-            cmd.arg("-no-reboot");
         }
     } else if !plan.devices.is_empty() {
         plan.devices.validate(&crate::devices())?;
@@ -3079,6 +3083,53 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
     // The marker file is the only serial port of an install, whatever the machine's own setting.
     assert!(!has(&disc, "serial0") && !has(&direct, "serial0"));
+}
+
+#[test]
+fn ordinary_qemu_disk_boot_can_power_off_on_guest_reset() {
+    use boxcraft_model::GuestReset;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    std::fs::write(&image, "").unwrap();
+    let configuration = Definition { architecture: Architecture::X86_64, ..Default::default() };
+    let disk_boot = |guest_reset, installer, setup| {
+        let config = Definition { guest_reset, ..configuration.clone() };
+        preview(&Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: None,
+            installer,
+            disc_prompt: false,
+            floppy: None,
+            setup,
+        })
+        .unwrap()
+        .iter()
+        .any(|arg| arg == "-no-reboot")
+    };
+    let setup = |restarts| Setup {
+        kernel: None,
+        initrd: None,
+        restarts,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
+    assert!(!disk_boot(GuestReset::Restart, false, None));
+    assert!(disk_boot(GuestReset::Shutdown, false, None));
+    assert!(!disk_boot(GuestReset::Shutdown, true, None));
+    assert!(!disk_boot(GuestReset::Shutdown, true, Some(setup(true))));
+    assert!(disk_boot(GuestReset::Restart, true, Some(setup(false))));
 }
 
 #[test]
