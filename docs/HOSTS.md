@@ -193,6 +193,8 @@ In the desktop, the review page of a new disk (**Create diskâ€¦**, **Install OSâ
 
 From the CLI, `boxcraft-cli disk MACHINE_ID --engine auto|qemu|native` does the same. `auto` is the default and what the command did before: QEMU where it can run the machine, else the host's own engine. `qemu` and `native` name one engine, and a named engine that cannot run the machine is refused with the reason and nothing is created. `native` is Apple Virtualization on a Mac and Hyper-V on Windows, and Linux, which has QEMU alone, refuses it. The answer names the disk's `engine`. The MCP `allocate_disk` tool takes the same `engine` argument. `install` has no such option, because guided setup runs on QEMU only.
 
+For a QEMU disk guest with its serial port set to Socket, `serial-socket UUID` returns a [directory and relative name](CONSOLE.md#connect-to-a-guest-serial-socket) when the absolute path is too long for a macOS Unix socket client.
+
 What differs between the two engines on a Mac:
 
 | | QEMU disk | Apple Virtualization disk |
@@ -351,7 +353,7 @@ boxcraft-cli --library ./scratch.json live MACHINE_ID ./FD14LIVE.iso --emulate-w
 
 Use the UUID printed by `create`. A preview never adds a writable disk, a guest NIC, device passthrough or a network-reachable display. On Linux x86-64, Windows x64 and Apple silicon Macs a CLI preview runs with no window: QEMU gets `-display none` and serves its display and control only on private Unix sockets in the machine's session folder. Use `capture`, `send-key` and `power` with the machine's ID. On Linux, open the same library in the desktop and choose **Reconnect** to use it in the embedded console. The Mac desktop does not reconnect to a CLI preview yet: start it from the desktop instead. Windows keeps the session in a [private folder](#windows) as for a live ISO. Intel Macs and other Linux hosts refuse it until BoxCraft can draw it there.
 
-A Mac's Unix socket paths hold at most 103 bytes, and a library in its default place under `~/Library/Application Support` makes longer ones. QEMU creates its sockets by short names inside the session folder. When the full path is too long, BoxCraft connects through a link in a new private folder in the user's temporary directory, made for that one connection and removed after it. For a guest serial socket, `serial-socket UUID` instead gives the CLI user a [directory and relative name](CONSOLE.md#connect-to-a-guest-serial-socket) to use with a local tool. Arm guests under QEMU, 32-bit UEFI, Secure Boot, Windows 11 Setup and persistent disks are not supported under emulation. Use only trusted media: running a guest is not a way to make an untrusted image safe.
+A Mac's Unix socket paths hold at most 103 bytes, and a library in its default place under `~/Library/Application Support` makes longer ones. QEMU creates its sockets by short names inside the session folder. When the full path is too long, BoxCraft connects through a link in a new private folder in the user's temporary directory, made for that one connection and removed after it. Arm guests under QEMU, 32-bit UEFI, Secure Boot, Windows 11 Setup and persistent disks are not supported under emulation. Use only trusted media: running a guest is not a way to make an untrusted image safe.
 
 ## Windows 11 as a guest
 
