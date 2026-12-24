@@ -873,6 +873,10 @@ struct Options {
     /// Arm64 guests have VirtIO block, or NVMe for Windows, whatever is saved.
     #[arg(long)]
     disk_controller: Option<boxcraft_engine::DiskController>,
+    /// The QEMU system disk serial, up to 20 ASCII letters, digits, dots, underscores or hyphens.
+    /// An empty value restores the controller default.
+    #[arg(long)]
+    disk_serial: Option<String>,
     /// true or false. Give a QEMU disk guest a VirtIO random number generator fed from the host's /dev/urandom,
     /// at PCI slot 4. On for a new machine; a machine saved before it existed has it off. A guest without the
     /// driver ignores it.
@@ -980,6 +984,7 @@ impl Options {
             boot_menu: self.boot_menu.unwrap_or(current.boot_menu),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
+            disk_serial: self.disk_serial.unwrap_or(current.disk_serial),
             guest_agent: self.guest_agent.or(current.guest_agent),
             rng: self.rng.unwrap_or(current.rng),
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
