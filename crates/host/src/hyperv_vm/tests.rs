@@ -185,7 +185,7 @@ fn power_requests_map_to_hyper_v_states_and_a_guest_without_shutdown_keeps_runni
 fn console() -> (mpsc::SyncSender<Control>, Receiver<Control>, Link, mpsc::Receiver<Notice>) {
     let (tx, rx) = mpsc::sync_channel(256);
     let (notices, events) = mpsc::channel();
-    (tx, rx, Link { frame: Default::default(), notices, paste: Default::default() }, events)
+    (tx, rx, Link { frame: Default::default(), notices }, events)
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn the_console_draws_types_and_sends_only_the_last_move_before_a_click() {
     let frame = link.frame.lock().unwrap().take().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
     assert_eq!(frame.pixels[..4], [255, 0, 0, 255]);
-    assert!(matches!(events.try_recv(), Ok(Notice::Running)));
+    assert!(matches!(events.try_recv(), Ok(Notice::Running { .. })));
 }
 
 #[test]
@@ -266,7 +266,8 @@ fn without_the_guests_mouse_driver_the_pointer_is_dropped_with_one_warning() {
         }
     });
     assert!(!hyper_v.methods().iter().any(|m| m.starts_with("Set")));
-    let warnings = events.try_iter().filter(|n| matches!(n, Notice::Message(m) if m == NO_POINTER)).count();
+    let warnings =
+        events.try_iter().filter(|n| matches!(n, Notice::Message { text: m, .. } if m == NO_POINTER)).count();
     assert_eq!(warnings, 1);
 }
 
@@ -331,9 +332,9 @@ fn the_cable_and_a_file_copy_change_only_this_guests_settings() {
     ));
     hyper_v.objects.push(object("Msvm_GuestFileService", "copier", &[("SystemName", text(OURS))]));
     let vm = ours(&hyper_v);
-    let (_tx, _rx, link, _events) = console();
+    let (_tx, _rx, _link, _events) = console();
     assert_eq!(
-        act(&hyper_v, &vm, Control::Link(false), &link).unwrap(),
+        act(&hyper_v, &vm, Control::Link(false)).unwrap(),
         Done::On(Some(Said::Message("Network disconnected".into())))
     );
     let Some(Value::List(changed)) = hyper_v.arg("ModifyResourceSettings", "ResourceSettings").pop() else { panic!() };
@@ -343,15 +344,21 @@ fn the_cable_and_a_file_copy_change_only_this_guests_settings() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, b"12345").unwrap();
-    *link.paste.lock().unwrap() = Some(format!("copy\t{}\tC:\\Users\\me", file.display()));
-    let Done::On(Some(Said::Message(sent))) = act(&hyper_v, &vm, Control::SendFile, &link).unwrap() else { panic!() };
+    let send = Control::SendFile { source: file.display().to_string(), folder: r"C:\Users\me".into() };
+    let Done::On(Some(Said::Message(sent))) = act(&hyper_v, &vm, send).unwrap() else { panic!() };
     assert!(sent.starts_with("Sent 5 bytes"), "{sent}");
     let Some(Value::List(copied)) = hyper_v.arg("CopyFilesToGuest", "CopyFileToGuestSettings").pop() else { panic!() };
     let [Value::Text(setting)] = copied.as_slice() else { panic!() };
     assert!(setting.contains(r#"NAME="OverwriteExisting" TYPE="boolean"><VALUE>FALSE<"#), "{setting}");
     assert_eq!(hyper_v.methods().iter().filter(|m| *m == "ModifyResourceSettings").count(), 2);
-    // Nothing queued: nothing is sent.
-    assert_eq!(act(&hyper_v, &vm, Control::SendFile, &link).unwrap(), Done::On(None));
+    // No clipboard channel here: a paste sends nothing, copies no file
+    // and is refused with its reason, as a copy of a file that is gone
+    // is, instead of either being dropped after the console said it
+    // was on its way.
+    let paste = Control::Paste(crate::Paste::manual("text".into()));
+    assert!(act(&hyper_v, &vm, paste).unwrap_err().contains("no clipboard channel"));
+    let gone = Control::SendFile { source: "/no/such/file".into(), folder: r"C:\Users\me".into() };
+    assert!(act(&hyper_v, &vm, gone).unwrap_err().contains("Cannot read"));
 }
 
 #[test]
@@ -391,7 +398,7 @@ fn the_console_follows_a_pause_made_elsewhere_and_passes_on_the_guests_report() 
         tx.borrow_mut().take();
     });
     let said: Vec<_> = events.try_iter().collect();
-    assert!(matches!(said[..], [Notice::Running, Notice::Paused, Notice::Guest(_)]), "{said:?}");
+    assert!(matches!(said[..], [Notice::Running { .. }, Notice::Paused, Notice::Guest(_)]), "{said:?}");
     let Notice::Guest(guest) = &said[2] else { unreachable!() };
     assert_eq!((guest.os.as_str(), guest.addresses.as_slice()), ("Alpine Linux", &["10.0.0.5".to_owned()][..]));
     // Paused: no picture is taken.

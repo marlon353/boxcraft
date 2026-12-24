@@ -1047,17 +1047,57 @@ mod platform {
         publish(path, previous, next, id, Source::Clone(source), Vec::new())
     }
 
+    /// Only ordinary, clean standalone images are eligible for a physical
+    /// reflink. Use conversion if any snapshot, encryption or optional QCOW2
+    /// feature could carry state that the ordinary clone discards.
+    fn try_fast_clone(parent: &Path, image: &Path, source: &DiskLease) -> Result<bool, Error> {
+        if source.encrypted || !source.snapshots.is_empty() {
+            return Ok(false);
+        }
+        let mut file = private_file(&source.image)?;
+        if stamp(&file)? != source.stamp {
+            return Err(Error::Disk("Disk changed before clone preparation. Reload and retry.".into()));
+        }
+        let mut header = [0; 104];
+        file.read_exact(&mut header)?;
+        if !plain_clone_header(&header) {
+            return Ok(false);
+        }
+        // The same conservative reserve used for staging snapshot edits.
+        free_space(parent, GIB)?;
+        let dir = image.parent().ok_or_else(|| Error::Disk("Missing clone staging directory".into()))?;
+        let Some(stage) = os::try_reflink_stage(dir, &file)? else {
+            return Ok(false);
+        };
+        stage.persist_noclobber(image).map_err(|e| e.error)?;
+        command(&["check", "-q", "-f", "qcow2"], image)?;
+        Ok(true)
+    }
+
+    // QCOW2 v3 header: no backing/data file, encryption, snapshots or
+    // incompatible/compatible/autoclear features (e.g. persistent bitmaps).
+    // https://www.qemu.org/docs/master/interop/qcow2.html
+    fn plain_clone_header(header: &[u8; 104]) -> bool {
+        &header[..8] == b"QFI\xfb\x00\x00\x00\x03"
+            && header[8..20] == [0; 12]
+            && header[32..36] == [0; 4]
+            && header[60..72] == [0; 12]
+            && header[72..96] == [0; 24]
+    }
+
     fn make_image(parent: &Path, image: &Path, disk: &Disk, source: &mut Source<'_>) -> Result<(), Error> {
         let mut cmd = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg);
         if let Source::Clone(source) = source {
-            let size: serde_json::Value = serde_json::from_slice(&command(
-                &["measure", "--output=json", "-f", "qcow2", "-O", "qcow2"],
-                &source.image,
-            )?)?;
-            let required =
-                size["required"].as_u64().ok_or_else(|| Error::Disk("Cannot measure the source disk".into()))?;
-            free_space(parent, required.saturating_add(GIB))?;
-            run(cmd.args(["convert", "-f", "qcow2", "-O", "qcow2"]).arg(&source.image).arg(image))?;
+            if !try_fast_clone(parent, image, source)? {
+                let size: serde_json::Value = serde_json::from_slice(&command(
+                    &["measure", "--output=json", "-f", "qcow2", "-O", "qcow2"],
+                    &source.image,
+                )?)?;
+                let required =
+                    size["required"].as_u64().ok_or_else(|| Error::Disk("Cannot measure the source disk".into()))?;
+                free_space(parent, required.saturating_add(GIB))?;
+                run(cmd.args(["convert", "-f", "qcow2", "-O", "qcow2"]).arg(&source.image).arg(image))?;
+            }
             // Check actual guest-visible sectors, not allocation or host metadata.
             run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
                 .args(["compare", "-q", "-f", "qcow2", "-F", "qcow2"])
@@ -1764,10 +1804,7 @@ mod platform {
         if stamp(&src)? != lease.stamp {
             return Err(Error::Disk("Disk changed before snapshot preparation. Reload and retry.".into()));
         }
-        let stage = tempfile::Builder::new().prefix("snapshot-").tempfile_in(&lease.dir)?;
-        os::copy_image(&lease.dir, &src, stage.as_file())?;
-        stage.as_file().sync_all()?;
-        Ok(stage.into_temp_path())
+        os::stage_image(&lease.dir, &src)
     }
 
     pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) -> Result<(), Error> {
@@ -2157,6 +2194,83 @@ mod platform {
             refused("display");
         }
 
+        #[test]
+        fn reflink_clone_only_accepts_plain_standalone_qcow2_headers() {
+            let mut header = [0; 104];
+            header[..8].copy_from_slice(b"QFI\xfb\x00\x00\x00\x03");
+            assert!(super::plain_clone_header(&header));
+            for offset in [8, 19, 35, 63, 71, 79, 87, 95] {
+                header[offset] = 1;
+                assert!(!super::plain_clone_header(&header), "feature byte {offset}");
+                header[offset] = 0;
+            }
+        }
+
+        #[test]
+        fn reflink_clone_does_not_copy_snapshot_history_or_modify_the_source() {
+            use super::{SnapshotAction, allocate, command, inspect, lease, try_fast_clone};
+            // This is a disk-tool test, not a hardware virtualization test.
+            // Linux CI and coverage install qemu-utils; on a contributor's
+            // machine without qemu-img explicitly report the unavailable fixture.
+            if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+                eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+                return;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("lab.json");
+            let (before, after, id) = super::super::tests::fixture(&path);
+            allocate(&path, &before, &after, id).unwrap();
+            let source = lease(&path, &after.machines[0]).unwrap();
+            let image = temp.path().join("copy.qcow2");
+            if try_fast_clone(temp.path(), &image, &source).unwrap() {
+                eprintln!("filesystem reflink clone succeeded");
+                command(&["check", "-q", "-f", "qcow2"], &image).unwrap();
+                super::run(
+                    boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
+                        .args(["compare", "-q", "-f", "qcow2", "-F", "qcow2"])
+                        .arg(&source.image)
+                        .arg(&image),
+                )
+                .unwrap();
+                command(&["snapshot", "-f", "qcow2", "-c", "Child"], &image).unwrap();
+                assert_eq!(inspect(&image, &source.disk).unwrap(), ["Child"]);
+                assert!(inspect(&source.image, &source.disk).unwrap().is_empty());
+                fs::remove_file(&image).unwrap();
+            } else {
+                assert!(!image.exists());
+            }
+
+            // A non-BoxCraft writer could ignore the lease. An altered source
+            // must not produce a destination, even on a reflink filesystem.
+            let writer = fs::OpenOptions::new().write(true).open(&source.image).unwrap();
+            let original_length = writer.metadata().unwrap().len();
+            writer.set_len(original_length + 512).unwrap();
+            assert!(try_fast_clone(temp.path(), &image, &source).unwrap_err().to_string().contains("changed"));
+            assert!(!image.exists());
+            writer.set_len(original_length).unwrap();
+            drop(writer);
+            drop(source);
+
+            let source = lease(&path, &after.machines[0]).unwrap();
+            source.snapshot("Parent", SnapshotAction::Create).unwrap();
+            let source = lease(&path, &after.machines[0]).unwrap();
+            assert!(!try_fast_clone(temp.path(), &image, &source).unwrap());
+            assert!(!image.exists());
+
+            // The normal copy operation still produces a standalone disk
+            // when the fast path is refused for a snapshot-bearing source.
+            let mut cloned = after.clone();
+            let id = MachineId::new_v4();
+            let mut copy = after.machines[0].clone();
+            copy.id = id;
+            copy.config.name = "Independent copy".into();
+            copy.disk.as_mut().unwrap().id = MachineId::new_v4();
+            cloned.machines.push(copy);
+            super::copy_disk(&path, &after, &cloned, id, &source).unwrap();
+            assert_eq!(source.snapshots().unwrap(), ["Parent"]);
+            assert!(lease(&path, &cloned.machines[1]).unwrap().snapshots().unwrap().is_empty());
+        }
+
         #[cfg(unix)]
         #[test]
         #[ignore = "requires a local sparse filesystem with SEEK_DATA and 1 GiB free"]
@@ -2194,7 +2308,7 @@ mod tests {
 
     /// A 1 GiB BIOS machine in a new library, before its disk exists.
     #[cfg(qcow_store)]
-    fn fixture(path: &std::path::Path) -> (super::Library, super::Library, super::MachineId) {
+    pub(super) fn fixture(path: &std::path::Path) -> (super::Library, super::Library, super::MachineId) {
         use boxcraft_model::{Architecture, Firmware};
         fixture_with(path, Architecture::X86_64, Firmware::Bios)
     }

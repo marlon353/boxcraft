@@ -6,7 +6,8 @@ use craft_ui::display::Elide;
 use egui::{Color32, Event as Input, Key, TextureHandle, TextureOptions, ViewportCommand};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 pub(super) struct Running {
@@ -51,6 +52,54 @@ pub(super) struct Running {
     traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
+    /// What automatic clipboard sync has shared, refused and failed to offer.
+    sync: ClipboardSync,
+    /// The one worker every host clipboard read and write runs on,
+    /// automatic and manual alike, in the order they were asked for,
+    /// so none of them stalls a frame and a later copy cannot be
+    /// overwritten by an earlier one finishing after it. Created on
+    /// first use.
+    clipboard_worker: Option<ClipboardWorker>,
+    /// The gate automatic clipboard work is checked against: an epoch
+    /// counted up whenever work from before must not apply (the console
+    /// hidden, parked or reopened, the guest paused or reset, or a
+    /// manual Devices transfer), and what the host clipboard was last
+    /// seen to hold, so a guest copy queued before a newer host copy
+    /// does not replace it. Worker jobs carry the epoch they were asked
+    /// in and are dropped, by the worker before it writes and by the
+    /// console when a result lands, once the epoch has moved. The gate
+    /// is held only to compare and count, never across a clipboard
+    /// read or write, so cancelling never waits on the native
+    /// clipboard: a write the worker has already claimed may still
+    /// land, and no write is claimed after a cancellation returns.
+    clipboard_gate: Arc<ClipboardGate>,
+    /// The same, for automatic sends already queued for the guest: a newer
+    /// offer, a guest copy written to the host, hiding the console or a
+    /// manual transfer moves it, and the runner drops a queued automatic
+    /// send from an earlier epoch instead of delivering superseded text.
+    paste_epoch: Arc<AtomicU64>,
+    /// A host clipboard read is with the worker, and whether focus returned
+    /// while it ran, so the next read re-offers the current text.
+    clipboard_read_pending: bool,
+    clipboard_returned: bool,
+    /// The host clipboard has been read once for a baseline since this
+    /// console was created, for a machine that syncs to the host alone.
+    clipboard_observe_asked: bool,
+    /// Whether the console was shown at the last update, and since when a
+    /// guest copy may cross automatically: notices the runner received
+    /// before the console was shown, before it was running, or before
+    /// focus last returned stay for the Devices command.
+    clipboard_shown: bool,
+    clipboard_automatic_since: Instant,
+    /// A host read failure and an oversized host clipboard have each been
+    /// reported for the current streak, so neither repeats every poll.
+    clipboard_read_failed: bool,
+    clipboard_too_large: bool,
+    /// When the host clipboard was last read for automatic sync to the guest.
+    clipboard_poll: Option<Instant>,
+    /// Whether the window held focus at the last update, to re-offer the host clipboard
+    /// when the user returns to the console.
+    was_focused: bool,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
     resize: Option<((u16, u16), Instant, Option<bool>)>,
     transfer: Option<(PathBuf, String)>,
@@ -65,6 +114,10 @@ pub(super) struct Running {
     options: Options,
     /// The id of an item of the console's menus chosen in the system menu bar, run at the next draw.
     chosen: Option<String>,
+    /// The machine's serial port is a socket this host gives a QEMU disk guest. The desktop reads it once.
+    pub serial_socket: Option<bool>,
+    /// The serial terminal, and whether it shows instead of the display.
+    serial: crate::terminal::SerialView,
 }
 
 /// Host clipboard text on its way to the guest as key presses.
@@ -182,11 +235,26 @@ impl Running {
             sending: None,
             typing: None,
             guest_text: None,
+            sync: ClipboardSync::default(),
+            clipboard_worker: None,
+            clipboard_gate: Arc::new(ClipboardGate::new()),
+            paste_epoch: Arc::new(AtomicU64::new(0)),
+            clipboard_read_pending: false,
+            clipboard_returned: false,
+            clipboard_observe_asked: false,
+            clipboard_shown: visible,
+            clipboard_automatic_since: Instant::now(),
+            clipboard_read_failed: false,
+            clipboard_too_large: false,
+            clipboard_poll: None,
+            was_focused: false,
             sync_time: false,
             monitor: None,
             #[cfg(target_os = "macos")]
             options: Options::default(),
             chosen: None,
+            serial_socket: None,
+            serial: Default::default(),
         }
     }
     /// Apply a Devices menu request, then refresh what the header says about a traffic capture.
@@ -219,6 +287,9 @@ impl Running {
     /// window. True when the window was full screen for it.
     pub fn park(&mut self) -> bool {
         self.release();
+        self.cancel_clipboard_work();
+        self.clipboard_shown = false;
+        self.serial.close();
         self.visible = false;
         std::mem::take(&mut self.fullscreen)
     }
@@ -279,30 +350,447 @@ impl Running {
     }
     fn hide(&mut self, ctx: &Context) {
         self.release();
+        // Let go of the serial socket while the console is away, so another program can have it.
+        self.serial.close();
         if self.fullscreen {
             self.toggle_fullscreen(ctx);
         }
+        self.cancel_clipboard_work();
+        self.clipboard_shown = false;
         self.visible = false;
     }
+    /// Drop automatic clipboard work in flight, so none of it applies
+    /// after the console is shown again, after the guest pauses or
+    /// resets, or after a manual transfer: moving both epochs makes
+    /// worker jobs and queued automatic sends from before stale
+    /// wherever they are still waiting. This never waits on the native
+    /// clipboard. A guest copy whose automatic crossing is cancelled
+    /// here stays for the Devices command, and its prompt is shown
+    /// again through the pause, reset, hide and resume that cancelled
+    /// it, until the copy crosses or a newer guest copy replaces it.
+    /// A manual Devices copy already with the worker is the user's own
+    /// command and is not cancelled: it lands when the worker reaches
+    /// it, after any automatic write that had already started, so the
+    /// manual copy is the final write of the two.
+    fn cancel_clipboard_work(&mut self) {
+        self.clipboard_gate.advance();
+        self.paste_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sync.cancel_pending();
+        self.clipboard_read_pending = false;
+        self.clipboard_returned = false;
+        self.show_clipboard_fallback();
+    }
+    /// Show the Devices prompt for a guest copy still waiting to cross
+    /// by hand, when there is one. True when the prompt is what the
+    /// console now says, so a transition that would clear or replace
+    /// the line keeps the prompt instead.
+    fn show_clipboard_fallback(&mut self) -> bool {
+        match self.sync.fallback_prompt() {
+            Some(prompt) => {
+                self.info = prompt;
+                true
+            }
+            None => false,
+        }
+    }
+    /// Read the host clipboard once, on the worker, to know what it
+    /// holds before a guest copy is judged against it. The poll that
+    /// offers host text to the guest already reads it a few times a
+    /// second; a machine that syncs only to the host has no poll, so
+    /// showing the console, focus returning and the guest running or
+    /// resetting each ask for one read. The text is compared locally
+    /// and never sent to the guest: the direction the machine chose
+    /// still gates what crosses.
+    fn observe_host_clipboard(&mut self, ctx: &Context) {
+        let clipboard = self.session.clipboard();
+        if self.visible && clipboard.syncs_to_host() && !clipboard.syncs_to_guest() {
+            let epoch = self.clipboard_gate.epoch();
+            let _ = self.clipboard_job(ctx, ClipboardJob::Observe { epoch });
+        }
+    }
+    /// Ask the clipboard worker for one job, starting it on first use. The
+    /// queue is bounded: a guest copying in a loop, or a clipboard owner
+    /// that does not answer, cannot pile jobs up without limit. A worker
+    /// that died is replaced once; the jobs it held are lost, and dropping
+    /// its results keeps any it might still send from applying.
+    fn clipboard_job(&mut self, ctx: &Context, job: ClipboardJob) -> bool {
+        for _ in 0..2 {
+            if self.clipboard_worker.is_none() {
+                let (jobs, asked) = mpsc::sync_channel::<ClipboardJob>(16);
+                let (done, results) = mpsc::channel::<ClipboardResult>();
+                let gate = Arc::clone(&self.clipboard_gate);
+                let wake = ctx.clone();
+                std::thread::spawn(move || {
+                    let clipboard = std::cell::RefCell::new(host_clipboard_limited());
+                    clipboard_worker_loop(
+                        asked,
+                        &done,
+                        &gate,
+                        &|| wake.request_repaint(),
+                        &mut || match clipboard.borrow_mut().read_text() {
+                            Ok(text) => Ok(text),
+                            Err(craft_platform::clipboard::ClipboardError::TooLarge { .. }) => {
+                                Err(ReadFailure::TooLarge)
+                            }
+                            Err(e) => Err(ReadFailure::Failed(e.to_string())),
+                        },
+                        &mut |text| clipboard.borrow_mut().write_text(text).map(|_| ()).map_err(|e| e.to_string()),
+                    );
+                });
+                self.clipboard_worker = Some(ClipboardWorker { jobs, results });
+            }
+            let worker = self.clipboard_worker.as_ref().expect("just started");
+            match worker.jobs.try_send(job.clone()) {
+                Ok(()) => return true,
+                // Full is not dead: the worker is behind, and replacing it
+                // would run two workers and break their order.
+                Err(mpsc::TrySendError::Full(_)) => return false,
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
+            }
+            self.clipboard_worker = None;
+            self.clipboard_read_pending = false;
+        }
+        false
+    }
     pub fn update(&mut self, ctx: &Context) {
-        let Some(console) = self.session.console() else { return };
-        while let Some(event) = console.next_event() {
+        if self.session.console().is_none() {
+            return;
+        }
+        // Hiding or reopening the console cancels automatic clipboard work
+        // from before the change, and reopening re-offers the host text:
+        // the guest clipboard may have moved on while it was hidden. The
+        // cutoff only ever moves forward: a transition the runner
+        // received earlier, processed in a later batch, does not reopen
+        // automatic crossing for copies made before the console was
+        // shown or focus returned.
+        if self.visible != self.clipboard_shown {
+            self.clipboard_shown = self.visible;
+            self.cancel_clipboard_work();
+            if self.visible {
+                self.clipboard_automatic_since = automatic_since(self.clipboard_automatic_since, Instant::now());
+                self.clipboard_returned = true;
+                self.observe_host_clipboard(ctx);
+            }
+        }
+        // Returning focus re-offers the host text, and a guest copy the
+        // runner received before the return stays for the Devices command:
+        // it was made while this window was not the one being used.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            self.clipboard_returned = true;
+            self.clipboard_automatic_since = automatic_since(self.clipboard_automatic_since, Instant::now());
+            self.observe_host_clipboard(ctx);
+        }
+        self.was_focused = focused;
+        if self.visible && !self.clipboard_observe_asked {
+            self.clipboard_observe_asked = true;
+            self.observe_host_clipboard(ctx);
+        }
+        // Clipboard results from the worker, in the order the jobs were
+        // asked for. A result from an earlier epoch was cancelled by
+        // hiding, reopening, pausing, resetting or a manual transfer:
+        // its message is dropped and the guest text it carried stays
+        // for the Devices command, except that a write which had
+        // already started when the cancellation landed still counts
+        // as the host clipboard's contents, so the prompt for it goes
+        // away and the next poll does not offer it back to the guest.
+        let mut results = Vec::new();
+        if let Some(worker) = &self.clipboard_worker {
+            loop {
+                match worker.results.try_recv() {
+                    Ok(result) => results.push(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.clipboard_worker = None;
+                        self.clipboard_read_pending = false;
+                        break;
+                    }
+                }
+            }
+        }
+        for result in results {
+            match result {
+                ClipboardResult::Read { returned, generation, epoch, outcome } => {
+                    self.clipboard_read_pending = false;
+                    if epoch != self.clipboard_gate.epoch() {
+                        continue;
+                    }
+                    self.clipboard_poll = Some(Instant::now());
+                    // A read that started before the last transfer may hold
+                    // the host clipboard as it was then. It is dropped, not
+                    // offered over that transfer.
+                    let applied = self.visible
+                        && self.status == "Running"
+                        && self.session.clipboard().syncs_to_guest()
+                        && generation == self.sync.generation;
+                    match outcome {
+                        ReadOutcome::Text(text) => {
+                            self.clipboard_read_failed = false;
+                            self.clipboard_too_large = false;
+                            if !applied {
+                                // The focus return that asked for this read
+                                // still gets its re-offer from the next one.
+                                self.clipboard_returned |= returned;
+                            } else if let Some(send) = self.sync.host_offer(&text, returned) {
+                                if send.contains('\0') {
+                                    // A guest agent may cut the text at the
+                                    // NUL and report the cut back as a fresh
+                                    // copy. Refuse it whole, once, until the
+                                    // clipboard changes.
+                                    if self.sync.fallback_prompt().is_none() {
+                                        self.info =
+                                            "The host clipboard text holds a NUL character and was not sent".into();
+                                    }
+                                    self.sync.offer_refused(send);
+                                } else {
+                                    // This offer supersedes any automatic send
+                                    // still queued for the guest, so only the
+                                    // latest host text is delivered.
+                                    self.paste_epoch.fetch_add(1, Ordering::SeqCst);
+                                    let sent = self.session.console().map(|console| {
+                                        console.send_clipboard_automatic(send.clone(), &self.paste_epoch)
+                                    });
+                                    match sent {
+                                        Some(Ok(_)) => self.sync.offered(send),
+                                        Some(Err(e)) if self.sync.offer_failed(send) => {
+                                            if self.sync.fallback_prompt().is_none() {
+                                                self.info = e;
+                                            }
+                                        }
+                                        Some(Err(_)) => {}
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                        ReadOutcome::TooLarge => {
+                            // The read was capped at what the guest accepts,
+                            // so oversized text is refused without holding
+                            // it, and reported once until the clipboard
+                            // changes to something readable. The oversized
+                            // copy is a host change all the same: text
+                            // seen before it, copied again after it, is
+                            // new and is offered again, and an earlier
+                            // refusal no longer suppresses its message.
+                            if applied {
+                                self.sync.host_copy_too_large();
+                                if !self.clipboard_too_large {
+                                    self.clipboard_too_large = true;
+                                    if !self.show_clipboard_fallback() {
+                                        self.info =
+                                            "The host clipboard text is larger than 64 KiB and was not sent".into();
+                                    }
+                                }
+                            }
+                        }
+                        ReadOutcome::Failed(e) => {
+                            // A clipboard that refuses every read would
+                            // otherwise fail silently forever. Report the
+                            // first failure of a streak; polls keep trying.
+                            if applied && !self.clipboard_read_failed {
+                                self.clipboard_read_failed = true;
+                                if !self.show_clipboard_fallback() {
+                                    self.info = format!(
+                                        "Cannot read the host clipboard ({e}). Automatic sync to the guest will keep trying."
+                                    );
+                                }
+                            }
+                            self.clipboard_returned |= returned;
+                        }
+                        ReadOutcome::Cancelled => {}
+                    }
+                }
+                ClipboardResult::GuestCopy { text, epoch, outcome } => {
+                    let current = epoch == self.clipboard_gate.epoch();
+                    match outcome {
+                        WriteOutcome::Wrote => {
+                            // The write landed, in its epoch or already
+                            // started when a cancellation moved the epoch:
+                            // the host clipboard holds this text either
+                            // way, and a prompt asking for it by hand is
+                            // no longer needed.
+                            self.sync.guest_copy_wrote(&text, current);
+                            self.clipboard_too_large = false;
+                            if current {
+                                // The guest copy supersedes any automatic
+                                // send still queued for the guest.
+                                self.paste_epoch.fetch_add(1, Ordering::SeqCst);
+                                if self.visible
+                                    && self.session.clipboard().syncs_to_host()
+                                    && !self.show_clipboard_fallback()
+                                {
+                                    self.info = format!(
+                                        "Copied {} characters from the guest to the host clipboard.",
+                                        text.chars().count()
+                                    );
+                                }
+                            } else if self.sync.fallback_prompt().is_none()
+                                && self.info.ends_with(&guest_copy_prompt(&text))
+                            {
+                                self.info.clear();
+                            }
+                        }
+                        WriteOutcome::Echo => {
+                            // The host already held the guest's text.
+                            self.sync.guest_copy_wrote(&text, current);
+                            if !current
+                                && self.sync.fallback_prompt().is_none()
+                                && self.info.ends_with(&guest_copy_prompt(&text))
+                            {
+                                self.info.clear();
+                            }
+                        }
+                        WriteOutcome::Superseded => {
+                            // A newer host copy stands: it is not
+                            // replaced, and the guest copy stays for the
+                            // Devices command.
+                            if current {
+                                self.sync.guest_copy_kept(&text);
+                                if self.visible {
+                                    self.info = format!(
+                                        "The guest copied {} characters. The host clipboard changed since, so it was not replaced. Devices \u{2192} Copy guest clipboard text to host.",
+                                        text.chars().count()
+                                    );
+                                }
+                            }
+                        }
+                        WriteOutcome::Failed(e) => {
+                            if current {
+                                self.sync.guest_copy_kept(&text);
+                                if self.visible {
+                                    self.info = format!(
+                                        "The guest copied {} characters. Cannot write the host clipboard ({e}). Devices \u{2192} Copy guest clipboard text to host.",
+                                        text.chars().count()
+                                    );
+                                }
+                            }
+                        }
+                        WriteOutcome::ReadFailed => {
+                            if current {
+                                self.sync.guest_copy_kept(&text);
+                                if self.visible {
+                                    self.info = guest_copy_prompt(&text);
+                                }
+                            }
+                        }
+                        WriteOutcome::Cancelled => {}
+                    }
+                }
+                ClipboardResult::Manual { text, outcome } => match outcome {
+                    WriteOutcome::Wrote => {
+                        self.sync.manual_copy_wrote(&text);
+                        self.clipboard_too_large = false;
+                        if !self.show_clipboard_fallback() {
+                            self.info = format!(
+                                "Copied {} characters from the guest to the host clipboard.",
+                                text.chars().count()
+                            );
+                        }
+                    }
+                    WriteOutcome::Failed(e) => {
+                        let current = self.guest_text.as_deref() == Some(text.as_str());
+                        self.sync.manual_copy_failed(&text, current);
+                        if !self.show_clipboard_fallback() {
+                            self.info = format!(
+                                "Cannot write the host clipboard ({e}). Devices \u{2192} Copy guest clipboard text to host."
+                            );
+                        }
+                    }
+                    _ => {}
+                },
+                ClipboardResult::Observed => {}
+            }
+        }
+        // Guest notices, a bounded batch a frame. A guest copying in a loop
+        // cannot stall the frame or thrash the host clipboard: only the
+        // latest clipboard notice in the batch can cross automatically,
+        // because it is the guest clipboard's current text.
+        let mut events = Vec::new();
+        if let Some(console) = self.session.console() {
+            while events.len() < 256 {
+                match console.next_event() {
+                    Some(event) => events.push(event),
+                    None => break,
+                }
+            }
+        }
+        if events.len() == 256 {
+            ctx.request_repaint();
+        }
+        let latest_clipboard = events.iter().rposition(|event| matches!(event, Notice::Clipboard { .. }));
+        for (index, event) in events.into_iter().enumerate() {
             match event {
-                Notice::Running => {
+                Notice::Running { at } => {
                     // The guest's clock stood still while it was paused.
                     self.sync_time = self.status == "Paused";
+                    if self.status != "Running" {
+                        // Copies the runner received before the guest was
+                        // running stay for the Devices command, and the
+                        // host text is offered again: the guest clipboard
+                        // may be new since it last ran. The cutoff is
+                        // when the runner received the transition, not
+                        // when this frame processes it, so a copy that
+                        // arrived after the guest resumed crosses even
+                        // when both notices land in one batch. It only
+                        // moves forward: a resume received before the
+                        // console was shown or focus returned, processed
+                        // after either, does not reopen crossing for
+                        // copies made before then.
+                        self.clipboard_automatic_since = automatic_since(self.clipboard_automatic_since, at);
+                        self.clipboard_returned = true;
+                        self.observe_host_clipboard(ctx);
+                    }
                     self.status = "Running";
-                    self.info.clear();
+                    // A guest copy kept for the Devices command through
+                    // the pause is still kept: its prompt survives the
+                    // resume instead of being cleared with the rest.
+                    if !self.show_clipboard_fallback() {
+                        self.info.clear();
+                    }
                 }
                 Notice::Paused => {
+                    // Queued automatic work does not cross while the
+                    // guest stands still, and does not land after it
+                    // resumes either: the guest text stays for the
+                    // Devices command, with its prompt shown through
+                    // the pause, and resuming re-offers the host text
+                    // afresh.
+                    self.cancel_clipboard_work();
                     self.status = "Paused";
-                    self.info.clear();
+                    if !self.show_clipboard_fallback() {
+                        self.info.clear();
+                    }
                 }
-                Notice::Message(m) | Notice::Error(m) => self.info = m,
+                Notice::Message { text: m, at } => {
+                    if m == "Guest reset" {
+                        // A reset cancels queued automatic work the way
+                        // a pause does: a guest copy queued before the
+                        // reset does not cross after it, and stays for
+                        // the Devices command with its prompt. The
+                        // cutoff is when the runner received the reset,
+                        // as with the running transition, and only moves
+                        // forward. The host text is offered again: the
+                        // guest clipboard may be new since the reset.
+                        self.cancel_clipboard_work();
+                        self.clipboard_automatic_since = automatic_since(self.clipboard_automatic_since, at);
+                        self.clipboard_returned = true;
+                        self.observe_host_clipboard(ctx);
+                        self.info = match self.sync.fallback_prompt() {
+                            Some(prompt) => format!("{m}. {prompt}"),
+                            None => m,
+                        };
+                    } else {
+                        self.info = m;
+                    }
+                }
+                Notice::Error(m) => self.info = m,
                 Notice::Guest(info) => self.guest = Some(info),
                 Notice::Relative(relative) => {
                     // Held buttons are let go the way they were pressed.
-                    if self.pointer.2 != 0 && console.send(self.buttons(0)).is_ok() {
+                    if self.pointer.2 != 0
+                        && let Some(console) = self.session.console()
+                        && console.send(self.buttons(0)).is_ok()
+                    {
                         self.pointer.2 = 0;
                     }
                     (self.guest_relative, self.moved_from) = (Some(relative), None);
@@ -313,15 +801,99 @@ impl Running {
                         (self.texture, self.frame, self.resize) = (None, None, None);
                     }
                 }
-                Notice::Clipboard(text) => {
-                    self.info = format!(
-                        "The guest copied {} characters. Devices → Copy guest clipboard text to host.",
-                        text.chars().count()
-                    );
+                Notice::Clipboard { text, at } => {
+                    // For a machine that chose automatic sync, with this
+                    // direction allowed, the console shown and the guest
+                    // running, the guest's copy reaches the host clipboard
+                    // at once, on the worker. Otherwise the Devices command
+                    // is how it crosses, and it stays as the retry when the
+                    // write fails or a newer host copy stands in its way.
+                    // The worker reads the host clipboard before it
+                    // writes and compares it with what the host held when
+                    // the copy was made: a host copy made after the guest
+                    // copy is not replaced by the older guest text, and
+                    // the guest copy stays for the Devices command. That
+                    // comparison is also what tells the echo of text just
+                    // offered to the guest from a fresh guest copy of the
+                    // same text: the echo finds the host holding the
+                    // text, a fresh copy finds it holding what it held
+                    // when the copy was made, and either one arriving
+                    // after a newer host copy leaves that copy standing
+                    // and keeps the guest text for the Devices command,
+                    // where the two could not be told apart. A later
+                    // copy of the same text is fresh either way, because
+                    // the host clipboard may have moved on since it was
+                    // last shared.
+                    let latest = Some(index) == latest_clipboard;
+                    let automatic = latest
+                        && self.visible
+                        && self.status == "Running"
+                        && copy_crosses_automatically(at, self.clipboard_automatic_since)
+                        && self.session.clipboard().syncs_to_host();
+                    // The echo is expected once, whenever it comes; the
+                    // worker's host check decides what it was.
+                    self.sync.guest_notice(&text);
+                    if automatic {
+                        // This copy supersedes automatic work queued
+                        // before it: moving both epochs cancels earlier
+                        // worker jobs and any automatic send still queued
+                        // for the guest, so only the latest guest text
+                        // can cross. The baseline is what the host
+                        // clipboard was last seen to hold when the copy
+                        // was made, taken before the epoch moves.
+                        let baseline = self.clipboard_gate.baseline(at);
+                        self.sync.generation += 1;
+                        self.paste_epoch.fetch_add(1, Ordering::SeqCst);
+                        let epoch = self.clipboard_gate.advance_copy();
+                        let job = ClipboardJob::GuestCopy { text: text.clone(), epoch, baseline };
+                        if self.clipboard_job(ctx, job) {
+                            self.sync.guest_copy_queued(text.clone());
+                        } else {
+                            self.sync.guest_copy_kept(&text);
+                            self.info = guest_copy_prompt(&text);
+                        }
+                    } else if latest {
+                        // A newer guest copy that stays for the Devices
+                        // command still supersedes an older one queued
+                        // to cross automatically: the older text is no
+                        // longer the guest clipboard's, and writing it
+                        // after this notice would put stale text on the
+                        // host clipboard.
+                        if self.sync.pending_guest_copy() {
+                            self.cancel_clipboard_work();
+                        }
+                        self.sync.guest_copy_kept(&text);
+                        self.info = guest_copy_prompt(&text);
+                    }
                     self.guest_text = Some(text);
                 }
             }
         }
+        // Automatic clipboard sync to the guest, for a machine that chose
+        // it. The host clipboard is read a few times a second while the
+        // console is shown; a change goes to the guest, and returning focus
+        // re-offers the current text in case the guest clipboard moved on
+        // meanwhile. The read runs on the worker, capped at what the guest
+        // accepts: a clipboard owner that does not answer can hold a
+        // synchronous read for seconds, and the console must not stall.
+        let due = self.clipboard_poll.is_none_or(|read| read.elapsed() >= Duration::from_millis(400));
+        if self.visible
+            && self.status == "Running"
+            && self.session.clipboard().syncs_to_guest()
+            && due
+            && !self.clipboard_read_pending
+        {
+            self.clipboard_poll = Some(Instant::now());
+            let returned = std::mem::take(&mut self.clipboard_returned);
+            let job =
+                ClipboardJob::Read { returned, generation: self.sync.generation, epoch: self.clipboard_gate.epoch() };
+            if self.clipboard_job(ctx, job) {
+                self.clipboard_read_pending = true;
+            } else {
+                self.clipboard_returned = returned;
+            }
+        }
+        let Some(console) = self.session.console() else { return };
         if let Some(done) = &self.sending {
             match done.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -451,6 +1023,12 @@ impl Running {
             Command::SecureAttention => self.send(Control::CtrlAltDel),
             Command::Screenshot => self.snapshot(dir),
             Command::FullScreen => self.toggle_fullscreen(ctx),
+            Command::Terminal => {
+                self.serial.shown = !self.serial.shown;
+                if !self.serial.shown {
+                    self.serial.close();
+                }
+            }
             Command::Monitor => self.show_monitor(usize::from(self.monitor == Some(0))),
             Command::Shutdown => {
                 if self.dispatch(Control::Shutdown) {
@@ -547,10 +1125,13 @@ impl Running {
     ) {
         match choice {
             Choice::TypeText => match host_clipboard().read_text() {
-                Ok(text) => match Typing::new(&text.unwrap_or_default()) {
-                    Ok(typing) => self.typing = Some(typing),
-                    Err(e) => self.info = e,
-                },
+                Ok(text) => {
+                    self.clipboard_gate.observe(Observed::Text(text.clone()));
+                    match Typing::new(&text.unwrap_or_default()) {
+                        Ok(typing) => self.typing = Some(typing),
+                        Err(e) => self.info = e,
+                    }
+                }
                 Err(e) => self.info = format!("Cannot read the host clipboard ({e})"),
             },
             Choice::Memory(percent) => {
@@ -594,25 +1175,69 @@ impl Running {
             }
             Choice::Keys(_) => {}
             Choice::Paste => {
+                // The manual send supersedes automatic work still
+                // queued. Cancelling only moves the epochs, so it does
+                // not wait for an automatic write already started; that
+                // write may still land on the host clipboard, and its
+                // result then counts as the host clipboard's contents.
+                // The host text is read here, as the Devices command
+                // always has, so the text offered is the text the user
+                // asked to send when they chose it.
+                self.cancel_clipboard_work();
                 let Some(console) = self.session.console() else { return };
                 self.info = match host_clipboard().read_text() {
-                    Ok(text) => match console.send_clipboard(text.unwrap_or_default()) {
-                        Ok(count) => format!(
-                            "Offered {count} characters to the guest clipboard. The guest receives them only while spice-vdagent runs."
-                        ),
-                        Err(e) => e,
-                    },
+                    Ok(text) => {
+                        self.clipboard_gate.observe(Observed::Text(text.clone()));
+                        let text = text.unwrap_or_default();
+                        match console.send_clipboard(text.clone()) {
+                            Ok(count) => {
+                                self.sync.offered(text);
+                                format!(
+                                    "Offered {count} characters to the guest clipboard. The guest receives them only while spice-vdagent runs."
+                                )
+                            }
+                            Err(e) => e,
+                        }
+                    }
                     Err(e) => format!("Cannot read the host clipboard ({e})"),
                 };
             }
-            Choice::Copy => {
-                let Some(text) = &self.guest_text else { return };
-                self.info = match host_clipboard().write_text(text) {
+            Choice::CopyTerminal => {
+                let text = self.serial.text();
+                self.info = match host_clipboard().write_text(&text) {
                     Ok(_) => {
-                        format!("Copied {} characters from the guest to the host clipboard.", text.chars().count())
+                        format!("Copied {} lines of the serial terminal to the host clipboard.", text.lines().count())
                     }
                     Err(e) => format!("Cannot write the host clipboard ({e})"),
                 };
+            }
+            Choice::Copy => {
+                // The manual copy supersedes automatic work still
+                // queued, which must not overwrite the host clipboard
+                // after it. It goes through the same worker as every
+                // automatic write, behind any write already started
+                // and ahead of nothing it must beat: queued automatic
+                // work is stale by epoch when the worker reaches it,
+                // and the manual write lands after a started automatic
+                // one, so the manual copy is the final write. The
+                // console never waits on the native clipboard here;
+                // the outcome arrives as a worker result. A worker
+                // too far behind to take the copy leaves the guest
+                // text for the Devices command to retry, rather than
+                // writing here where a started automatic write could
+                // still land after it.
+                self.cancel_clipboard_work();
+                let Some(text) = self.guest_text.clone() else { return };
+                if self.clipboard_job(ctx, ClipboardJob::Manual { text: text.clone() }) {
+                    self.sync.manual_copy_queued(text.clone());
+                    self.info = format!(
+                        "Copying {} characters from the guest to the host clipboard\u{2026}",
+                        text.chars().count()
+                    );
+                } else {
+                    self.sync.guest_copy_kept(&text);
+                    self.info = guest_copy_prompt(&text);
+                }
             }
         }
     }
@@ -669,6 +1294,13 @@ impl Running {
             "Live ISO"
         };
         let elapsed = self.started.elapsed().as_secs();
+        // Only a guest started from its disk here has the serial socket.
+        let serial = self.serial_socket == Some(true) && persistent && disk && !self.session.installing();
+        if !serial && self.serial.shown {
+            self.serial.shown = false;
+            self.serial.close();
+        }
+        let terminal = serial && self.serial.shown;
         let options = Options {
             active: ready,
             paused,
@@ -695,6 +1327,7 @@ impl Running {
             hold_pointer: self.guest_relative.map(|guest| (self.relative(), !guest)),
             type_text: cfg!(target_os = "windows") && self.session.console().is_some() && !self.session.installing(),
             monitor: self.monitor,
+            terminal: serial.then_some(self.serial.shown),
         };
         #[cfg(target_os = "macos")]
         {
@@ -853,6 +1486,14 @@ impl Running {
                         "Esc to cancel"
                     } else if paused {
                         "Paused  ·  Ctrl+P to resume"
+                    } else if terminal && !self.serial.connected() {
+                        "The serial terminal is not connected"
+                    } else if terminal && self.captured {
+                        "Serial terminal has input  ·  Ctrl+Alt to release"
+                    } else if terminal && self.rules.click_captures {
+                        "Click or Ctrl+G to type in the serial terminal"
+                    } else if terminal {
+                        "Ctrl+G to type in the serial terminal"
                     } else if self.captured && self.relative() {
                         "Guest has input and the pointer  ·  Ctrl+Alt to release"
                     } else if self.captured {
@@ -865,7 +1506,7 @@ impl Running {
                         "Click or Ctrl+G to send input"
                     };
                     Text::new(commands::host_keys(hint)).show(ui);
-                    if let Some(frame) = self.frame.as_ref() {
+                    if !terminal && let Some(frame) = self.frame.as_ref() {
                         Divider::vertical().show(ui);
                         let scale = if view.actual() {
                             "Actual size"
@@ -922,6 +1563,13 @@ impl Running {
                 }
             });
         });
+        // A command above may have switched to the display or the manager, which let go of the socket.
+        if terminal && self.visible && self.serial.shown {
+            self.serial.open(library, self.id, ui.ctx());
+            self.serial.poll(ui.ctx());
+            egui::CentralPanel::default().show(ui, |ui| self.terminal(ui, block_input));
+            return;
+        }
         // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
         let screen = egui::Frame::NONE.fill(Color32::BLACK);
         egui::CentralPanel::default().frame(screen).show(ui, |ui| {
@@ -995,6 +1643,68 @@ impl Running {
                 ui.memory_mut(|memory| memory.surrender_focus(target));
             }
         });
+    }
+    /// The serial terminal in the console's central area. Typing goes to the guest's serial port while
+    /// the console has input, as it goes to the display otherwise, and Ctrl+Alt takes it back.
+    fn terminal(&mut self, ui: &mut Ui, block_input: bool) {
+        let available =
+            !block_input && self.confirm.is_none() && !self.closing && self.transfer.is_none() && self.typing.is_none();
+        let (area, retry) = self.serial.show(ui, self.captured);
+        if retry {
+            self.serial.close();
+            ui.ctx().request_repaint();
+        }
+        if self.status == "Running" && available && self.serial.connected() {
+            self.serial_input(ui, area);
+        } else if self.captured && !self.serial.connected() {
+            self.release();
+        }
+        // As for the display: the terminal owns the keyboard while it has input, so Tab cannot arm a toolbar button.
+        let target = egui::Id::unique(("serial terminal", self.id));
+        if self.captured {
+            let region = ui.interact(area, target, egui::Sense::focusable_noninteractive());
+            region.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Terminal, true, "Serial terminal input"));
+            if !region.has_focus() {
+                region.request_focus();
+            }
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    target,
+                    egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                )
+            });
+        } else {
+            ui.memory_mut(|memory| memory.surrender_focus(target));
+        }
+    }
+    fn serial_input(&mut self, ui: &mut Ui, area: egui::Rect) {
+        let keys = craft_ui::runtime::keys::pass_events(ui.ctx());
+        if self.wait_for_ctrl_release {
+            // The Ctrl of Ctrl+G is still down: its next key is not for the guest.
+            self.wait_for_ctrl_release = ui.input(|i| i.modifiers.ctrl);
+            if self.wait_for_ctrl_release {
+                return;
+            }
+        }
+        for (_, event) in &keys {
+            if let Input::PointerButton { pos, pressed: true, .. } = event {
+                if !area.contains(*pos) {
+                    self.release();
+                    return;
+                }
+                self.captured |= self.rules.click_captures;
+            }
+        }
+        if !self.captured {
+            return;
+        }
+        let text = ui.input(|i| i.events.clone());
+        let bytes = crate::terminal::typed(&keys, &text);
+        if !bytes.is_empty()
+            && let Err(error) = self.serial.send(&bytes)
+        {
+            self.info = error;
+        }
     }
     /// Ask once the console area has held still, then say so once if the guest chose another size.
     fn follow(&mut self, ctx: &Context, area: egui::Vec2, shown: egui::Vec2) {
@@ -1147,9 +1857,966 @@ impl Running {
         }
     }
 }
-// The OS clipboard, opened only for an explicit Devices command. The framework's own clipboard cannot read.
+// The OS clipboard, opened for automatic sync and the explicit Devices commands. The framework's own clipboard cannot read.
 fn host_clipboard() -> craft_platform::clipboard::Clipboard {
     craft_platform::clipboard::Clipboard::new(craft_platform::clipboard::SystemClipboard::new())
+}
+
+/// The host clipboard for automatic sync, read no further than the guest
+/// accepts: oversized text is refused from the limit, not read whole and
+/// kept. The Devices commands read without this cap, so their refusal can
+/// name the size they found.
+fn host_clipboard_limited() -> craft_platform::clipboard::Clipboard {
+    let mut limits = craft_platform::clipboard::ClipboardLimits::default();
+    limits.text_bytes = boxcraft_engine::clipboard_text_limit() as u64;
+    craft_platform::clipboard::Clipboard::new(craft_platform::clipboard::SystemClipboard::new()).limits(limits)
+}
+
+/// Detaching the console, or dropping it any other way while the guest
+/// runs on, cancels automatic clipboard work the same way hiding does:
+/// a queued automatic send never reaches the guest after the detach,
+/// and no queued automatic write replaces the host clipboard after it.
+/// A write already started may still land, and a manual Devices copy
+/// already with the worker still lands: the user asked for it, and the
+/// worker drains its queue after the console is gone. A replacement
+/// console has its own gate, so nothing here can leak into it.
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel_clipboard_work();
+    }
+}
+
+/// Whether a guest copy the runner received at `at` may cross
+/// automatically, given automatic sync has been open since `since`:
+/// the running transition's reception time, so a copy received after
+/// the guest resumed crosses even when the console processes the
+/// transition and the copy in one later batch, and a copy received
+/// before it stays for the Devices command.
+fn copy_crosses_automatically(at: Instant, since: Instant) -> bool {
+    at >= since
+}
+
+/// The cutoff after a transition received at `at`: automatic crossing
+/// opens at the later of the cutoff already standing and the
+/// transition, so a running or reset notice received before the
+/// console was shown or focus returned, processed after either, does
+/// not move the cutoff back past it and reopen crossing for copies
+/// made before then.
+fn automatic_since(since: Instant, at: Instant) -> Instant {
+    since.max(at)
+}
+
+/// What the host clipboard was last seen to hold. Oversized text is a
+/// state of its own: the text is not held, and it cannot be the
+/// guest's text, which is within the limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Observed {
+    Text(Option<String>),
+    TooLarge,
+}
+
+/// What the host clipboard held when a guest copy was made, as far as
+/// the last observation can say. A guest copy crosses automatically
+/// only over the host state it was made against: a host copy made
+/// after it is newer and stands, and the guest copy stays for the
+/// Devices command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Baseline {
+    /// The host held this when the copy was made.
+    Known(Observed),
+    /// The host clipboard changed after the copy was made, so what it
+    /// holds now is newer than the guest copy whatever it is.
+    Changed,
+    /// The host clipboard had not been seen when the copy was made,
+    /// so nothing can say whether what it holds is newer. The copy
+    /// stays for the Devices command rather than replacing a host
+    /// copy it cannot be ordered against; the read that found that
+    /// out is the observation the next copy is judged against.
+    Unknown,
+}
+
+/// The gate automatic clipboard work is checked against, shared by the
+/// console and its worker. It carries the epoch automatic jobs are
+/// asked in and what the host clipboard was last seen to hold, and
+/// when it was first seen to hold that. The lock is held only to
+/// compare and count, never across a clipboard read or write, so
+/// cancelling advances the epoch at once even while a native write
+/// is blocked: the worker claims a write under the gate immediately
+/// before it starts, a claimed write may still land after a
+/// cancellation, and no write is claimed after one.
+struct ClipboardGate {
+    state: Mutex<GateState>,
+}
+
+struct GateState {
+    /// Counted up when automatic work is cancelled: the console
+    /// hidden, parked or reopened, the guest paused or reset, or a
+    /// manual Devices transfer.
+    cancel_epoch: u64,
+    /// Counted up when a newer guest copy supersedes earlier
+    /// automatic work. A baseline read asked for before the copy is
+    /// not cancelled by it, so what it finds still stands for the
+    /// copies after it; only cancellation stops it.
+    copy_epoch: u64,
+    observed: Option<(Observed, Instant)>,
+}
+
+/// The epoch automatic work was asked in: the cancellation count and
+/// the guest-copy count standing then. Work starts only while both
+/// still stand, except a baseline read, which only cancellation
+/// stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Epoch {
+    cancel: u64,
+    copy: u64,
+}
+
+impl ClipboardGate {
+    fn new() -> Self {
+        Self { state: Mutex::new(GateState { cancel_epoch: 0, copy_epoch: 0, observed: None }) }
+    }
+    /// The lock, taken even if a holder panicked: a poisoned lock must
+    /// not turn every later clipboard job into a panic of its own.
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    fn epoch(&self) -> Epoch {
+        let state = self.lock();
+        Epoch { cancel: state.cancel_epoch, copy: state.copy_epoch }
+    }
+    /// Cancel automatic work asked before now, and return the epoch
+    /// standing after the cancellation.
+    fn advance(&self) -> Epoch {
+        let mut state = self.lock();
+        state.cancel_epoch += 1;
+        Epoch { cancel: state.cancel_epoch, copy: state.copy_epoch }
+    }
+    /// Supersede automatic work asked before a newer guest copy, and
+    /// return the epoch the copy itself is asked in. Baseline reads
+    /// asked for before the copy still run.
+    fn advance_copy(&self) -> Epoch {
+        let mut state = self.lock();
+        state.copy_epoch += 1;
+        Epoch { cancel: state.cancel_epoch, copy: state.copy_epoch }
+    }
+    /// Whether work asked in `epoch` may still start: the claim a
+    /// worker makes immediately before a write, so a cancellation
+    /// that returned first is never followed by a write starting.
+    fn claim(&self, epoch: Epoch) -> bool {
+        let state = self.lock();
+        state.cancel_epoch == epoch.cancel && state.copy_epoch == epoch.copy
+    }
+    /// Whether a baseline read asked in `epoch` may still start:
+    /// only a cancellation stops it, not a newer guest copy.
+    fn claim_observe(&self, epoch: Epoch) -> bool {
+        self.lock().cancel_epoch == epoch.cancel
+    }
+    /// Record what the host clipboard holds now. Seeing the same state
+    /// again keeps the moment it was first seen, so a baseline taken
+    /// against a copy made since then still knows the host held this
+    /// when the copy was made.
+    fn observe(&self, seen: Observed) {
+        let mut state = self.lock();
+        if state.observed.as_ref().is_none_or(|(held, _)| *held != seen) {
+            state.observed = Some((seen, Instant::now()));
+        }
+    }
+    /// What the host clipboard held when a guest copy was received at
+    /// `at`: the last state seen, when it was already the state then,
+    /// and a change since when the state first seen after then is a
+    /// different one. A host change made before the copy but first
+    /// seen after it cannot be told from one made after it, and is
+    /// treated as the newer copy standing: the guest copy stays for
+    /// the Devices command instead of replacing it.
+    fn baseline(&self, at: Instant) -> Baseline {
+        match &self.lock().observed {
+            None => Baseline::Unknown,
+            Some((seen, since)) if *since <= at => Baseline::Known(seen.clone()),
+            Some(_) => Baseline::Changed,
+        }
+    }
+}
+
+/// The prompt for a guest copy waiting to cross by hand.
+fn guest_copy_prompt(text: &str) -> String {
+    format!("The guest copied {} characters. Devices \u{2192} Copy guest clipboard text to host.", text.chars().count())
+}
+
+/// The one worker host clipboard work runs on, automatic and manual
+/// alike. Jobs run in the order they were asked for, so a copy cannot
+/// be overwritten by an earlier one finishing after it, a manual copy
+/// lands after an automatic write that had already started, and no
+/// read or write stalls a frame.
+struct ClipboardWorker {
+    jobs: mpsc::SyncSender<ClipboardJob>,
+    results: mpsc::Receiver<ClipboardResult>,
+}
+
+#[derive(Clone)]
+enum ClipboardJob {
+    /// Read the host clipboard for an offer to the guest. `returned` says
+    /// focus had come back when the read was asked for, so the current
+    /// text is re-offered. A transfer since `generation` makes it stale.
+    Read { returned: bool, generation: u64, epoch: Epoch },
+    /// Read the host clipboard only to know what it holds, for a
+    /// machine that syncs to the host alone and has no poll. The text
+    /// is never offered to the guest.
+    Observe { epoch: Epoch },
+    /// A guest copy that may cross automatically, judged against what
+    /// the host clipboard held when the runner received it.
+    GuestCopy { text: String, epoch: Epoch, baseline: Baseline },
+    /// The manual Devices copy. The user's own command: no epoch
+    /// cancels it, and it writes when the worker reaches it.
+    Manual { text: String },
+}
+
+enum ClipboardResult {
+    Read { returned: bool, generation: u64, epoch: Epoch, outcome: ReadOutcome },
+    Observed,
+    GuestCopy { text: String, epoch: Epoch, outcome: WriteOutcome },
+    Manual { text: String, outcome: WriteOutcome },
+}
+
+enum ReadOutcome {
+    /// The host text, empty when the clipboard holds no text.
+    Text(String),
+    /// Longer than the guest accepts. The text itself is not held.
+    TooLarge,
+    Failed(String),
+    /// The epoch moved before the read: cancelled work does not read the
+    /// host clipboard at all.
+    Cancelled,
+}
+
+enum ReadFailure {
+    TooLarge,
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    Wrote,
+    /// The host already held the guest's text: the echo, nothing to do.
+    Echo,
+    /// The host clipboard changed after the guest copy was made, or
+    /// had not been seen when it was: the newer or unorderable host
+    /// copy stands and nothing was written.
+    Superseded,
+    Failed(String),
+    /// The host clipboard could not be read to tell what it holds.
+    ReadFailed,
+    /// The epoch moved before the write: hiding, reopening, pausing,
+    /// resetting or a manual transfer cancelled this job, and nothing
+    /// was written.
+    Cancelled,
+}
+
+/// The worker's loop: every job in the order it was asked for, each
+/// result reported and the console woken. A console that has gone
+/// away does not stop the loop: queued work still drains, cancelled
+/// automatic jobs drop at the gate, and a manual copy the user asked
+/// for still lands. The loop ends when the queue closes and empties.
+fn clipboard_worker_loop(
+    jobs: mpsc::Receiver<ClipboardJob>,
+    results: &mpsc::Sender<ClipboardResult>,
+    gate: &ClipboardGate,
+    wake: &dyn Fn(),
+    read: &mut dyn FnMut() -> Result<Option<String>, ReadFailure>,
+    write: &mut dyn FnMut(&str) -> Result<(), String>,
+) {
+    for job in jobs {
+        let result = run_clipboard_job(job, gate, read, write);
+        let _ = results.send(result);
+        wake();
+    }
+}
+
+/// One clipboard job, against the gate. Every read records what the
+/// host clipboard holds, and every write that lands does too, so the
+/// next guest copy is judged against the state this job left. An
+/// automatic write is claimed at the gate immediately before it
+/// starts: work cancelled while it waited in the queue, or while it
+/// read the host clipboard, writes nothing, and a write already
+/// claimed may land after the cancellation that followed it.
+fn run_clipboard_job(
+    job: ClipboardJob,
+    gate: &ClipboardGate,
+    read: &mut dyn FnMut() -> Result<Option<String>, ReadFailure>,
+    write: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> ClipboardResult {
+    // Read the host clipboard and record what it holds. A failed read
+    // records nothing: what the clipboard holds is still unknown.
+    let observe = |read: &mut dyn FnMut() -> Result<Option<String>, ReadFailure>| match read() {
+        Ok(text) => {
+            gate.observe(Observed::Text(text.clone()));
+            Ok(Observed::Text(text))
+        }
+        Err(ReadFailure::TooLarge) => {
+            gate.observe(Observed::TooLarge);
+            Ok(Observed::TooLarge)
+        }
+        Err(ReadFailure::Failed(e)) => Err(e),
+    };
+    match job {
+        ClipboardJob::Read { returned, generation, epoch: asked } => {
+            let outcome = if !gate.claim(asked) {
+                ReadOutcome::Cancelled
+            } else {
+                match observe(read) {
+                    Ok(Observed::Text(text)) => ReadOutcome::Text(text.unwrap_or_default()),
+                    Ok(Observed::TooLarge) => ReadOutcome::TooLarge,
+                    Err(e) => ReadOutcome::Failed(e),
+                }
+            };
+            ClipboardResult::Read { returned, generation, epoch: asked, outcome }
+        }
+        ClipboardJob::Observe { epoch: asked } => {
+            if gate.claim_observe(asked) {
+                let _ = observe(read);
+            }
+            ClipboardResult::Observed
+        }
+        ClipboardJob::GuestCopy { text, epoch: asked, baseline } => {
+            let outcome = if !gate.claim(asked) {
+                WriteOutcome::Cancelled
+            } else {
+                match observe(read) {
+                    // The host already holds the guest's text: the echo
+                    // of an offer, or the user copied the same text.
+                    Ok(Observed::Text(host)) if host.as_deref() == Some(text.as_str()) => WriteOutcome::Echo,
+                    // The host still holds what it held when the copy
+                    // was made, oversized text included: the copy
+                    // crosses over it.
+                    Ok(host) if matches!(&baseline, Baseline::Known(known) if *known == host) => {
+                        if gate.claim(asked) {
+                            match write(&text) {
+                                Ok(()) => {
+                                    gate.observe(Observed::Text(Some(text.clone())));
+                                    WriteOutcome::Wrote
+                                }
+                                Err(e) => WriteOutcome::Failed(e),
+                            }
+                        } else {
+                            WriteOutcome::Cancelled
+                        }
+                    }
+                    // The host holds something else, changed since the
+                    // copy or never seen before it: the host copy
+                    // stands and the guest copy stays for the Devices
+                    // command.
+                    Ok(_) => WriteOutcome::Superseded,
+                    Err(_) => WriteOutcome::ReadFailed,
+                }
+            };
+            ClipboardResult::GuestCopy { text, epoch: asked, outcome }
+        }
+        ClipboardJob::Manual { text } => {
+            let outcome = match write(&text) {
+                Ok(()) => {
+                    gate.observe(Observed::Text(Some(text.clone())));
+                    WriteOutcome::Wrote
+                }
+                Err(e) => WriteOutcome::Failed(e),
+            };
+            ClipboardResult::Manual { text, outcome }
+        }
+    }
+}
+
+#[test]
+fn a_guest_copy_crosses_only_over_the_host_state_it_was_made_against() {
+    use std::cell::RefCell;
+    let gate = ClipboardGate::new();
+    let epoch = gate.advance();
+    let written = RefCell::new(Vec::new());
+    let mut write = |text: &str| {
+        written.borrow_mut().push(text.to_owned());
+        Ok(())
+    };
+    let guest_copy = |text: &str, baseline: Baseline| ClipboardJob::GuestCopy { text: text.into(), epoch, baseline };
+    // The host already holds the offered text: the echo writes nothing.
+    let result = run_clipboard_job(
+        guest_copy("hello", Baseline::Known(Observed::Text(Some("hello".into())))),
+        &gate,
+        &mut || Ok(Some("hello".into())),
+        &mut write,
+    );
+    assert!(matches!(result, ClipboardResult::GuestCopy { outcome: WriteOutcome::Echo, .. }));
+    // A fresh guest copy while the host still holds what it held when
+    // the copy was made crosses.
+    let result = run_clipboard_job(
+        guest_copy("hello", Baseline::Known(Observed::Text(Some("other".into())))),
+        &gate,
+        &mut || Ok(Some("other".into())),
+        &mut write,
+    );
+    assert!(matches!(result, ClipboardResult::GuestCopy { outcome: WriteOutcome::Wrote, .. }));
+    // Oversized host text that was already there is crossed over: it
+    // cannot be the guest's text, and it is not newer than the copy.
+    let result = run_clipboard_job(
+        guest_copy("hello", Baseline::Known(Observed::TooLarge)),
+        &gate,
+        &mut || Err(ReadFailure::TooLarge),
+        &mut write,
+    );
+    assert!(matches!(result, ClipboardResult::GuestCopy { outcome: WriteOutcome::Wrote, .. }));
+    // A host copy made after the guest copy, before the queued write
+    // commits, is not replaced by the older guest text. The same
+    // holds for the echo arriving after a newer host copy, and for a
+    // host clipboard that turned oversized or was cleared since.
+    for (baseline, host) in [
+        (Baseline::Known(Observed::Text(Some("other".into()))), Ok(Some("newer".to_owned()))),
+        (Baseline::Known(Observed::Text(Some("hello".into()))), Ok(Some("newer".to_owned()))),
+        (Baseline::Known(Observed::Text(Some("other".into()))), Err(ReadFailure::TooLarge)),
+        (Baseline::Known(Observed::Text(Some("other".into()))), Ok(None)),
+        (Baseline::Changed, Ok(Some("newer".to_owned()))),
+        (Baseline::Unknown, Ok(Some("unseen".to_owned()))),
+    ] {
+        let mut host = Some(host);
+        let result = run_clipboard_job(guest_copy("hello", baseline), &gate, &mut || host.take().unwrap(), &mut write);
+        assert!(
+            matches!(result, ClipboardResult::GuestCopy { outcome: WriteOutcome::Superseded, .. }),
+            "a newer or unorderable host copy stands"
+        );
+    }
+    // With no observation at all, a guest copy cannot be ordered
+    // against the host clipboard and stays for the Devices command;
+    // the read that found that out is the next copy's baseline.
+    let fresh = ClipboardGate::new();
+    let fresh_epoch = fresh.advance();
+    let result = run_clipboard_job(
+        ClipboardJob::GuestCopy { text: "hello".into(), epoch: fresh_epoch, baseline: Baseline::Unknown },
+        &fresh,
+        &mut || Ok(Some("unseen".into())),
+        &mut write,
+    );
+    assert!(matches!(result, ClipboardResult::GuestCopy { outcome: WriteOutcome::Superseded, .. }));
+    assert_eq!(fresh.baseline(Instant::now()), Baseline::Known(Observed::Text(Some("unseen".into()))));
+    // A read that fails leaves the copy for the Devices command.
+    let result = run_clipboard_job(
+        guest_copy("hello", Baseline::Known(Observed::Text(Some("other".into())))),
+        &gate,
+        &mut || Err(ReadFailure::Failed("refused".into())),
+        &mut write,
+    );
+    assert!(matches!(result, ClipboardResult::GuestCopy { outcome: WriteOutcome::ReadFailed, .. }));
+    assert_eq!(written.into_inner(), ["hello", "hello"]);
+    // Hiding, pausing or resetting moved the epoch while this waited:
+    // it does not read the host clipboard, let alone write it.
+    gate.advance();
+    let result = run_clipboard_job(
+        guest_copy("late", Baseline::Known(Observed::Text(Some("other".into())))),
+        &gate,
+        &mut || panic!("a cancelled copy must not read"),
+        &mut |_| panic!("a cancelled copy must not write"),
+    );
+    assert!(matches!(result, ClipboardResult::GuestCopy { outcome: WriteOutcome::Cancelled, .. }));
+    // A cancelled poll read does not read either, and an oversized host
+    // clipboard is refused from the limit, not held.
+    let result = run_clipboard_job(
+        ClipboardJob::Read { returned: false, generation: 0, epoch },
+        &gate,
+        &mut || panic!("a cancelled read must not read"),
+        &mut |_| Ok(()),
+    );
+    assert!(matches!(result, ClipboardResult::Read { outcome: ReadOutcome::Cancelled, .. }));
+    let result = run_clipboard_job(
+        ClipboardJob::Read { returned: false, generation: 0, epoch: gate.epoch() },
+        &gate,
+        &mut || Err(ReadFailure::TooLarge),
+        &mut |_| Ok(()),
+    );
+    assert!(matches!(result, ClipboardResult::Read { outcome: ReadOutcome::TooLarge, .. }));
+}
+
+#[test]
+fn the_baseline_knows_what_the_host_held_when_a_copy_was_made() {
+    let gate = ClipboardGate::new();
+    let copied = Instant::now();
+    // Nothing seen yet: the copy cannot be ordered against the host.
+    assert_eq!(gate.baseline(copied), Baseline::Unknown);
+    gate.observe(Observed::Text(Some("host".into())));
+    // Seen after the copy was made, and not seen before it: the host
+    // state may be newer than the copy.
+    assert_eq!(gate.baseline(copied), Baseline::Changed);
+    // A copy made after the observation is judged against it, and
+    // seeing the same state again does not move when it was first
+    // seen, so a copy made between the two sightings keeps it.
+    let later = Instant::now();
+    gate.observe(Observed::Text(Some("host".into())));
+    assert_eq!(gate.baseline(later), Baseline::Known(Observed::Text(Some("host".into()))));
+    // A different state is a change from when it is first seen.
+    gate.observe(Observed::TooLarge);
+    assert_eq!(gate.baseline(later), Baseline::Changed);
+    assert_eq!(gate.baseline(Instant::now()), Baseline::Known(Observed::TooLarge));
+    // A baseline read asked for before a guest copy still runs when
+    // the copy supersedes earlier work, so the copy can be judged
+    // against it; a cancellation stops it like any automatic work.
+    let asked = gate.epoch();
+    gate.advance_copy();
+    let result =
+        run_clipboard_job(ClipboardJob::Observe { epoch: asked }, &gate, &mut || Ok(Some("host".into())), &mut |_| {
+            Ok(())
+        });
+    assert!(matches!(result, ClipboardResult::Observed));
+    assert_eq!(gate.baseline(Instant::now()), Baseline::Known(Observed::Text(Some("host".into()))));
+    let asked = gate.epoch();
+    gate.advance();
+    let result = run_clipboard_job(
+        ClipboardJob::Observe { epoch: asked },
+        &gate,
+        &mut || panic!("a cancelled baseline read must not read"),
+        &mut |_| Ok(()),
+    );
+    assert!(matches!(result, ClipboardResult::Observed));
+}
+
+#[test]
+fn cancelling_never_waits_on_a_blocked_write_and_the_manual_copy_lands_last() {
+    // One worker, one automatic write blocked inside the native
+    // clipboard, a second automatic copy and the manual Devices copy
+    // queued behind it. Cancelling returns while the write is still
+    // blocked; the started write lands, the queued automatic copy is
+    // stale and writes nothing, and the manual copy lands after both,
+    // so it is the final write.
+    let gate = Arc::new(ClipboardGate::new());
+    let epoch = gate.advance();
+    let (jobs, asked) = mpsc::sync_channel::<ClipboardJob>(16);
+    let (done, results) = mpsc::channel::<ClipboardResult>();
+    let (started, writing) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let worker = {
+        let gate = Arc::clone(&gate);
+        let sink = Arc::clone(&written);
+        std::thread::spawn(move || {
+            let mut first = true;
+            clipboard_worker_loop(asked, &done, &gate, &|| {}, &mut || Ok(Some("host".into())), &mut move |text| {
+                if first {
+                    first = false;
+                    let _ = started.send(());
+                    let _ = released.recv();
+                }
+                sink.lock().unwrap().push(text.to_owned());
+                Ok(())
+            });
+        })
+    };
+    let baseline = Baseline::Known(Observed::Text(Some("host".into())));
+    jobs.send(ClipboardJob::GuestCopy { text: "automatic".into(), epoch, baseline: baseline.clone() }).unwrap();
+    writing.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    jobs.send(ClipboardJob::GuestCopy { text: "queued".into(), epoch, baseline }).unwrap();
+    jobs.send(ClipboardJob::Manual { text: "manual".into() }).unwrap();
+    // The cancellation advances the epoch without waiting for the
+    // blocked write: it returns on its own thread well before the
+    // write is released below.
+    let (cancelled, cancelling) = mpsc::channel::<()>();
+    {
+        let gate = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            gate.advance();
+            let _ = cancelled.send(());
+        });
+    }
+    cancelling.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_ne!(gate.epoch(), epoch);
+    assert!(written.lock().unwrap().is_empty(), "the first write is still blocked");
+    release.send(()).unwrap();
+    drop(jobs);
+    worker.join().unwrap();
+    let outcomes: Vec<WriteOutcome> = results
+        .try_iter()
+        .map(|result| match result {
+            ClipboardResult::GuestCopy { outcome, .. } | ClipboardResult::Manual { outcome, .. } => outcome,
+            _ => panic!("a write outcome"),
+        })
+        .collect();
+    assert_eq!(outcomes, [WriteOutcome::Wrote, WriteOutcome::Cancelled, WriteOutcome::Wrote]);
+    assert_eq!(*written.lock().unwrap(), ["automatic", "manual"]);
+}
+
+#[test]
+fn a_cutoff_only_moves_forward_and_a_copy_after_a_resume_crosses_when_processed_late() {
+    // The runner received the running transition, then the guest copy,
+    // and the console processes both in a later batch: the cutoff is the
+    // transition's reception time, so the copy crosses. A copy received
+    // before the transition stays for the Devices command.
+    let resumed = Instant::now();
+    let copied_after = resumed + std::time::Duration::from_millis(1);
+    let copied_before = resumed - std::time::Duration::from_millis(1);
+    assert!(copy_crosses_automatically(copied_after, resumed));
+    assert!(!copy_crosses_automatically(copied_before, resumed));
+    // A transition received before the console was shown or focus
+    // returned, processed after either, does not move the cutoff back
+    // past the later moment and reopen crossing for earlier copies.
+    let shown = resumed + std::time::Duration::from_secs(1);
+    assert_eq!(automatic_since(shown, resumed), shown);
+    assert_eq!(automatic_since(resumed, shown), shown);
+    assert!(!copy_crosses_automatically(copied_after, automatic_since(shown, resumed)));
+}
+
+/// What a guest copy notice is, as far as the notice alone can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestNotice {
+    /// A copy to act on.
+    Fresh,
+    /// Text just offered to the guest, reported back once. The echo and a
+    /// fresh guest copy of the same text look alike here; the host clipboard
+    /// tells them apart.
+    Echo,
+}
+
+/// What automatic clipboard sync remembers between transfers. The last shared text
+/// alone cannot say what the host clipboard holds now, so it never suppresses a
+/// guest copy: only the echo of text just offered to the guest is suppressed, and
+/// only while that echo is still expected.
+#[derive(Default)]
+struct ClipboardSync {
+    /// The last text the queue accepted for the guest, or the host clipboard was
+    /// written with, so a poll does not offer it again until focus returns.
+    seen: Option<String>,
+    /// Text offered to the guest whose report back is still expected. It
+    /// does not expire: whenever the report arrives, the host clipboard
+    /// tells the echo from a fresh copy of the same text.
+    echo: Option<String>,
+    /// Text refused as too large, not offered again until the clipboard changes.
+    refused: Option<String>,
+    /// Text the queue could not take and already reported, retried without
+    /// reporting it again on every poll.
+    failed: Option<String>,
+    /// Counted up on every transfer, so a host read that started before one is
+    /// known stale when it finishes.
+    generation: u64,
+    /// A guest copy with the worker to cross automatically, not yet
+    /// resolved. Cancelling it keeps it for the Devices command.
+    pending: Option<String>,
+    /// A guest copy kept for the Devices command: it did not cross
+    /// automatically, because it was made while automatic crossing was
+    /// closed, its crossing was cancelled by a pause, reset, hide or
+    /// park, a newer host copy stood in its way, or the write failed.
+    /// Its prompt is shown through those transitions and the resume
+    /// after them, until it crosses or a newer guest copy replaces it.
+    fallback: Option<String>,
+    /// A manual Devices copy with the worker. Its prompt is not shown
+    /// while it runs: it lands when the worker reaches it, and only a
+    /// failure brings the prompt back.
+    manual_pending: Option<String>,
+}
+
+impl ClipboardSync {
+    /// Whether a guest copy notice is fresh, or may be the echo of text just
+    /// offered to the guest. The echo is expected once, whenever it comes:
+    /// the host check decides, so a slow agent cannot turn the echo into a
+    /// fresh copy that overwrites newer host text. The same text copied
+    /// again after that is fresh.
+    fn guest_notice(&mut self, text: &str) -> GuestNotice {
+        if self.echo.as_deref() == Some(text) {
+            self.echo = None;
+            GuestNotice::Echo
+        } else {
+            GuestNotice::Fresh
+        }
+    }
+
+    /// Hiding, reopening, pausing or resetting cancels clipboard work
+    /// from before the change. Moving the generation makes a read
+    /// still running stale when it finishes, so it is dropped instead
+    /// of applied after. A guest copy that was crossing automatically
+    /// is kept for the Devices command, with its prompt, unless a
+    /// copy is already kept there: the kept copy is the one the user
+    /// was last told about, and the cancelled one is older. A manual
+    /// copy with the worker is not cancelled.
+    fn cancel_pending(&mut self) {
+        self.generation += 1;
+        if let Some(pending) = self.pending.take()
+            && self.fallback.is_none()
+        {
+            self.fallback = Some(pending);
+        }
+    }
+
+    /// Whether a guest copy is with the worker to cross automatically.
+    fn pending_guest_copy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The worker took a guest copy to cross automatically. It
+    /// replaces any copy kept for the Devices command, which is older
+    /// guest text now.
+    fn guest_copy_queued(&mut self, text: String) {
+        self.pending = Some(text);
+        self.fallback = None;
+    }
+
+    /// A guest copy did not cross automatically and is kept for the
+    /// Devices command: made while crossing was closed, refused by a
+    /// full queue, superseded by a newer host copy, or its write or
+    /// host check failed. It is the latest guest text, so it replaces
+    /// any copy kept before it.
+    fn guest_copy_kept(&mut self, text: &str) {
+        if self.pending.as_deref() == Some(text) {
+            self.pending = None;
+        }
+        self.fallback = Some(text.to_owned());
+    }
+
+    /// A guest copy reached the host clipboard, written by the worker
+    /// or already held there. `current` says its epoch still stands:
+    /// a write that had already started when a cancellation moved the
+    /// epoch lands all the same and counts as the host clipboard's
+    /// contents, but it does not resolve a newer copy of the same
+    /// text queued since. Either way a prompt asking for this text by
+    /// hand is no longer needed.
+    fn guest_copy_wrote(&mut self, text: &str, current: bool) {
+        if current && self.pending.as_deref() == Some(text) {
+            self.pending = None;
+        }
+        if self.fallback.as_deref() == Some(text) {
+            self.fallback = None;
+        }
+        self.wrote_to_host(text.to_owned());
+    }
+
+    /// The worker took the manual Devices copy. The copy is kept as
+    /// the fallback until it lands, with its prompt held back while
+    /// it runs.
+    fn manual_copy_queued(&mut self, text: String) {
+        self.fallback = Some(text.clone());
+        self.manual_pending = Some(text);
+    }
+
+    /// The manual copy landed. A newer guest copy kept for the
+    /// Devices command since is still kept, with its prompt.
+    fn manual_copy_wrote(&mut self, text: &str) {
+        if self.manual_pending.as_deref() == Some(text) {
+            self.manual_pending = None;
+        }
+        if self.fallback.as_deref() == Some(text) {
+            self.fallback = None;
+        }
+        self.wrote_to_host(text.to_owned());
+    }
+
+    /// The manual copy failed. It is kept for the Devices command to
+    /// retry while it is still the guest clipboard's text; a newer
+    /// guest copy since has its own prompt.
+    fn manual_copy_failed(&mut self, text: &str, current: bool) {
+        if self.manual_pending.as_deref() == Some(text) {
+            self.manual_pending = None;
+        }
+        if current {
+            self.fallback = Some(text.to_owned());
+        }
+    }
+
+    /// The prompt for the guest copy kept for the Devices command,
+    /// while no manual copy of it is already with the worker.
+    fn fallback_prompt(&self) -> Option<String> {
+        self.fallback
+            .as_ref()
+            .filter(|text| self.manual_pending.as_deref() != Some(text.as_str()))
+            .map(|text| guest_copy_prompt(text))
+    }
+
+    /// The host clipboard holds text too large to offer. That copy is
+    /// an intervening host change: text seen before it, copied again
+    /// after it, is new and offered again, and an earlier refusal or
+    /// failure for text within the limit no longer suppresses it,
+    /// because the oversized text cannot be that text.
+    fn host_copy_too_large(&mut self) {
+        self.seen = None;
+        self.refused = None;
+        self.failed = None;
+    }
+
+    /// The host text to offer the guest: new text, or the current text again when
+    /// focus returns to the console. Empty text never clears the guest, and refused
+    /// text is not offered again, focus return or not, until the clipboard changes.
+    fn host_offer(&mut self, text: &str, returned: bool) -> Option<String> {
+        if self.refused.as_deref() != Some(text) {
+            self.refused = None;
+        }
+        if self.failed.as_deref() != Some(text) {
+            self.failed = None;
+        }
+        if text.is_empty() {
+            // The host holds no text now, so the same text copied again is
+            // new. The guest clipboard keeps its text either way.
+            self.seen = None;
+            return None;
+        }
+        // A failed offer stays eligible on the next poll, including a focus
+        // re-offer of text already seen, whose return the failed read already
+        // consumed. Refused text stays excluded until the clipboard changes.
+        (self.refused.is_none()
+            && (returned || self.seen.as_deref() != Some(text) || self.failed.as_deref() == Some(text)))
+        .then(|| text.to_owned())
+    }
+
+    /// The queue took the text for the guest. Its report back is the echo to expect.
+    fn offered(&mut self, text: String) {
+        self.generation += 1;
+        self.seen = Some(text.clone());
+        self.echo = Some(text);
+        self.failed = None;
+    }
+
+    /// The text was refused before the queue, as too large.
+    fn offer_refused(&mut self, text: String) {
+        self.refused = Some(text);
+    }
+
+    /// The queue could not take the text. True when this failure is the first for
+    /// the text and is worth reporting; the text stays unseen, so the next poll
+    /// offers it again.
+    fn offer_failed(&mut self, text: String) -> bool {
+        let first = self.failed.as_deref() != Some(&text);
+        self.failed = Some(text);
+        first
+    }
+
+    /// The host clipboard now holds the guest's text. No echo is expected: the
+    /// guest already has it. The write is an intervening host change, so an
+    /// earlier refusal or failure for different text no longer suppresses it:
+    /// copying that text again is a new offer, refused or reported afresh.
+    fn wrote_to_host(&mut self, text: String) {
+        self.generation += 1;
+        if self.refused.as_deref() != Some(&text) {
+            self.refused = None;
+        }
+        if self.failed.as_deref() != Some(&text) {
+            self.failed = None;
+        }
+        self.seen = Some(text);
+        self.echo = None;
+    }
+}
+
+#[test]
+fn automatic_clipboard_sync_does_not_echo_or_suppress_a_fresh_copy() {
+    let mut sync = ClipboardSync::default();
+    // Host text is offered once, again when focus returns, and never while empty.
+    assert_eq!(sync.host_offer("hello", false).as_deref(), Some("hello"));
+    sync.offered("hello".into());
+    assert_eq!(sync.host_offer("hello", false), None);
+    assert_eq!(sync.host_offer("hello", true).as_deref(), Some("hello"));
+    assert_eq!(sync.host_offer("", true), None);
+    // Clearing the host clipboard forgets the seen text, so copying the same
+    // text again offers it as new without waiting for a focus return.
+    assert_eq!(sync.host_offer("hello", false).as_deref(), Some("hello"));
+    sync.offered("hello".into());
+    // The guest reporting the offered text back may be the echo, once, and the
+    // host check decides. Copying the same text again is a fresh copy.
+    assert_eq!(sync.guest_notice("hello"), GuestNotice::Echo);
+    assert_eq!(sync.guest_notice("hello"), GuestNotice::Fresh);
+    // A guest copy written to the host does not suppress the same text copied
+    // again later, whatever the host clipboard held meanwhile.
+    sync.wrote_to_host("copied".into());
+    assert_eq!(sync.guest_notice("other"), GuestNotice::Fresh);
+    assert_eq!(sync.guest_notice("copied"), GuestNotice::Fresh);
+    // Every transfer moves the generation, so a host read from before it is stale.
+    let generation = sync.generation;
+    sync.wrote_to_host("newer".into());
+    assert!(sync.generation > generation);
+    // An echo that comes late is still the echo, for the host check to
+    // decide, not a fresh copy that overwrites newer host text unchecked.
+    sync.offered("stale".into());
+    assert_eq!(sync.guest_notice("stale"), GuestNotice::Echo);
+    assert_eq!(sync.guest_notice("stale"), GuestNotice::Fresh);
+    // Hiding or reopening cancels work from before: the generation moves, so
+    // a read or check started earlier is stale when it finishes.
+    let generation = sync.generation;
+    sync.cancel_pending();
+    assert!(sync.generation > generation);
+}
+
+#[test]
+fn a_refused_or_failed_offer_is_retried_only_as_it_should_be() {
+    let mut sync = ClipboardSync::default();
+    // Oversized text is refused once and not re-offered on a focus return, until
+    // the clipboard changes; then the same text is refused again, with its message.
+    assert_eq!(sync.host_offer("huge", false).as_deref(), Some("huge"));
+    sync.offer_refused("huge".into());
+    assert_eq!(sync.host_offer("huge", false), None);
+    assert_eq!(sync.host_offer("huge", true), None);
+    assert_eq!(sync.host_offer("small", false).as_deref(), Some("small"));
+    sync.offered("small".into());
+    assert_eq!(sync.host_offer("huge", true).as_deref(), Some("huge"));
+    // A queue that could not take the text leaves it unseen, so the next poll
+    // offers it again, and the failure is reported once for that text.
+    assert_eq!(sync.host_offer("queued", false).as_deref(), Some("queued"));
+    assert!(sync.offer_failed("queued".into()));
+    assert_eq!(sync.host_offer("queued", false).as_deref(), Some("queued"));
+    assert!(!sync.offer_failed("queued".into()));
+    sync.offered("queued".into());
+    assert_eq!(sync.host_offer("queued", false), None);
+    assert_eq!(sync.host_offer("queued", true).as_deref(), Some("queued"));
+    // A focus re-offer the queue rejects stays eligible on the next poll,
+    // even though the read already consumed the focus return.
+    assert!(sync.offer_failed("queued".into()));
+    assert_eq!(sync.host_offer("queued", false).as_deref(), Some("queued"));
+    sync.offered("queued".into());
+    // A guest copy written to the host in between ends a refusal: the refused
+    // text copied again is offered, and refused again with its message.
+    assert_eq!(sync.host_offer("huge", false).as_deref(), Some("huge"));
+    sync.offer_refused("huge".into());
+    assert_eq!(sync.host_offer("huge", true), None);
+    sync.wrote_to_host("small".into());
+    assert_eq!(sync.host_offer("huge", false).as_deref(), Some("huge"));
+    // An oversized host copy in between is a host change too: text seen
+    // before it, copied again after it, is offered again instead of
+    // being taken for the text already shared, and a refusal from
+    // before it no longer suppresses the same text or its message.
+    let mut sync = ClipboardSync::default();
+    assert_eq!(sync.host_offer("hello", false).as_deref(), Some("hello"));
+    sync.offered("hello".into());
+    assert_eq!(sync.host_offer("hello", false), None);
+    sync.host_copy_too_large();
+    assert_eq!(sync.host_offer("hello", false).as_deref(), Some("hello"));
+    sync.offer_refused("hello".into());
+    assert_eq!(sync.host_offer("hello", true), None);
+    sync.host_copy_too_large();
+    assert_eq!(sync.host_offer("hello", false).as_deref(), Some("hello"));
+}
+
+#[test]
+fn a_cancelled_guest_copy_keeps_its_devices_prompt_through_pause_and_resume() {
+    let mut sync = ClipboardSync::default();
+    // A guest copy crossing automatically is cancelled by the pause:
+    // it is kept for the Devices command, prompt and all, and the
+    // resume does not clear it. Only crossing, by hand or
+    // automatically, or a newer guest copy takes the prompt away.
+    sync.guest_copy_queued("guest text".into());
+    assert!(sync.pending_guest_copy());
+    assert_eq!(sync.fallback_prompt(), None);
+    sync.cancel_pending();
+    assert!(!sync.pending_guest_copy());
+    let prompt = guest_copy_prompt("guest text");
+    assert_eq!(sync.fallback_prompt().as_deref(), Some(prompt.as_str()));
+    // Resuming and cancelling again keeps the same prompt.
+    sync.cancel_pending();
+    assert_eq!(sync.fallback_prompt().as_deref(), Some(prompt.as_str()));
+    // The manual copy holds the prompt back while it runs, and a
+    // failure brings it back for the retry.
+    sync.manual_copy_queued("guest text".into());
+    assert_eq!(sync.fallback_prompt(), None);
+    sync.manual_copy_failed("guest text", true);
+    assert_eq!(sync.fallback_prompt().as_deref(), Some(prompt.as_str()));
+    sync.manual_copy_queued("guest text".into());
+    sync.manual_copy_wrote("guest text");
+    assert_eq!(sync.fallback_prompt(), None);
+    // A newer guest copy replaces the kept one, and a copy superseded
+    // by a newer host copy is kept the same way.
+    sync.guest_copy_kept("older");
+    sync.guest_copy_queued("newer".into());
+    assert_eq!(sync.fallback_prompt(), None);
+    sync.guest_copy_kept("newer");
+    assert_eq!(sync.fallback_prompt().as_deref(), Some(guest_copy_prompt("newer").as_str()));
+    // A write that had already started when its cancellation landed
+    // still counts: the prompt for its text goes away.
+    sync.guest_copy_wrote("newer", false);
+    assert_eq!(sync.fallback_prompt(), None);
+    assert_eq!(sync.host_offer("newer", false), None);
 }
 
 // Use the image rectangle, excluding letterboxing. Clamp drags that end outside the guest.

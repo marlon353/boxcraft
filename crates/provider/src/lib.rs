@@ -1,8 +1,8 @@
 //! Bounded, one-request protocol behind OS-owned SSH authentication.
 use boxcraft_engine::{Control, Host, Machine, MachineId, Manager, Passthrough, Status};
 pub use boxcraft_remote::{
-    BackendStatus, Capabilities, HostReport, MAX_REPLY, MAX_REQUEST, MachineStatus, Operation, PROTOCOL_VERSION, Power,
-    RemoteControl, Reply, Request, ServerHost,
+    BackendStatus, Capabilities, GuestPreview, HostReport, MAX_REPLY, MAX_REQUEST, MachineStatus, Operation,
+    PROTOCOL_VERSION, Power, RemoteControl, Reply, Request, ServerHost,
 };
 use craft_jsonrpc::{LineError, read_line};
 use serde::Serialize;
@@ -430,7 +430,7 @@ fn exchange(
         if req.version != VERSION {
             return Err("Unsupported provider protocol version".into());
         }
-        execute(req.command, library, allow_power)
+        execute(req.command, library, allow_power, false, Lifetime::SingleRequest)
     })();
     let mut reply = Reply { version: VERSION, result: result.map_err(|err| err.to_string()) };
     if serde_json::to_vec(&reply)?.len() >= MAX_REPLY {
@@ -439,19 +439,45 @@ fn exchange(
     write_frame(output, &reply, MAX_REPLY)
 }
 
-pub fn execute(operation: Operation, library: Option<PathBuf>, allow_power: bool) -> Result<Value, Error> {
-    let headless_power = cfg!(all(target_os = "linux", target_arch = "x86_64"));
-    let managed_state = headless_power || cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    let power_enabled = headless_power && allow_power;
+/// A request may be handled by a short-lived authenticated SSH process or
+/// by a persistent HTTP server. On Windows a managed QEMU child and its disk
+/// lease belong to the process that starts it, so only the latter can start
+/// those guests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lifetime {
+    SingleRequest,
+    Persistent,
+}
+
+fn managed_provider(os: &str, arch: &str) -> bool {
+    matches!((os, arch), ("linux", "x86_64") | ("macos", "aarch64") | ("windows", "x86_64"))
+}
+
+fn provider_power(os: &str, arch: &str, lifetime: Lifetime, allow: bool) -> bool {
+    allow && managed_provider(os, arch) && (os != "windows" || lifetime == Lifetime::Persistent)
+}
+
+pub fn execute(
+    operation: Operation,
+    library: Option<PathBuf>,
+    allow_power: bool,
+    allow_preview: bool,
+    lifetime: Lifetime,
+) -> Result<Value, Error> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let managed_state = managed_provider(os, arch);
+    let power_enabled = provider_power(os, arch, lifetime, allow_power);
+    let preview_enabled = managed_state && allow_preview && lifetime == Lifetime::Persistent;
     match operation {
         Operation::Host {} => {
             let host = Host::probe();
-            let start_from_disk = power_enabled && matches!(host.status, Status::Available { .. });
+            let start_from_disk =
+                power_enabled && matches!(host.status, Status::Available { .. } | Status::NativeReady);
             Ok(json!({
                 "host": host,
                 "operations": {
                     "list": true, "status": true, "managed_state": managed_state,
-                    "start_from_disk": start_from_disk, "power": power_enabled, "interactive_console": false
+                    "start_from_disk": start_from_disk, "power": power_enabled, "preview": preview_enabled, "interactive_console": false
                 },
             }))
         }
@@ -461,6 +487,15 @@ pub fn execute(operation: Operation, library: Option<PathBuf>, allow_power: bool
             let machine = manager.get(id)?;
             let state = if managed_state { Some(manager.machine_state(id)?) } else { None };
             Ok(json!({"id": id, "state": state, "install": manager.install_state(id), "disk": machine.disk }))
+        }
+        Operation::Preview { id } => {
+            if !preview_enabled {
+                return Err("Remote preview is not enabled on this server or supported by its host backend.".into());
+            }
+            let manager = Manager::open(library)?;
+            manager.get(id)?;
+            let frame = manager.capture(id)?;
+            Ok(json!(GuestPreview::from_rgba(id, frame.width, frame.height, &frame.pixels)?))
         }
         Operation::Start { .. } | Operation::Power { .. } if !power_enabled => {
             Err("Remote power is not enabled on this server or supported by its host backend.".into())
@@ -472,7 +507,7 @@ pub fn execute(operation: Operation, library: Option<PathBuf>, allow_power: bool
         }
         Operation::Power { id, action, confirm } => {
             let control = power_control(action, confirm)?;
-            Manager::open(library)?.control(id, control)?;
+            Manager::open(library)?.control(id, control.clone())?;
             Ok(json!({"id": id, "requested": format!("{control:?}")}))
         }
     }
@@ -528,10 +563,19 @@ mod tests {
         } else {
             assert_eq!(status["state"], Value::Null);
         }
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            let host = operation(use_library(), true, Operation::Host {}).unwrap();
-            assert_eq!(host["operations"]["start_from_disk"], false);
-        }
+        let granted = operation(use_library(), true, Operation::Host {}).unwrap();
+        let expected = provider_power(std::env::consts::OS, std::env::consts::ARCH, Lifetime::SingleRequest, true);
+        assert_eq!(granted["operations"]["power"], expected);
+        let persistent = execute(Operation::Host {}, use_library(), true, false, Lifetime::Persistent).unwrap();
+        let supported = managed_provider(std::env::consts::OS, std::env::consts::ARCH);
+        assert_eq!(persistent["operations"]["power"], supported);
+        assert_eq!(persistent["operations"]["preview"], false);
+        let preview = execute(Operation::Host {}, use_library(), false, true, Lifetime::Persistent).unwrap();
+        assert_eq!(preview["operations"]["preview"], supported);
+        assert_eq!(preview["operations"]["power"], false);
+        assert!(execute(Operation::Preview { id }, use_library(), true, false, Lifetime::Persistent).is_err());
+        let ready = matches!(persistent["host"]["status"]["state"].as_str(), Some("available" | "native_ready"));
+        assert_eq!(persistent["operations"]["start_from_disk"], supported && ready);
         assert!(operation(use_library(), false, Operation::Status { id: MachineId::new_v4() }).is_err());
         assert!(operation(use_library(), false, Operation::Start { id }).unwrap_err().contains("not enabled"));
         assert!(
@@ -539,6 +583,20 @@ mod tests {
                 .unwrap_err()
                 .contains("not enabled")
         );
+    }
+
+    #[test]
+    fn remote_power_respects_host_support_and_server_lifetime() {
+        for (os, arch) in [("linux", "x86_64"), ("macos", "aarch64"), ("windows", "x86_64")] {
+            assert!(managed_provider(os, arch));
+            assert!(provider_power(os, arch, Lifetime::Persistent, true));
+            assert!(!provider_power(os, arch, Lifetime::Persistent, false));
+            assert_eq!(provider_power(os, arch, Lifetime::SingleRequest, true), os != "windows");
+        }
+        for (os, arch) in [("linux", "aarch64"), ("windows", "aarch64"), ("macos", "x86_64"), ("freebsd", "x86_64")] {
+            assert!(!managed_provider(os, arch));
+            assert!(!provider_power(os, arch, Lifetime::Persistent, true));
+        }
     }
 
     #[cfg(unix)]

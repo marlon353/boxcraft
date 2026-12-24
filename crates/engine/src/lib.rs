@@ -43,6 +43,8 @@ pub use snaptree::{CurrentState, SnapshotNode, SnapshotRow, SnapshotTree, snapsh
 mod startable;
 mod storage;
 mod support;
+pub mod terminal;
+pub use terminal::SerialTerminal;
 mod wait;
 pub use wait::{DisplayWait, DisplayWaited, MAX_DISPLAY_QUIET, MAX_DISPLAY_WAIT, default_display_threshold};
 pub mod third_party;
@@ -84,10 +86,11 @@ pub use boxcraft_host::bridge::{Bridging, Uplink, UplinkKind, bridging};
 pub use boxcraft_host::gpu_partition;
 pub use boxcraft_host::{
     Activity, Console, Control, Device, Frame, GpuReadiness, GuestExec, GuestInfo, GuestKey, Host, LiveSession,
-    NO_GUEST_AGENT, NOT_CHECKED_ON_HARDWARE, Notice, Passthrough, Readiness3d, RenderNode, SetupStep, Status,
-    boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, compatibility, devices, emulates, find_qemu,
-    gpu_readiness, hypervisor_qemu, live_compatibility, nested_virtualization, open_hypervisor_setup, readiness_3d,
-    renderer, secure_boot_available, secure_boot_microsoft, swtpm, tpm_available, tpm_for, tpm_offered, typed_keys,
+    NO_GUEST_AGENT, NOT_CHECKED_ON_HARDWARE, Notice, Passthrough, Paste, Readiness3d, RenderNode, SetupStep, Status,
+    boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, clipboard_text_limit, clipboard_text_too_large,
+    compatibility, devices, emulates, find_qemu, gpu_readiness, hypervisor_qemu, live_compatibility,
+    nested_virtualization, open_hypervisor_setup, readiness_3d, renderer, secure_boot_available, secure_boot_microsoft,
+    swtpm, tpm_available, tpm_for, tpm_offered, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_host::{Memory as HostMemory, cpu_count as host_cpu_count, memory as host_memory};
@@ -98,9 +101,9 @@ pub use boxcraft_io::osinfo;
 pub use boxcraft_io::{Appliance, Declared, inspect};
 use boxcraft_model::Library;
 pub use boxcraft_model::{
-    Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, Machine, MachineId,
-    Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib, time_label,
-    utc_label,
+    Architecture, Clipboard, Clock, CpuModel, Definition, DiskController, DisplayAdapter, Firmware, GuestReset,
+    Machine, MachineId, Network, NetworkCard, Processor, SecureBoot, Serial, Sort, agent_by_default, balloon_floor_mib,
+    time_label, utc_label,
 };
 
 /// A Unix time in this computer's time zone with its offset, for the desktop. Stored times, names
@@ -155,9 +158,13 @@ pub fn running_changes(saved: &Definition, edited: &Definition) -> Definition {
     }
 }
 
-/// `edited` differs from `saved` only in what [`running_changes`] takes.
+/// `edited` differs from `saved` only in what [`running_changes`] takes. The
+/// clipboard is compared as saving keeps it, so ticking automatic sync with
+/// no direction allowed, which saving drops, is not a change by itself.
 pub fn only_running_changes(saved: &Definition, edited: &Definition) -> bool {
-    running_changes(saved, edited) == *edited
+    let mut edited = edited.clone();
+    edited.clipboard = edited.clipboard.normalized();
+    running_changes(saved, &edited) == edited
 }
 
 impl Manager {
@@ -257,6 +264,12 @@ impl Manager {
     }
 
     fn commit(&mut self, mut next: Library) -> Result<(), Error> {
+        // Retain only what saving writes: automatic sync with no direction is
+        // omitted from the file, so keeping it here would make the next save
+        // through this manager conflict with its own previous one.
+        for machine in &mut next.machines {
+            machine.config.clipboard = machine.config.clipboard.normalized();
+        }
         // Another BoxCraft may have saved since this one read the library. Its change and this one are kept
         // when they touch different machines. Disk operations do not come through here and still refuse.
         for _ in 0..3 {
@@ -336,5 +349,23 @@ mod tests {
         assert!(matches!(first.update(a, named("mine")), Err(Error::Storage(boxcraft_io::Error::Conflict))));
         assert_eq!(Manager::open(Some(first.path.clone())).unwrap().get(a).unwrap().config.name, "A3");
         let _ = c;
+    }
+
+    #[test]
+    fn automatic_sync_with_no_direction_saves_twice_through_one_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let config = Definition {
+            name: "A".into(),
+            clipboard: Clipboard { automatic: true, ..Default::default() },
+            ..Default::default()
+        };
+        let id = manager.create(config.clone()).unwrap();
+        // The retained library matches the file, so editing again is no conflict.
+        assert_eq!(manager.get(id).unwrap().config.clipboard, Clipboard::default());
+        manager.update(id, Definition { name: "A2".into(), ..config.clone() }).unwrap();
+        manager.update(id, Definition { name: "A3".into(), ..config }).unwrap();
+        assert_eq!(Manager::open(Some(path)).unwrap().get(id).unwrap().config.name, "A3");
     }
 }

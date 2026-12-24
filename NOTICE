@@ -4,6 +4,10 @@ Licensed under the MIT License or the Apache License, Version 2.0, at your optio
 (LICENSE-MIT, LICENSE-APACHE). Bundled icons, catalog data and other assets keep their own
 terms; see ATTRIBUTION.md.
 
+Builds made with `CRAFT_FONTS_DIR` embed the interface fonts listed in
+https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md (SIL OFL 1.1; font
+licences are packaged beside the binary as `OFL-<family>.txt`).
+
 Bundled QEMU
 
 A BoxCraft package may include QEMU, its firmware and the libraries it needs, in a folder

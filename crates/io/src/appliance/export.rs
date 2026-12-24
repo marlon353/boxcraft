@@ -165,6 +165,9 @@ mod tests {
     use super::*;
     use crate::appliance::{Declared, raw};
     use boxcraft_model::MachineId;
+    use proptest::collection;
+    use proptest::prelude::{Strategy, any, prop_assert_eq, proptest};
+    use proptest::sample::select;
     use std::io::Cursor;
 
     fn disk(architecture: Architecture, firmware: Firmware) -> Disk {
@@ -236,6 +239,50 @@ mod tests {
         // A disk whose profile was never resolved is not described.
         for unresolved in [disk(Architecture::Native, Firmware::Uefi), disk(Architecture::X86_64, Firmware::Auto)] {
             assert!(descriptor(&config, &unresolved, 4096, 512, false).is_err());
+        }
+    }
+
+    // Names the reader keeps as written: no surrounding whitespace, and markup characters escaped.
+    const NAME: &str = "[A-Za-z0-9<>&\"'_é漢-]([A-Za-z0-9<>&\"' _é漢-]{0,30}[A-Za-z0-9<>&\"'_é漢-])?";
+
+    proptest! {
+        #![proptest_config(craft_testkit::prop::config(256))]
+
+        #[test]
+        fn an_exported_appliance_reads_back_as_written(
+            name in NAME,
+            guest in NAME,
+            cpus in 1_u16..=256,
+            memory_mib in 4_u32..=1 << 20,
+            (architecture, firmware) in select(vec![
+                (Architecture::X86, Firmware::Bios),
+                (Architecture::X86_64, Firmware::Bios),
+                (Architecture::X86_64, Firmware::Uefi),
+                (Architecture::Aarch64, Firmware::Uefi),
+            ]),
+            tpm_left_out in any::<bool>(),
+            sectors in 1_u64..=1 << 20,
+            bytes in (1_usize..=6).prop_flat_map(|n| collection::vec(any::<u8>(), n * 512)),
+        ) {
+            let config = Definition { name, guest, cpus, memory_mib, ..Definition::default() };
+            let capacity = sectors * 512;
+            let length = bytes.len() as u64;
+            let ovf = descriptor(&config, &disk(architecture, firmware), capacity, length, tpm_left_out).unwrap();
+            let mut archive = Vec::new();
+            write_archive(&mut archive, ovf.as_bytes(), bytes.as_slice(), length).unwrap();
+            let (desc, offset, len) = raw::ova(&mut Cursor::new(&archive)).unwrap();
+            let expected = Declared {
+                architecture: Some(architecture),
+                firmware: Some(firmware),
+                guest: Some(config.guest.clone()),
+                cpus: Some(cpus),
+                memory_mib: Some(memory_mib),
+                tpm_left_out,
+            };
+            prop_assert_eq!(&desc.name, &config.name);
+            prop_assert_eq!(desc.declared, expected);
+            prop_assert_eq!(desc.capacity, Some(capacity));
+            prop_assert_eq!(&archive[offset as usize..][..len as usize], bytes.as_slice());
         }
     }
 

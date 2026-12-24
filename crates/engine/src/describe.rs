@@ -176,7 +176,15 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if runner != Runner::Native {
         return qemu_reads(machine, runner == Runner::Linux, key);
     }
-    let _ = (machine, key);
+    let _ = machine;
+    // Hyper-V has no clipboard channel here, so a clipboard choice saved on
+    // another computer does nothing. Apple's framework reads the directions.
+    if key.starts_with("config.clipboard") && runner == Runner::Native && !cfg!(target_os = "macos") {
+        return Here::Unused;
+    }
+    if key == "config.guest_reset" && runner == Runner::Native {
+        return Here::Unused;
+    }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
 }
 
@@ -184,6 +192,22 @@ impl Setting {
     /// Whether a JSON member path, such as `forwards.host_port`, belongs to this setting.
     pub fn holds(&self, path: &str) -> bool {
         path.strip_prefix(self.key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }
+}
+
+/// What the automatic-sync choice does for this machine. Apple's framework shares by
+/// itself when both directions are allowed and ignores the choice, so saying text then
+/// moves only with the Devices commands would be wrong for an Apple-managed disk.
+/// Hyper-V has no clipboard channel, so the choice does nothing there.
+fn automatic_clipboard_about(runner: Runner) -> &'static str {
+    match runner {
+        Runner::Native if cfg!(target_os = "macos") => {
+            "Apple's framework keeps the two clipboards in step by itself when both directions above are allowed, whatever this says. With one direction allowed it shares nothing."
+        }
+        Runner::Native => "Hyper-V has no clipboard channel here, so this choice does nothing on this computer.",
+        Runner::Linux | Runner::Qemu => {
+            "Whether the console keeps the two clipboards in step by itself, in each direction allowed above. Off, text moves only with the console's Devices commands."
+        }
     }
 }
 
@@ -285,6 +309,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             false,
         ),
         row(
+            "config.clipboard.automatic",
+            "Automatic clipboard sync",
+            on(c.clipboard.automatic),
+            automatic_clipboard_about(runner),
+            General,
+            false,
+        ),
+        row(
             "config.guest_agent",
             "Guest agent channel",
             match c.guest_agent {
@@ -292,6 +324,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
                 None => format!("Automatic ({})", on(agent_by_default(&c.guest)).to_lowercase()),
             },
             "A channel to the guest agent, which guest details, file transfer and time sync need. Automatic follows the Guest OS label.",
+            Devices,
+            true,
+        ),
+        row(
+            "config.rng",
+            "Random number generator",
+            on(c.rng),
+            "A VirtIO device that gives the guest random numbers from this computer, so it need not wait for its own at start. A guest without its driver ignores it.",
             Devices,
             true,
         ),
@@ -310,6 +350,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Starts this machine in the background when the BoxCraft desktop opens.",
             General,
             true,
+        ),
+        row(
+            "config.guest_reset",
+            "On guest reset",
+            c.guest_reset.label().into(),
+            "Whether a QEMU disk guest restarts or powers off when it resets. Installer restarts are unchanged.",
+            General,
+            false,
         ),
         row(
             "config.keep_running_on_close",
@@ -398,7 +446,7 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "config.disk_controller",
             "Disk controller",
             c.disk_controller.label().into(),
-            "Where a 64-bit guest finds its disk and CD. IDE is for systems that only look on IDE ports.",
+            "Where a 64-bit guest finds its disks. IDE is for systems that only look on IDE ports. VirtIO block and NVMe need the guest's driver for them and leave the CD on SATA.",
             Storage,
             true,
         ),
@@ -647,7 +695,7 @@ mod tests {
     fn every_saved_setting_is_described_and_a_change_to_it_shows() {
         // Every optional member set away from its default, so each one is written out.
         let full = machine(json!({
-            "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true}, "serial": "log", "tpm": true,
+            "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
             "firmware": "uefi", "architecture": "x86_64", "secure_boot": "capable", "auto_snapshots": 3,
             "processor": {"sockets": 2, "nested": true, "model": "baseline"}, "sound": true, "balloon": true,
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
@@ -709,7 +757,7 @@ mod tests {
         if cfg!(not(target_os = "linux")) {
             assert_eq!(here(&balloon, Runner::Qemu, "config.balloon"), Here::Refused);
             assert_eq!(here(&pc, Runner::Qemu, "config.balloon"), Here::Unused);
-            // Both clipboard members belong to the one feature, which a Mac's QEMU also gives.
+            // The clipboard members belong to the one feature, which a Mac's QEMU also gives.
             let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": false}}));
             let clipboard = if cfg!(target_os = "macos") { Here::Used } else { Here::Refused };
             assert_eq!(here(&shared, Runner::Qemu, "config.clipboard.to_host"), clipboard);
@@ -718,6 +766,32 @@ mod tests {
             assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
+    }
+
+    #[test]
+    fn automatic_clipboard_sync_is_described_as_apples_framework_ignoring_it() {
+        // A QEMU disk keeps the manual-only explanation; an Apple-managed disk does not,
+        // because the framework shares automatically there whatever the choice says.
+        assert!(automatic_clipboard_about(Runner::Linux).contains("Devices commands"));
+        assert!(automatic_clipboard_about(Runner::Qemu).contains("Devices commands"));
+        let native = automatic_clipboard_about(Runner::Native);
+        if cfg!(target_os = "macos") {
+            assert!(native.contains("whatever this says") && !native.contains("Devices commands"), "{native}");
+        } else {
+            // Hyper-V: no clipboard channel, and the row reads as unused here.
+            assert!(native.contains("does nothing"), "{native}");
+            let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": true, "automatic": true}}));
+            let rows = describe_for(&shared, Runner::Native);
+            for key in ["config.clipboard.to_guest", "config.clipboard.to_host", "config.clipboard.automatic"] {
+                let row = rows.iter().find(|row| row.key == key).unwrap();
+                assert_eq!(row.here, Here::Unused, "{key}");
+            }
+        }
+        // The row itself carries that explanation, for the configuration page and
+        // `config --explain` alike.
+        let rows = describe_for(&machine(json!({})), Runner::Native);
+        let row = rows.iter().find(|row| row.key == "config.clipboard.automatic").unwrap();
+        assert_eq!(row.about, automatic_clipboard_about(Runner::Native));
     }
 
     #[test]

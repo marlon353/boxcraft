@@ -85,6 +85,7 @@ choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 // Virgl gives the guest OpenGL through the host's GPU, and Venus adds Vulkan. Both are QEMU guests on Linux only.
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO", Virgl => "VirtIO 3D (OpenGL)", Venus => "VirtIO 3D (OpenGL and Vulkan)");
 choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
+choices!(GuestReset, Restart, Restart => "Restart", Shutdown => "Power off" | "power-off");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
 // Capable: a Secure Boot firmware build with no keys enrolled, which checks no signatures.
 // Enforcing: the same with the keys the host's variables template has enrolled.
@@ -99,8 +100,9 @@ impl SecureBoot {
 choices!(Clock, Utc, Utc => "UTC", Local => "Host local time");
 // The network card of a QEMU guest. Systems older than about 2001 have no driver for the e1000.
 choices!(NetworkCard, E1000, E1000 => "Intel e1000", Pcnet => "AMD PCnet");
-// Where a 64-bit QEMU guest finds its disk and CD. A 32-bit guest always has IDE.
-choices!(DiskController, Sata, Sata => "SATA", Ide => "IDE");
+// Where a 64-bit QEMU guest finds its disks. A 32-bit guest always has IDE. The CD stays on SATA with
+// VirtIO block and NVMe, whose labels are also what the Arm board's guests get.
+choices!(DiskController, Sata, Sata => "SATA", Ide => "IDE", Virtio => "VirtIO block", Nvme => "NVMe");
 // "Added" keeps the order machines were saved in, so an untouched list looks as it always did.
 choices!(Sort, Added, Added => "Date added", Name => "Name", Started => "Last started");
 // The names people read in the desktop and the docs, and the usual ones elsewhere, also select an architecture.
@@ -243,36 +245,119 @@ impl Architecture {
     }
 }
 
-/// Opt-in text clipboard sharing with the embedded console, one choice per direction.
-/// Nothing is shared unless the guest runs spice-vdagent.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Opt-in text clipboard sharing with the embedded console, one choice per direction. The
+/// directions allow the console's Devices commands. Keeping the two clipboards in step
+/// automatically is a further choice of its own, off until chosen, so a machine saved before
+/// it existed keeps the manual behaviour. Nothing is shared unless the guest runs spice-vdagent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clipboard {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub to_guest: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub to_host: bool,
+    /// Keep the host and guest clipboards in step automatically while the console is shown,
+    /// in each direction allowed above. Written only with a direction it can act in: on its
+    /// own it shares nothing, and leaving it out keeps the library readable by builds that
+    /// predate the choice.
+    #[serde(default)]
+    pub automatic: bool,
+}
+
+impl Serialize for Clipboard {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if self.to_guest {
+            map.serialize_entry("to_guest", &true)?;
+        }
+        if self.to_host {
+            map.serialize_entry("to_host", &true)?;
+        }
+        if self.automatic && !self.is_off() {
+            map.serialize_entry("automatic", &true)?;
+        }
+        map.end()
+    }
 }
 
 impl Clipboard {
     /// Largest UTF-8 text passed in either direction. Longer text is refused, never truncated.
     pub const MAX_BYTES: usize = 64 * 1024;
 
+    /// The value saving and reloading produces: automatic sync with no direction
+    /// it can act in is left out of the file, so it does not survive a round trip.
+    /// Retaining the unnormalized value would make the next save through the same
+    /// manager compare against a disk state it never wrote and report a conflict.
+    pub fn normalized(self) -> Self {
+        Self { automatic: self.automatic && !self.is_off(), ..self }
+    }
+
+    /// No direction is allowed, so nothing is shared, whatever automatic sync says.
     pub fn is_off(&self) -> bool {
         !(self.to_guest || self.to_host)
+    }
+
+    /// No direction is allowed, so the definition leaves the clipboard out altogether.
+    /// Automatic sync alone shares nothing and is not kept.
+    pub fn is_absent(&self) -> bool {
+        self.is_off()
     }
 
     /// Apple's framework shares in both directions or not at all, so a Mac shares only when both are allowed.
     pub fn both(&self) -> bool {
         self.to_guest && self.to_host
     }
+
+    /// Automatic sync may send host text to the guest: chosen, and that direction allowed.
+    pub fn syncs_to_guest(&self) -> bool {
+        self.automatic && self.to_guest
+    }
+
+    /// Automatic sync may copy guest text to the host: chosen, and that direction allowed.
+    pub fn syncs_to_host(&self) -> bool {
+        self.automatic && self.to_host
+    }
 }
 
 #[test]
 fn a_host_that_cannot_limit_a_direction_shares_only_when_both_are_allowed() {
     for (to_guest, to_host) in [(false, false), (true, false), (false, true), (true, true)] {
-        assert_eq!(Clipboard { to_guest, to_host }.both(), to_guest && to_host);
+        assert_eq!(Clipboard { to_guest, to_host, automatic: false }.both(), to_guest && to_host);
     }
+}
+
+#[test]
+fn automatic_clipboard_sync_is_off_until_chosen_and_each_direction_still_gates_it() {
+    // A machine saved before automatic sync existed keeps the manual Devices behaviour.
+    let saved: Clipboard = serde_json::from_str(r#"{"to_guest":true,"to_host":true}"#).unwrap();
+    assert!(!saved.automatic && !saved.syncs_to_guest() && !saved.syncs_to_host());
+    for automatic in [false, true] {
+        for (to_guest, to_host) in [(false, false), (true, false), (false, true), (true, true)] {
+            let clipboard = Clipboard { to_guest, to_host, automatic };
+            assert_eq!(clipboard.syncs_to_guest(), automatic && to_guest);
+            assert_eq!(clipboard.syncs_to_host(), automatic && to_host);
+            // Automatic sync alone shares nothing and asks for no agent channel.
+            assert_eq!(clipboard.is_off(), !(to_guest || to_host));
+        }
+    }
+    // The choice is kept as saved with a direction it can act in. On its own it shares
+    // nothing, so it is left out and a build that predates it still reads the library;
+    // an untouched machine writes no clipboard member at all either.
+    let config = Definition {
+        clipboard: Clipboard { to_host: true, automatic: true, ..Default::default() },
+        ..Default::default()
+    };
+    let written = serde_json::to_string(&config).unwrap();
+    assert!(written.contains(r#""clipboard":{"to_host":true,"automatic":true}"#), "{written}");
+    assert_eq!(serde_json::from_str::<Definition>(&written).unwrap(), config);
+    let alone = Definition { clipboard: Clipboard { automatic: true, ..Default::default() }, ..Default::default() };
+    assert!(!serde_json::to_string(&alone).unwrap().contains("clipboard"));
+    // Normalizing is exactly what a save and reload does to that choice, and it
+    // leaves a choice with a direction alone.
+    assert_eq!(alone.clipboard.normalized(), Clipboard::default());
+    assert_eq!(config.clipboard.normalized(), config.clipboard);
+    assert!(!serde_json::to_string(&Definition::default()).unwrap().contains("clipboard"));
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -302,7 +387,7 @@ pub struct Definition {
     /// Guest monitors on a QEMU disk boot on Linux: 1 or 2. Left out while 1.
     #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
     pub monitors: u8,
-    #[serde(default, skip_serializing_if = "Clipboard::is_off")]
+    #[serde(default, skip_serializing_if = "Clipboard::is_absent")]
     pub clipboard: Clipboard,
     /// One guest serial port for a QEMU disk boot on Linux: a capped log file or a private socket in the machine folder.
     #[serde(default, skip_serializing_if = "Serial::is_off")]
@@ -350,6 +435,9 @@ pub struct Definition {
     /// Closing the desktop window leaves this guest running without asking. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_running_on_close: bool,
+    /// What a QEMU disk guest does when it requests a reboot. Omitted for the default restart.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub guest_reset: GuestReset,
     /// The network card of a QEMU guest. Left out while e1000.
     #[serde(default, skip_serializing_if = "is_default")]
     pub network_card: NetworkCard,
@@ -359,6 +447,10 @@ pub struct Definition {
     /// Whether a QEMU disk guest has the guest agent channel. Left out to follow the guest label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
+    /// A VirtIO random number generator fed from the host's /dev/urandom on a QEMU disk boot. A new machine
+    /// has it, while one saved without it stays without, so its devices and any saved state keep fitting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rng: bool,
     /// A partition of this computer's GPU for a Windows guest on a Windows host's Hyper-V. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu_partition: bool,
@@ -423,9 +515,11 @@ impl Default for Definition {
             autostart: false,
             clock: Clock::default(),
             keep_running_on_close: false,
+            guest_reset: GuestReset::Restart,
             network_card: NetworkCard::default(),
             disk_controller: DiskController::default(),
             guest_agent: None,
+            rng: true,
             gpu_partition: false,
         }
     }
@@ -469,7 +563,7 @@ pub enum Invalid {
     #[error("Name a bridge of at most 100 characters, without line breaks or control characters")]
     Bridge,
     #[error(
-        "Secure Boot needs UEFI firmware and a 64-bit machine on the SATA disk controller. Choose UEFI, or turn Secure Boot off."
+        "Secure Boot needs UEFI firmware and a 64-bit machine on a disk controller other than IDE. Choose UEFI, or turn Secure Boot off."
     )]
     SecureBoot,
     #[error("{0}")]
