@@ -6,6 +6,10 @@ The workspace layout follows Storytold's [CADCraft](https://github.com/storytold
 
 Oracle VirtualBox and VMware Workstation Pro are independent reference products. See [the behavior sources](docs/FEATURES.md). BoxCraft uses the host's QEMU, or one bundled with a package as a separate, unmodified program with its source published beside the release; see [bundled software](docs/BUNDLED-SOFTWARE.md) and [NOTICE](NOTICE). BoxCraft bundles no OS installers. Its packages carry one set of guest drivers and tools, [the VirtIO drivers for Windows](#virtio-drivers-for-windows-bundled), unchanged; what it [downloads at your request](#software-downloaded-at-your-request) is listed below.
 
+## Benchmark dependencies and fixtures
+
+The isolated `benchmarks/` workspace uses [Criterion.rs](https://github.com/criterion-rs/criterion.rs) (0.8.2, declared MIT OR Apache-2.0; MIT used here). It is not linked into BoxCraft. `benchmarks/disk_import.rs` generates its own 16 MiB raw input of repeated `0x5a` bytes under BoxCraft's MIT OR Apache-2.0 licence. No guest image or external data is included.
+
 ## Test data for remote nodes
 
 The JSON answers in `crates/provider/src/pve.rs` (test module), `crates/ui-egui/src/remote.rs` (test module) and `scripts/smoke-node.py` were written by hand for this project from the field names and types in the published Proxmox VE 9.3.1 API viewer and manual pages (<https://pve.proxmox.com/pve-docs/>, read 2026-12-21). Every name, number and identifier in them is made up. Nothing was copied from a node, a sample output or source code. Proxmox is a trademark of Proxmox Server Solutions GmbH; no affiliation or endorsement is implied.
