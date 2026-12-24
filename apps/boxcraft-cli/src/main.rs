@@ -1062,31 +1062,6 @@ fn serial_socket_response(id: MachineId, socket: &Path, listening: bool, macos: 
     response
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {
-        let id = "6ca08a5b-259c-46ff-b9a6-5d1b95406f33".parse().unwrap();
-        let fits_dir = format!("/{}", "a".repeat(95));
-        let long_dir = format!("/{}é", "a".repeat(94));
-        let fits = Path::new(&fits_dir).join("serial");
-        let long = Path::new(&long_dir).join("serial");
-        assert!(serial_socket_response(id, &fits, true, true).get("socket_relative").is_none());
-        assert!(serial_socket_response(id, &long, true, false).get("socket_relative").is_none());
-
-        let answer = serial_socket_response(id, &long, true, true);
-        assert_eq!(answer["socket"], json!(long));
-        assert_eq!(answer["listening"], true);
-        let relative = &answer["socket_relative"];
-        let directory = Path::new(relative["directory"].as_str().unwrap());
-        let name = Path::new(relative["path"].as_str().unwrap());
-        assert!(name.is_relative());
-        assert_eq!(directory.join(name), long);
-    }
-}
-
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     // Read only: nothing is created. What is wrong with the file goes to stderr, as every diagnostic does.
     let (preferred, notes, _) = boxcraft_engine::PreferenceStore::read();
@@ -2183,4 +2158,29 @@ fn macos_download(
         Some((manager, id)) => manager.download_macos_install(id, &image, directory, &mut progress)?,
         None => boxcraft_engine::download_macos(&image, directory, &mut progress)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {
+        let id = "6ca08a5b-259c-46ff-b9a6-5d1b95406f33".parse().unwrap();
+        let fits_dir = format!("/{}", "a".repeat(95));
+        let long_dir = format!("/{}é", "a".repeat(94));
+        let fits = Path::new(&fits_dir).join("serial");
+        let long = Path::new(&long_dir).join("serial");
+        assert!(serial_socket_response(id, &fits, true, true).get("socket_relative").is_none());
+        assert!(serial_socket_response(id, &long, true, false).get("socket_relative").is_none());
+
+        let answer = serial_socket_response(id, &long, true, true);
+        assert_eq!(answer["socket"], json!(long));
+        assert_eq!(answer["listening"], true);
+        let relative = &answer["socket_relative"];
+        let directory = Path::new(relative["directory"].as_str().unwrap());
+        let name = Path::new(relative["path"].as_str().unwrap());
+        assert!(name.is_relative());
+        assert_eq!(directory.join(name), long);
+    }
 }

@@ -16,6 +16,7 @@ mod keys;
 mod live;
 mod macos;
 pub mod pointer;
+mod sandbox;
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) use console::check_send_file;
 pub use console::{Console, Control, Frame, Notice, Paste, clipboard_text_limit, clipboard_text_too_large};
@@ -75,6 +76,9 @@ pub struct Activity {
     pub remote_display: Option<String>,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod vnc_probe;
+
 /// What the QEMU guest agent or Hyper-V's key-value daemon in a running guest reports. The guest writes every field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GuestInfo {
@@ -107,6 +111,9 @@ pub struct Host {
     /// The QEMU system emulator for this host's architecture that BoxCraft would start. Absent when none is found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qemu: Option<Qemu>,
+    /// Whether the Linux x86-64 emulator lists VNC. Absent if unknown or not probed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qemu_vnc: Option<bool>,
     /// Why guests use `backend` rather than QEMU, on a host where QEMU is the first choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
@@ -119,6 +126,9 @@ pub struct Qemu {
     /// The first line QEMU prints for `--version`, or why it printed none.
     pub version: String,
     pub origin: boxcraft_model::tools::Origin,
+    /// On Linux, whether this QEMU binary supports `-sandbox` seccomp filtering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seccomp_sandbox: Option<bool>,
 }
 
 impl Qemu {
@@ -136,7 +146,8 @@ impl Qemu {
             .output()
             .map(|out| version_line(&String::from_utf8_lossy(&out.stdout)))
             .unwrap_or_else(|e| format!("could not run ({e})"));
-        Some(Self { path: found.path, version, origin: found.origin })
+        let seccomp_sandbox = cfg!(target_os = "linux").then(|| sandbox::probe(&found.path));
+        Some(Self { path: found.path, version, origin: found.origin, seccomp_sandbox })
     }
 
     /// "11.1.4, bundled" for display.
@@ -196,13 +207,19 @@ impl Host {
         Self::with(backend, status, fallback)
     }
     fn with(backend: &'static str, status: Status, fallback: Option<String>) -> Self {
+        let qemu = Qemu::probe();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let qemu_vnc = qemu.as_ref().and_then(|qemu| vnc_probe::support(qemu.path.as_os_str()));
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let qemu_vnc = None;
         Self {
             os: OS,
             arch: ARCH,
             backend,
             parallelism: std::thread::available_parallelism().ok().map(usize::from),
             status,
-            qemu: Qemu::probe(),
+            qemu,
+            qemu_vnc,
             fallback,
         }
     }

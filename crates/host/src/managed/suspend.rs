@@ -167,10 +167,19 @@ impl Saved {
 
     /// Refuse a start that would give the saved memory other hardware or another disk.
     pub(super) fn fits(&self, now: &Launch, files: &[&Path]) -> Result<(), String> {
-        // The serial log of a socket port is the host's copy of the output, not the guest's hardware, so a
-        // state saved before socket ports kept one still resumes.
+        // The serial log of a socket port and the host `-sandbox` seccomp policy are host-side
+        // choices, not virtual guest hardware, so a state saved before they existed still resumes.
         let guest = |args: &[String]| -> Vec<String> {
-            args.iter().map(|arg| arg.replace(super::serial::SOCKET_LOG, "")).collect()
+            let mut out = Vec::with_capacity(args.len());
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "-sandbox" {
+                    let _ = iter.next();
+                    continue;
+                }
+                out.push(arg.replace(super::serial::SOCKET_LOG, ""));
+            }
+            out
         };
         if guest(&now.args) != guest(&self.launch.args) {
             return Err(CHANGED.into());
@@ -391,6 +400,19 @@ fn a_resume_is_refused_when_the_arguments_or_the_disk_changed_since_the_suspend(
     let (old, _) = folder_with_state(&port(before));
     let logged = port(&format!("{before}{}", super::serial::SOCKET_LOG));
     Saved::load(old.path()).unwrap().fits(&Launch { token: MachineId::new_v4(), ..logged }, &[]).unwrap();
+    // Host-side `-sandbox` confinement changes neither guest hardware nor migration layout.
+    let sandboxed = launch(&[
+        "qemu",
+        "-m",
+        "512M",
+        "-name",
+        "BoxCraft-SESSION",
+        "-sandbox",
+        "on,obsolete=deny,resourcecontrol=deny",
+    ]);
+    saved.fits(&sandboxed, &files).unwrap();
+    let (from_sandboxed, _) = folder_with_state(&sandboxed);
+    Saved::load(from_sandboxed.path()).unwrap().fits(&same, &[]).unwrap();
     // Another disk state under the saved memory would damage the disk: a restored snapshot, a resize.
     fs::write(&disk, b"another disk").unwrap();
     assert_eq!(saved.fits(&same, &files).err().as_deref(), Some(DISK_CHANGED));
