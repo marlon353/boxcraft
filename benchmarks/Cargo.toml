@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "boxcraft-benchmarks"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+boxcraft-engine = { path = "../crates/engine" }
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3"
+
+[[bench]]
+name = "disk_import"
+path = "disk_import.rs"
+harness = false
+
+[profile.release]
+lto = "thin"
