@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Serve authenticated BoxCraft remote provider requests")]
+#[command(version = boxcraft_engine::BUILD_VERSION, about = "Serve authenticated BoxCraft remote provider requests")]
 struct Args {
     /// Inventory file, defaulting to the server account's library (stdio SSH subsystem mode).
     #[arg(long)]
