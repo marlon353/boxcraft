@@ -456,6 +456,9 @@ pub struct Definition {
     /// IDE puts a 64-bit QEMU guest on the legacy PC a 32-bit guest always has. Left out while SATA.
     #[serde(default, skip_serializing_if = "is_default")]
     pub disk_controller: DiskController,
+    /// The QEMU system disk serial. Empty keeps the controller default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk_serial: String,
     /// Whether a QEMU disk guest has the guest agent channel. Left out to follow the guest label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
@@ -531,6 +534,7 @@ impl Default for Definition {
             boot_menu: BootMenu::Default,
             network_card: NetworkCard::default(),
             disk_controller: DiskController::default(),
+            disk_serial: String::new(),
             guest_agent: None,
             rng: true,
             gpu_partition: false,
@@ -569,6 +573,8 @@ pub enum Invalid {
     Memory,
     #[error("Choose 1–1048576 GiB of disk space")]
     Disk,
+    #[error("Disk serial can have up to 20 ASCII letters, digits, dots, underscores or hyphens")]
+    DiskSerial,
     #[error("Keep at most 32 automatic snapshots")]
     AutoSnapshots,
     #[error("Choose a network delay of 0–1000 ms")]
@@ -620,7 +626,17 @@ impl Definition {
     /// Hyper-V switch names are free text. Linux interface names are at most 15 bytes.
     pub const MAX_BRIDGE_CHARS: usize = 100;
 
+    /// Use the same conservative serial format for ATA, VirtIO and NVMe.
+    pub fn checked_disk_serial(&self) -> Result<Option<&str>, Invalid> {
+        let serial = &self.disk_serial;
+        if serial.len() > 20 || !serial.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            return Err(Invalid::DiskSerial);
+        }
+        Ok((!serial.is_empty()).then_some(serial.as_str()))
+    }
+
     pub fn validate(&self) -> Result<(), Invalid> {
+        self.checked_disk_serial()?;
         for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest), ("Group", &self.group)] {
             if (value.is_empty() && label != "Group")
                 || value.trim() != value
@@ -735,10 +751,23 @@ pub struct SnapshotHardware {
     pub network_card: NetworkCard,
     #[serde(default, skip_serializing_if = "is_default")]
     pub disk_controller: DiskController,
+    /// The QEMU system disk serial. Empty keeps the controller default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk_serial: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rng: bool,
+}
+
+#[test]
+fn a_checkpoint_restores_the_configured_system_disk_serial() {
+    let definition = Definition { disk_serial: "LAB-A.42".into(), ..Definition::default() };
+    let saved = serde_json::to_string(&SnapshotHardware::from_definition(&definition)).unwrap();
+    let hardware: SnapshotHardware = serde_json::from_str(&saved).unwrap();
+    let mut restored = Definition::default();
+    hardware.apply_to(&mut restored);
+    assert_eq!(restored.checked_disk_serial().unwrap(), Some("LAB-A.42"));
 }
 
 impl SnapshotHardware {
@@ -760,6 +789,7 @@ impl SnapshotHardware {
             boot_menu: config.boot_menu,
             network_card: config.network_card,
             disk_controller: config.disk_controller,
+            disk_serial: config.disk_serial.clone(),
             guest_agent: config.guest_agent,
             rng: config.rng,
         }
@@ -782,6 +812,7 @@ impl SnapshotHardware {
         config.boot_menu = self.boot_menu;
         config.network_card = self.network_card;
         config.disk_controller = self.disk_controller;
+        config.disk_serial.clone_from(&self.disk_serial);
         config.guest_agent = self.guest_agent;
         config.rng = self.rng;
     }
