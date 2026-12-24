@@ -1515,7 +1515,23 @@ pub mod serial;
 pub mod suspend;
 
 pub fn start(plan: Boot<'_>) -> Result<LiveSession, String> {
-    begin(plan, None)
+    begin(plan, None, None)
+}
+
+/// Starts a linked-disk guest. The caller retains the checked file handle until launch returns.
+#[cfg(target_os = "linux")]
+pub fn start_linked(plan: Boot<'_>, base: &Path) -> Result<LiveSession, String> {
+    if plan.key.is_some()
+        || !plan.data.is_empty()
+        || plan.setup.is_some()
+        || plan.efi.is_some()
+        || plan.optical.is_some()
+        || plan.floppy.is_some()
+        || !plan.devices.is_empty()
+    {
+        return Err("A linked disk can only boot on its own".into());
+    }
+    begin(plan, None, Some(base))
 }
 
 /// Start a suspended guest from its saved state. It gets the disc it was started with, whatever
@@ -1529,10 +1545,10 @@ pub fn resume(plan: Boot<'_>) -> Result<LiveSession, String> {
         disc_prompt: saved.launch.disc_prompt,
         ..plan
     };
-    begin(plan, Some(&saved))
+    begin(plan, Some(&saved), None)
 }
 
-fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>) -> Result<LiveSession, String> {
+fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>, linked_raw: Option<&Path>) -> Result<LiveSession, String> {
     let (dir, cfg) = (plan.dir, plan.config);
     let mut known = vec![plan.image];
     known.extend(plan.data.iter().map(PathBuf::as_path));
@@ -1565,7 +1581,7 @@ fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>) -> Result<LiveSession, 
     if saved.is_some() {
         log::record(dir, &known, "Resuming from the saved state.");
     }
-    let result = launch(plan, &known, saved);
+    let result = launch(plan, &known, saved, linked_raw);
     if let Err(error) = &result {
         log::record(dir, &known, &format!("Start failed. {error}"));
     }
@@ -1945,7 +1961,12 @@ impl LinuxOnly {
 }
 
 /// The QEMU invocation for a plan. Building it starts nothing and writes nothing.
+#[cfg(test)]
 fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
+    command_for_disk(plan, run, None)
+}
+
+fn command_for_disk(plan: &Boot<'_>, run: &Instance, linked_raw: Option<&Path>) -> Result<Command, String> {
     let cfg = plan.config;
     let arm = cfg.architecture.resolved() == Architecture::Aarch64;
     let windows_arm = windows_arm(cfg);
@@ -2048,6 +2069,9 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         Ok(file)
     };
     let mut system = json!({"driver":"qcow2","node-name":"system","backing":null,"file":file(plan.image)?});
+    if let Some(base) = linked_raw {
+        system["backing"] = json!({"driver":"raw","read-only":true,"file":file(base)?});
+    }
     if plan.key.is_some() {
         // The arguments only name the secret. `launch` writes the passphrase to standard input.
         cmd.args(["-object", "secret,id=disk-key,file=/dev/stdin"]);
@@ -2200,7 +2224,7 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         emulated: false,
         balloon: plan.config.balloon,
     };
-    let cmd = command(plan, &run)?;
+    let cmd = command_for_disk(plan, &run, None)?;
     let token = run.name();
     Ok(std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
@@ -2208,7 +2232,12 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Result<LiveSession, String> {
+fn launch(
+    plan: Boot<'_>,
+    known: &[&Path],
+    saved: Option<&suspend::Saved>,
+    linked_raw: Option<&Path>,
+) -> Result<LiveSession, String> {
     let cfg = plan.config;
     preflight(cfg, plan.setup.is_some())?;
     if Instance::load(plan.dir, plan.id).is_ok_and(|run| run.running()) {
@@ -2231,7 +2260,7 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
     if !cfg!(target_os = "linux") {
         unavailable_here(&plan, &run)?;
     }
-    let mut cmd = command(&plan, &run)?;
+    let mut cmd = command_for_disk(&plan, &run, linked_raw)?;
     let record = suspend::Launch::new(&plan, &run, &cmd);
     if let Some(saved) = saved {
         saved.fits(&record, &suspend::written(plan.image, plan.data, plan.efi))?;
