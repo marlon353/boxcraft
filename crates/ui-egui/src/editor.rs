@@ -2,7 +2,7 @@ use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, BootMenu, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware,
     GuestReset, Machine, MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan,
-    Status, agent_by_default, describe, live_compatibility,
+    SoundModel, Status, agent_by_default, describe, live_compatibility,
 };
 use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
@@ -331,6 +331,7 @@ pub struct Editor {
     processor: Processor,
     serial: Serial,
     sound: bool,
+    sound_model: SoundModel,
     balloon: bool,
     overcommit: bool,
     network_delay: String,
@@ -459,6 +460,7 @@ impl Editor {
             processor: config.processor,
             serial: config.serial,
             sound: config.sound,
+            sound_model: config.sound_model,
             balloon: config.balloon,
             overcommit: config.overcommit,
             network_delay: config.network_delay_ms.to_string(),
@@ -538,6 +540,7 @@ impl Editor {
         self.processor = config.processor;
         self.serial = config.serial;
         self.sound = config.sound;
+        self.sound_model = config.sound_model;
         self.balloon = config.balloon;
         self.network_delay = config.network_delay_ms.to_string();
         self.clock = config.clock;
@@ -687,6 +690,7 @@ impl Editor {
             },
             serial: self.serial,
             sound: self.sound,
+            sound_model: self.sound_model,
             balloon: self.balloon,
             overcommit: self.overcommit,
             network_delay_ms: self
@@ -2060,6 +2064,10 @@ impl Editor {
         {
             SoundView::Editable(note) => {
                 Checkbox::new(Bind::bound(&mut self.sound)).label("Play guest sound on this computer").show(ui);
+                let arm = self.architecture.resolved() == Architecture::Aarch64;
+                choices_where(ui, "Sound model", &mut self.sound_model, SoundModel::ALL, SoundModel::label, |choice| {
+                    (arm && choice == SoundModel::Ac97).then_some("AC97 needs an x86 or x86-64 guest.")
+                });
                 caption(ui, note);
             }
             SoundView::ReadOnly(note) => {
@@ -2069,6 +2077,11 @@ impl Editor {
             SoundView::Elsewhere => {
                 elsewhere(ui, "Sound", if self.sound { "On" } else { "Off" }, "Sound is");
             }
+        }
+        if !qemu_sound && self.sound_model == SoundModel::Ac97 {
+            choices_where(ui, "Sound model", &mut self.sound_model, SoundModel::ALL, SoundModel::label, |choice| {
+                (choice == SoundModel::Ac97).then_some("AC97 needs an x86 or x86-64 QEMU disk guest.")
+            });
         }
     }
 }
@@ -2083,9 +2096,9 @@ enum SoundView {
 fn sound_view(macos: bool, apple_host: bool, qemu_sound: bool, macos_guest: bool, fixed_disk: bool) -> SoundView {
     if qemu_sound {
         SoundView::Editable(if macos {
-            "Off by default. Adds an Intel HD Audio card for playback through CoreAudio at the next disk boot. The guest gets no microphone. Adjust or mute it with this Mac's volume controls. Guided installs and live ISO sessions have no sound."
+            "Off by default. Plays sound through CoreAudio at the next disk boot. Default gives the guest Intel HD Audio. No host microphone is connected. Adjust or mute it with this Mac's volume controls. Guided installs and live ISO sessions have no sound."
         } else {
-            "Off by default. Adds an Intel HD Audio card for playback through PulseAudio or PipeWire at the next disk boot. The guest gets no microphone. Adjust or mute it in the host's volume mixer. Guided installs and live ISO sessions have no sound."
+            "Off by default. Plays sound through PulseAudio or PipeWire at the next disk boot. Default gives the guest Intel HD Audio. No host microphone is connected. Adjust or mute it in the host's volume mixer. Guided installs and live ISO sessions have no sound."
         })
     } else if apple_host && macos_guest {
         SoundView::ReadOnly(
