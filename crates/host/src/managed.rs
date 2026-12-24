@@ -1990,15 +1990,18 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     }
     // The Arm board has no boot order: its firmware follows each drive's boot index instead.
     if !arm {
-        cmd.args([
-            "-boot",
-            match (run.floppy, plan.optical.is_some() && plan.installer) {
-                // As on a real PC, a floppy in the drive boots first. The guest falls through to the disk when it is ejected.
-                (true, _) => "order=ac,menu=on",
-                (false, true) => "order=c,once=d,menu=on",
-                (false, false) => "order=c,menu=on",
-            },
-        ]);
+        let order = match (run.floppy, plan.optical.is_some() && plan.installer) {
+            // A floppy in the drive boots first and falls through to disk when ejected.
+            (true, _) => "order=ac",
+            (false, true) => "order=c,once=d",
+            (false, false) => "order=c",
+        };
+        let menu = if !plan.installer && plan.setup.is_none() && cfg.boot_menu == boxcraft_model::BootMenu::Hide {
+            "off"
+        } else {
+            "on"
+        };
+        cmd.arg("-boot").arg(format!("{order},menu={menu}"));
     }
     // QEMU locks the image against a second writer, except on Windows, where it cannot: there the
     // client that started the guest keeps the disk's lease for as long as QEMU runs.
@@ -3162,6 +3165,40 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
     // The marker file is the only serial port of an install, whatever the machine's own setting.
     assert!(!has(&disc, "serial0") && !has(&direct, "serial0"));
+}
+
+#[test]
+fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
+    use boxcraft_model::BootMenu;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    std::fs::write(&image, "").unwrap();
+    let options = |boot_menu, installer| {
+        let config = Definition { architecture: Architecture::X86_64, boot_menu, ..Default::default() };
+        let args = preview(&Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical: None,
+            installer,
+            disc_prompt: false,
+            floppy: None,
+            setup: None,
+        })
+        .unwrap();
+        args.windows(2).find(|pair| pair[0] == "-boot").unwrap()[1].clone()
+    };
+    assert_eq!(options(BootMenu::Default, false), "order=c,menu=on");
+    assert_eq!(options(BootMenu::Show, false), "order=c,menu=on");
+    assert_eq!(options(BootMenu::Hide, false), "order=c,menu=off");
+    assert_eq!(options(BootMenu::Hide, true), "order=c,menu=on");
 }
 
 #[test]
