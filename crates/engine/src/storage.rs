@@ -573,6 +573,42 @@ impl Manager {
         self.swap_floppy(id, floppy)
     }
 
+    /// The direct boot file kept on this host, not copied into the portable machine definition.
+    pub fn boot_kernel(&self, id: MachineId) -> Result<Option<PathBuf>, String> {
+        self.get(id).map_err(|e| e.to_string())?;
+        media::kernel(&self.path, id).map_err(|e| e.to_string())
+    }
+
+    pub fn set_boot_kernel(&self, id: MachineId, kernel: Option<&Path>) -> Result<(), String> {
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if self.is_running(id) || self.is_suspended(id) {
+            return Err("Shut down the machine and discard any saved state before changing its boot kernel.".into());
+        }
+        if kernel.is_some() {
+            self.qemu_disk_feature(id, "Direct kernel boot is")?;
+            if machine.disk.is_none()
+                || !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                || machine.config.architecture.resolved() != crate::Architecture::X86_64
+                || machine.config.firmware != crate::Firmware::Bios
+                || machine.config.secure_boot != crate::SecureBoot::Off
+            {
+                return Err("Direct kernel boot needs an x86-64 QEMU disk guest with BIOS on Linux x86-64.".into());
+            }
+        }
+        let current = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
+        media::set_kernel(&self.path, id, kernel, |known| current.machines.iter().any(|m| m.id == known))
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(qemu_host)]
+    pub(crate) fn checked_boot_kernel(&self, id: MachineId) -> Result<Option<PathBuf>, String> {
+        let kernel = self.boot_kernel(id)?;
+        if let Some(path) = &kernel {
+            media::check_kernel(path).map_err(|err| err.to_string())?;
+        }
+        Ok(kernel)
+    }
+
     /// Save a regular .iso file for the next starts from disk, or clear it with `None`.
     /// A start from disk inserts the disc and still boots the disk.
     pub fn set_optical(&self, id: MachineId, iso: Option<&Path>) -> Result<(), String> {
