@@ -1037,6 +1037,11 @@ impl Snapshots {
                 self.confirm = Some((SnapshotAction::Delete, name.clone()));
             }
         });
+        if let Some(node) = chosen.as_deref().and_then(|name| tree.node(name))
+            && !node.description.is_empty()
+        {
+            Text::new(format!("Description: {}", node.description)).show(ui);
+        }
         caption(
             ui,
             &match &chosen {
