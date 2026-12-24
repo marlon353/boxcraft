@@ -275,6 +275,10 @@ A 64-bit x86 QEMU disk guest finds its disks on one controller, set in **Setting
 
 VirtIO block needs the guest's driver: every Linux since 4.0 has it, and Windows needs the VirtIO driver disc before it is installed onto one. Its devices have the VirtIO 1.0 IDs only, so a guest whose driver knows only the older transitional IDs keeps SATA. A start from the disk names it to the firmware first, so OVMF tries it before the network even after a change of controller moved its boot entry. OVMF started from both on an Apple silicon Mac. A BIOS machine on VirtIO block or NVMe has not been tried. A 32-bit machine is always on IDE, and an Arm64 machine has VirtIO block, or NVMe for Windows, whatever is saved.
 
+### Set the QEMU system disk serial
+
+Pass `--disk-serial LAB-A.42` to `create` or `edit` to set the serial the guest sees for its system disk on the next QEMU disk boot. Use up to 20 ASCII letters, digits, dots, underscores or hyphens. Pass `--disk-serial ""` to restore the controller default. The serial does not rename the image, move a disk or change its contents. Data disks and native Apple Virtualization or Hyper-V guests are not changed.
+
 ### Fixed PCI slots
 
 Some guests look for a device in one PCI slot. The devices below have a fixed slot on bus 0, so turning another device on or off never moves them. Every other device, such as the display, the network card, the guest agent's channel, sound and the USB tablet, takes the lowest free slot in turn as before, so a machine saved without these devices keeps its layout until one is turned on.
