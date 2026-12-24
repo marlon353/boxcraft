@@ -525,20 +525,20 @@ impl Instance {
     fn name(&self) -> String {
         format!("BoxCraft-{}", self.token)
     }
+    fn pid(&self) -> Option<u32> {
+        let path = self.dir.join("qemu.pid");
+        regular(&path).ok()?;
+        fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
+    }
     pub fn running(&self) -> bool {
-        let pid = self.dir.join("qemu.pid");
-        if regular(&pid).is_err() {
-            return false;
-        }
-        let Some(pid) = fs::read_to_string(pid).ok().and_then(|s| s.trim().parse::<u32>().ok()) else { return false };
         // Windows shows no other process's arguments. QEMU answering on this private folder's display
         // socket shows it runs, and every control request then checks the session name over QMP.
         #[cfg(windows)]
-        return pid > 0 && socket(&self.dir, "display").is_ok();
+        return self.pid().is_some() && socket(&self.dir, "display").is_ok();
         #[cfg(unix)]
         {
             let name = self.name();
-            arguments(pid).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes()))
+            self.pid().and_then(arguments).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes()))
         }
     }
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
@@ -762,6 +762,11 @@ impl Instance {
         };
         let mut activity = sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
         activity.remote_display = remote.map(|address| address.to_string());
+        #[cfg(target_os = "linux")]
+        if activity.state == "running" {
+            activity.vcpu_time_ns = self.pid().and_then(|pid| linux_vcpu_time(Path::new("/proc"), pid, &cpus));
+            activity.vcpu_session = activity.vcpu_time_ns.map(|_| self.token);
+        }
         Ok(activity)
     }
     /// Ask the guest's balloon driver to leave the guest `mib` MiB. Returns what the guest holds right
@@ -3053,6 +3058,36 @@ fn live_snapshot_list_reads_only_the_system_disk_and_marks_saved_memory() {
     assert!(snapshot_list(&json!([{"node-name":"system","image":{"snapshots":[{"name":"Odd"}]}}])).is_err());
 }
 
+// schedstat's first field is CPU execution time in nanoseconds. Read only threads of this
+// QEMU process, listed by its checked command channel, and never invent a zero if one disappears.
+#[cfg(target_os = "linux")]
+fn linux_vcpu_time(proc: &Path, pid: u32, cpus: &Value) -> Option<u64> {
+    let tasks = proc.join(pid.to_string()).join("task");
+    let cpus = cpus.as_array().filter(|cpus| !cpus.is_empty())?;
+    let mut seen = std::collections::BTreeSet::new();
+    cpus.iter().try_fold(0u64, |total, cpu| {
+        let thread = cpu["thread-id"].as_u64().filter(|&id| id != 0 && seen.insert(id))?;
+        let data = fs::read_to_string(tasks.join(thread.to_string()).join("schedstat")).ok()?;
+        total.checked_add(data.split_whitespace().next()?.parse().ok()?)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn vcpu_time_counts_only_complete_distinct_guest_threads() {
+    let proc = tempfile::tempdir().unwrap();
+    for (tid, ns) in [(7, 250), (8, 350), (9, 888)] {
+        let task = proc.path().join(format!("4/task/{tid}"));
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("schedstat"), format!("{ns} 20 1\n")).unwrap();
+    }
+    let cpu = |tid| json!({"thread-id": tid});
+    let time = |first, second| linux_vcpu_time(proc.path(), 4, &json!([cpu(first), cpu(second)]));
+    assert_eq!(time(7, 8), Some(600));
+    assert_eq!(time(7, 7), None);
+    assert_eq!(time(7, 10), None);
+}
+
 fn sample(
     nat: bool,
     status: &Value,
@@ -3071,6 +3106,8 @@ fn sample(
     Ok(crate::Activity {
         state: status["status"].as_str().ok_or(invalid)?.to_owned(),
         cpus: cpus.as_array().ok_or(invalid)?.len(),
+        vcpu_time_ns: None,
+        vcpu_session: None,
         memory_bytes: memory["base-memory"].as_u64().ok_or(invalid)?,
         balloon_bytes: balloon.map(|(size, _)| size["actual"].as_u64().ok_or(invalid)).transpose()?,
         // QEMU reports all ones until the guest's driver sends its first statistics.
