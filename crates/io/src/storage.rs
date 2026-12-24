@@ -225,6 +225,11 @@ impl DiskLease {
         platform::auto_snapshot(&self, name, keep)
     }
 
+    /// Update only the snapshot record while the disk is exclusively leased.
+    pub fn describe_snapshot(self, name: &str, text: &str) -> Result<(), Error> {
+        tree::describe(&self.dir, &self.snapshots, name, text)
+    }
+
     /// The renamed snapshot keeps its disk contents and moves to the end of the list.
     pub fn rename_snapshot(self, from: &str, to: &str) -> Result<(), Error> {
         platform::rename_snapshot(&self, from, to)
