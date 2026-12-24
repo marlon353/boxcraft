@@ -23,6 +23,8 @@ enum Command {
     Updates,
     Start,
     StartDisk,
+    /// Start a QEMU disk guest against temporary overlays that are discarded when it stops.
+    StartDisposable,
     /// Start from disk as `boxcraft-cli start` does: the guest runs without a console in this window.
     StartBackground,
     Install,
@@ -63,8 +65,8 @@ impl Command {
     fn group(self) -> u8 {
         use Command::*;
         match self {
-            Start | StartDisk | StartBackground | Install | Connect | Console | Pause | Shutdown | Suspend | Reset
-            | PowerOff | DiscardState => 1,
+            Start | StartDisk | StartDisposable | StartBackground | Install | Connect | Console | Pause | Shutdown
+            | Suspend | Reset | PowerOff | DiscardState => 1,
             Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig | GpuDrivers => 2,
             Snapshots | Clone | Export | Encryption | Reveal | Log | Captures => 3,
             Remove => 4,
@@ -309,6 +311,12 @@ impl ToolbarState {
                 StartDisk,
                 start && disk && MANAGED_DISK_HOST,
             ),
+            (
+                "boxcraft.start-disposable",
+                "Start disposable",
+                StartDisposable,
+                start && disk && !no_console && !suspended && MANAGED_DISK_HOST && !cfg!(target_os = "windows"),
+            ),
             // Listed on every host. Where no guest outlives its console the item is off and says why.
             (
                 "boxcraft.start-background",
@@ -416,7 +424,16 @@ impl ToolbarState {
             Start | Media if self.macos => MACOS_NO_ISO,
             Start if !media && !disk => "Choose an ISO first.",
             Eject if !media => "No ISO is chosen.",
-            StartDisk | StartBackground | Clone | Export if !disk => "Create the machine's disk first.",
+            StartDisposable if self.suspended => {
+                "This machine is suspended. Resume it normally or discard its saved state first."
+            }
+            StartDisposable if disk && cfg!(target_os = "windows") => {
+                "A disposable run of a QEMU disk needs a Linux or macOS host so far."
+            }
+            StartDisposable if disk && self.no_console => "Disposable disk runs are offered only for QEMU disks.",
+            StartDisk | StartDisposable | StartBackground | Clone | Export if !disk => {
+                "Create the machine's disk first."
+            }
             // A Mac has two engines, and only the machine's own says what its disk can do.
             Clone if APPLE_MANAGED_HOST && !self.clone => "A disk of Apple Virtualization cannot be cloned.",
             _ => return None,
@@ -449,6 +466,7 @@ impl ToolbarState {
         self.machine_items().into_iter().filter_map(move |(_, label, command, enabled)| match command {
             Command::New => None,
             _ if enabled => Some((label, command, None)),
+            Command::StartDisposable if self.disk => self.unavailable(command).map(|why| (label, command, Some(why))),
             Command::Settings | Command::Snapshots | Command::Clone | Command::Export => {
                 self.unavailable(command).map(|why| (label, command, Some(why)))
             }
@@ -715,6 +733,7 @@ impl Desktop {
             Command::Install
             | Command::Snapshots
             | Command::StartDisk
+            | Command::StartDisposable
             | Command::StartBackground
             | Command::Connect
             | Command::Eject => {
@@ -730,6 +749,9 @@ impl Desktop {
                             engine: Default::default(),
                         },
                     ),
+                    Command::StartDisposable => {
+                        self.begin(id, Request::StartDisposable { devices: self.selected_devices.clone() })
+                    }
                     Command::StartBackground => {
                         self.begin(id, Request::StartBackground { devices: self.selected_devices.clone() })
                     }
@@ -2541,6 +2563,32 @@ fn a_disk_guest_is_suspended_from_the_console_or_the_background_and_a_suspended_
     assert!(!commands(suspended).contains(&Command::Install) && !commands(suspended).contains(&Command::Suspend));
     assert!(!commands(off).contains(&Command::DiscardState));
     assert!(off.unavailable(Command::DiscardState).is_some() && off.unavailable(Command::Suspend).is_some());
+}
+
+#[test]
+fn a_disposable_start_is_offered_for_a_powered_off_qemu_disk_and_says_why_elsewhere() {
+    let offered = |state: ToolbarState| state.context_items().any(|(_, command)| command == Command::StartDisposable);
+    let shown_off = |state: ToolbarState| {
+        state.context_menu_items().find(|item| item.1 == Command::StartDisposable).and_then(|item| item.2)
+    };
+    let off = ToolbarState { available: true, idle: true, disk: true, start: true, ..Default::default() };
+    assert_eq!(offered(off), MANAGED_DISK_HOST && !cfg!(target_os = "windows"));
+    // The row menu keeps the item, off, with the reason: another engine's disk, a saved state, a running guest.
+    let other_engine = ToolbarState { no_console: true, ..off };
+    let suspended = ToolbarState { suspended: true, ..off };
+    let running = ToolbarState { available: true, background: true, connect: true, disk: true, ..Default::default() };
+    let mut reasons = Vec::new();
+    for state in [other_engine, suspended, running] {
+        assert!(!offered(state));
+        reasons.push(shown_off(state).expect("a reason in the row menu"));
+    }
+    assert!(reasons[0].contains("QEMU") && reasons[1].contains("suspended"), "{reasons:?}");
+    reasons.sort_unstable();
+    reasons.dedup();
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    // A machine with no disk has nothing to protect, so the item is not listed at all.
+    let empty = ToolbarState { disk: false, ..off };
+    assert!(!offered(empty) && shown_off(empty).is_none());
 }
 
 #[test]

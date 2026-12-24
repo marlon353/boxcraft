@@ -368,6 +368,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             json!({
                 "id":id(),
                 "installer":read_path("Installer ISO to boot once with the writable disk attached"),
+                "disposable":{"type":"boolean","description":"Boot a QEMU disk guest against temporary disk, UEFI variable and TPM overlays that are discarded when the guest stops. Incompatible with installer, suspended and encrypted machines. Writable shared folders still write to the host"},
             }),
             &["id"],
         );
@@ -392,7 +393,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "product_key":{"type":"string","maxLength":32,"description":"Windows media: product key. Without it Windows is installed without a key and is not activated. It is never shown in a result"},
                 "accept_license":consent("Windows media: true only when the user accepts the Microsoft Software License Terms. Otherwise Setup shows them in the console"),
                 "unverified_media":consent("Windows media: true only after the user compared the SHA-256 the first refusal reports with the value Microsoft publishes and trusts the file"),
-                "no_virtio_drivers":consent("Windows on an Arm64 machine: true leaves the VirtIO driver disc out, so Windows has no network until its driver is added. Otherwise false"),
+                "no_virtio_drivers":consent("Windows media: true leaves the VirtIO driver disc out, so Windows has no QEMU guest agent, and on an Arm64 machine no network, until they are added. Otherwise false"),
             }),
             &[
                 "id",

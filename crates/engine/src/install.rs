@@ -19,7 +19,7 @@ pub struct Request<'a> {
     pub accept_license: bool,
     /// Windows media: the user compared the file's SHA-256 with Microsoft's and trusts it.
     pub unverified_media: bool,
-    /// Windows on an Arm64 machine: leave the VirtIO driver disc out.
+    /// Windows media: leave the VirtIO driver disc out, and with it the guest agent.
     pub no_virtio_drivers: bool,
 }
 
@@ -32,8 +32,6 @@ pub enum Refusal {
     Online { notice: String },
     /// Windows answers were given for media that is not Windows.
     WindowsOnly,
-    /// The driver disc was declined for a machine whose network adapter needs no added driver.
-    DriversNotNeeded,
     /// The engine's own reason, already in words.
     Other(String),
 }
@@ -49,8 +47,8 @@ impl From<String> for Refusal {
 pub enum Report<'a> {
     /// What Windows Setup checks and what is fetched, before anything is.
     Notice(&'a str),
-    /// The driver disc was left out as asked: Windows has no network until its driver is added.
-    DriversLeftOut,
+    /// The driver disc was left out as asked, and what Windows is without because of it.
+    DriversLeftOut(&'static str),
     /// The driver disc is about to be prepared, and may be downloaded. A front end says how to decline it.
     PreparingDrivers,
     /// A step of preparing the driver disc.
@@ -97,15 +95,13 @@ impl Manager {
                 unverified_media: request.unverified_media,
             };
             let target = self.windows_target(id)?;
-            let wanted = self.windows_wants_drivers(id);
-            if request.no_virtio_drivers && !wanted {
-                return Err(Refusal::DriversNotNeeded);
-            }
-            let drivers = wanted && !request.no_virtio_drivers;
+            // Refused before the driver disc, which may be a large download.
+            self.needs_new_disk(id)?;
+            let drivers = !request.no_virtio_drivers;
             let bundled = crate::bundled_drivers().is_some();
             report(Report::Notice(&windows::notice(target, drivers.then_some(bundled))));
-            if wanted && !drivers {
-                report(Report::DriversLeftOut);
+            if !drivers {
+                report(Report::DriversLeftOut(windows::without_drivers(target.media())));
             }
             // The notice has said what is fetched and from where, before anything is.
             let disc = if drivers {
