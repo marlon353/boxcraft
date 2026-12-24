@@ -56,6 +56,69 @@ fn read(library: &Path) -> Result<Saved, Error> {
     Ok(saved)
 }
 
+/// A host-local kernel reference, kept separately so older builds can still open saved optical media.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kernels {
+    paths: BTreeMap<MachineId, PathBuf>,
+}
+
+fn kernels(library: &Path) -> Result<Kernels, Error> {
+    let path = sibling(library, ".kernels.json");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Kernels::default()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)?;
+    let invalid = || Error::Disk(format!("Invalid saved kernel settings {}", path.display()));
+    if bytes.len() as u64 > MAX {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+pub fn kernel(library: &Path, id: MachineId) -> Result<Option<PathBuf>, Error> {
+    Ok(kernels(library)?.paths.remove(&id))
+}
+
+pub fn check_kernel(path: &Path) -> Result<(), Error> {
+    if !path.is_absolute()
+        || path.to_str().is_none()
+        || !path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return Err(Error::Disk(format!("{} is not an existing nonempty regular kernel file", path.display())));
+    }
+    Ok(())
+}
+
+pub fn set_kernel(
+    library: &Path,
+    id: MachineId,
+    path: Option<&Path>,
+    known: impl Fn(MachineId) -> bool,
+) -> Result<(), Error> {
+    let path = path.map(std::path::absolute).transpose()?;
+    if let Some(path) = &path {
+        check_kernel(path)?;
+    }
+    let lock = File::options().create(true).truncate(false).write(true).open(sibling(library, ".lock"))?;
+    let _guard = Locked::wait(lock)?;
+    let mut saved = kernels(library)?;
+    saved.paths.retain(|machine, _| known(*machine));
+    match path {
+        Some(path) => {
+            saved.paths.insert(id, path);
+        }
+        None => {
+            saved.paths.remove(&id);
+        }
+    }
+    craft_atomic::atomic_write(&sibling(library, ".kernels.json"), &serde_json::to_vec_pretty(&saved)?)?;
+    Ok(())
+}
+
 /// The disc saved for a machine on this computer, if any. The file is not opened.
 pub fn optical(library: &Path, id: MachineId) -> Result<Option<PathBuf>, Error> {
     Ok(read(library)?.optical.remove(&id))
@@ -156,6 +219,26 @@ fn update(library: &Path, known: impl Fn(MachineId) -> bool, change: impl FnOnce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_kernel_stays_host_local_and_rejects_bad_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.json");
+        let id = MachineId::new_v4();
+        let kernel_file = dir.path().join("vmlinuz");
+        let empty = dir.path().join("empty");
+        std::fs::write(&kernel_file, b"sample").unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(kernel(&library, id).unwrap(), None);
+        set_kernel(&library, id, Some(&kernel_file), |_| true).unwrap();
+        assert!(!library.exists() && !sibling(&library, ".media.json").exists());
+        assert!(set_kernel(&library, id, Some(&empty), |_| true).is_err());
+        assert!(set_kernel(&library, id, Some(dir.path()), |_| true).is_err());
+        assert_eq!(kernel(&library, id).unwrap(), Some(kernel_file.clone()));
+        set_kernel(&library, id, None, |_| true).unwrap();
+        assert_eq!(kernel(&library, id).unwrap(), None);
+        assert_eq!(std::fs::read(kernel_file).unwrap(), b"sample");
+    }
 
     #[test]
     fn a_saved_disc_survives_reopening_and_stays_out_of_the_inventory() {
