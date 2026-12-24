@@ -22,10 +22,11 @@ fn main() {
 // The Linux packager passes the same prepared identity to the desktop and both headless programs.
 // Emit one compile-time value for headless clients and any engine-generated metadata.
 fn build_version() {
-    for name in ["BOXCRAFT_BUILD_CHANNEL", "BOXCRAFT_VERSION", "BOXCRAFT_OVERRIDE_VERSION"] {
+    for name in ["BOXCRAFT_BUILD_CHANNEL", "BOXCRAFT_VERSION", "BOXCRAFT_OVERRIDE_VERSION", "BOXCRAFT_BUILD_LABEL"] {
         println!("cargo::rerun-if-env-changed={name}");
     }
-    let version = if std::env::var("BOXCRAFT_BUILD_CHANNEL").as_deref() == Ok("nightly-v1") {
+    let nightly = std::env::var("BOXCRAFT_BUILD_CHANNEL").as_deref() == Ok("nightly-v1");
+    let version = if nightly {
         let prepared = std::env::var("BOXCRAFT_VERSION").ok();
         let overridden = std::env::var("BOXCRAFT_OVERRIDE_VERSION").ok();
         if let (Some(prepared), Some(overridden)) = (&prepared, &overridden)
@@ -43,6 +44,28 @@ fn build_version() {
         env!("CARGO_PKG_VERSION").to_owned()
     };
     println!("cargo::rustc-env=BOXCRAFT_ENGINE_BUILD_VERSION={version}");
+
+    // Like the desktop, mark local builds in --version without changing the nightly identity.
+    let display = if nightly {
+        version
+    } else {
+        match std::env::var("BOXCRAFT_BUILD_LABEL") {
+            Ok(label) if label.is_empty() => version,
+            Ok(label)
+                if !label.starts_with('.')
+                    && !label.ends_with('.')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') =>
+            {
+                format!("{version} ({label})")
+            }
+            Err(std::env::VarError::NotPresent) => version,
+            _ => {
+                eprintln!("BOXCRAFT_BUILD_LABEL may hold only ASCII letters, digits and inner dots");
+                std::process::exit(1);
+            }
+        }
+    };
+    println!("cargo::rustc-env=BOXCRAFT_ENGINE_DISPLAY_VERSION={display}");
 }
 
 fn is_nightly_version(version: &str) -> bool {
