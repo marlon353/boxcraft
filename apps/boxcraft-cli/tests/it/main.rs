@@ -367,6 +367,30 @@ fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
 }
 
 #[test]
+fn firmware_boot_menu_can_be_saved_and_reset_without_baking_in_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.json");
+    let json = |args: &[&str]| -> Value {
+        let output = boxcraft().arg("--library").arg(&path).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let plan = json(&["create", "Default boot menu", "--memory-mib", "512", "--architecture", "x86-64"]);
+    assert!(plan["config"].get("boot_menu").is_none());
+    let id = plan["id"].as_str().unwrap();
+    assert_eq!(json(&["edit", id, "--boot-menu", "hide"])["config"]["boot_menu"], "hide");
+    let settings = json(&["config", id, "--explain"]);
+    assert!(
+        settings["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["setting"] == "config.boot_menu" && row["value"] == "Hide")
+    );
+    assert!(json(&["edit", id, "--boot-menu", "default"])["config"].get("boot_menu").is_none());
+}
+
+#[test]
 fn guest_reset_policy_is_saved_by_create_and_edit_without_changing_the_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lab.json");
