@@ -1,4 +1,8 @@
 //! Shared operations for interactive and headless clients.
+
+/// The packaged nightly version or the workspace version for other builds.
+pub const BUILD_VERSION: &str = env!("BOXCRAFT_ENGINE_BUILD_VERSION");
+
 mod existing;
 mod export;
 mod guest_tools;
