@@ -15,8 +15,11 @@ pub const COMPILED: BuildFlavor = if cfg!(boxcraft_nightly_v1) { BuildFlavor::Ni
 /// for nightly.
 pub const VERSION: &str = env!("BOXCRAFT_BUILT_VERSION");
 
-/// The plain `boxcraft --version` line for stable builds.
-pub const STABLE_VERSION_LINE: &str = concat!("boxcraft ", env!("CARGO_PKG_VERSION"));
+/// The compiled version as displayed to the user, including a local label on stable builds.
+pub const DISPLAY_VERSION: &str = env!("BOXCRAFT_DISPLAY_VERSION");
+
+/// The `boxcraft --version` line for stable builds, including any local build label.
+pub const STABLE_VERSION_LINE: &str = concat!("boxcraft ", env!("BOXCRAFT_DISPLAY_VERSION"));
 
 #[allow(dead_code)]
 pub fn needs_native_error(flavor: BuildFlavor, desktop_session: bool) -> bool {
