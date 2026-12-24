@@ -366,6 +366,40 @@ fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn catalog_and_plan_distinguish_guided_recipes_from_manual_and_foreign_media() {
+    let run = |args: &[&str]| -> Value {
+        let output = boxcraft().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let catalog = run(&["catalog"]);
+    let rows = catalog.as_array().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (id, recipe, here) in
+        [("alpine-extended", true, true), ("alpine", false, false), ("debian", true, true), ("debian-arm", true, false)]
+    {
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        // A sparse placeholder exercises the size-based hint, not integrity or guest setup.
+        let path = dir.path().join(row["filename"].as_str().unwrap());
+        std::fs::File::create(&path).unwrap().set_len(row["iso_size"].as_u64().unwrap()).unwrap();
+        let plan = run(&["plan", path.to_str().unwrap()]);
+        assert_eq!(row["guided_recipe"], recipe, "catalog recipe for {id}");
+        assert_eq!(row["guided_here"], here, "catalog host support for {id}");
+        assert_eq!(plan["guided_recipe"], recipe, "plan recipe for {id}");
+        assert_eq!(plan["guided_here"], here, "plan host support for {id}");
+        let hint = plan["guidance"].as_str().unwrap();
+        if here {
+            assert!(hint.contains("size") && hint.contains("digest"), "{id}: {hint}");
+        } else if !recipe {
+            assert!(hint.contains("manual install"), "{id}: {hint}");
+        } else {
+            assert!(hint.contains("Arm64"), "{id}: {hint}");
+        }
+    }
+}
+
 #[test]
 fn firmware_boot_menu_can_be_saved_and_reset_without_baking_in_the_default() {
     let dir = tempfile::tempdir().unwrap();
