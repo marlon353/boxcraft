@@ -142,6 +142,9 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
     let c = &machine.config;
     let given = |board: &'static str, saved: &str| if board == saved { Here::Used } else { Here::Instead(board) };
     match key {
+        "config.boot_menu" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
+            return Here::Unused;
+        }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
         _ if linux => return Here::Used,
@@ -183,7 +186,7 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if key.starts_with("config.clipboard") && runner == Runner::Native && !cfg!(target_os = "macos") {
         return Here::Unused;
     }
-    if key == "config.guest_reset" && runner == Runner::Native {
+    if matches!(key, "config.guest_reset" | "config.boot_menu") && runner == Runner::Native {
         return Here::Unused;
     }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
@@ -359,6 +362,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "On guest reset",
             c.guest_reset.label().into(),
             "Whether a QEMU disk guest restarts or powers off when it resets. Installer restarts are unchanged.",
+            General,
+            false,
+        ),
+        row(
+            "config.boot_menu",
+            "Firmware boot menu",
+            c.boot_menu.label().into(),
+            "Show or hide the firmware boot menu for an x86 QEMU disk guest. Default keeps the menu available. Installer starts and the device order do not change.",
             General,
             false,
         ),
