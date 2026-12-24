@@ -146,6 +146,8 @@ A QCOW2 image and a folder of VHDX copies only hold a flat list, so BoxCraft kee
 - Memory and automatic are read from the image and the name, not from the record. The time comes from the record, or from the image for a snapshot without one. On a running guest such a snapshot shows no time.
 - A clone starts without snapshots and without a record. Removing a machine with its files deletes the record with them.
 
+Use `boxcraft-cli snapshot UUID describe NAME --description "Before updating drivers"` while the guest is powered off. Descriptions are optional, with one line of up to 256 characters. Pass `--description ""` to clear one. The description stays with the snapshot when renamed. It appears on the selected snapshot in the desktop and as the optional `description` field of its `tree` node in the CLI and MCP listing. It is stored in `snapshots.json`, outside the disk image. There is no screenshot preview or desktop editing in this version.
+
 ### Snapshot a running guest
 
 On Linux x86-64, the same commands work while a BIOS disk guest is running or paused, from the CLI, the MCP `snapshot` tool or **Machine → Snapshots…** for a guest running in the background. QEMU pauses the guest briefly and saves the disk state together with memory and device state inside `disk.qcow2`. The saved memory adds roughly the guest's used RAM to the file. BoxCraft does not check free space first. A full filesystem makes the save fail and leaves the guest running.
