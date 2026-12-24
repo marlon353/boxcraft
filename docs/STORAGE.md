@@ -583,6 +583,18 @@ boxcraft-cli import-disk ./legacy.vdi --name "Old VM" --architecture x86_64 --fi
 
 `--architecture aarch64 --firmware uefi` imports an Arm64 disk where QEMU can run one, and `--guest "Windows 11"` gives the machine the guest label a disk file cannot record, which on Arm64 [chooses its disk devices](#import-a-local-appliance). For a fixed or dynamically allocated VHD, use a .vhd path in the same command. The input is opened read-only. BoxCraft rejects parent-backed and snapshot VDIs, does not read another disk through a VDI, and builds a private managed copy from decoded sectors. Raw `.img` and `.raw` files are local sector dumps, up to 128 GiB. BoxCraft uses their byte length and does not infer the guest or its firmware from the sectors. It rounds the managed capacity up to a whole GiB and leaves the source unchanged. The input VM should be shut down before import. A standalone `.vmdk` must have one embedded sparse extent; BoxCraft does not open files named inside disk descriptors.
 
+#### Link a raw disk without copying (Linux x86-64 CLI)
+
+For a trusted, powered-off BIOS guest on a standalone `.img` or `.raw` disk, use:
+
+```sh
+boxcraft-cli link-raw-disk ./legacy.raw --name "Old VM (linked)" --trust-source
+```
+
+This leaves the source where it is and opens it read-only. Guest writes persist in a separate BoxCraft file beside the library and may grow with use. Leave the original in place and unchanged, and do not start it in another VM. BoxCraft refuses a missing or changed source on the next startup. The new machine is disconnected from the network, and `start UUID` boots it from the linked disk.
+
+Removing the definition normally keeps its overlay. `remove UUID --delete-files --confirm` deletes the BoxCraft files, including the overlay and its guest writes, never the original. Disk export, resize, snapshots, suspend and changes to disk hardware are not available for linked disks. There is no desktop link-creation option, support for other disk formats or UEFI in this path. Use `import-disk` for an independent managed copy of the original; it does not include guest writes from the overlay.
+
 To copy a trusted cold VirtualBox machine, place its standalone disks beside its `.vbox` file and shut down the source VM. The settings must reference each disk by a local basename and an attached UUID in the machine's media registry. For multiple disks, use one storage controller with distinct numbered slots; the lowest slot is imported as the system disk. Additional disks are copied and checked before any inventory is published, up to the host profile's data disk limit. Multiple storage controllers still need separate handling. For cold single-disk VDI machines, see the snapshot import below.
 
 ```sh
