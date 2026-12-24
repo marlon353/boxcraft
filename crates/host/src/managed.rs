@@ -6,7 +6,9 @@ use crate::{
     live::{Process, add_devices},
 };
 use boxcraft_model::tools::{self, Tool};
-use boxcraft_model::{Architecture, Clipboard, Clock, Definition, DiskController, Forward, MachineId, Network, Share};
+use boxcraft_model::{
+    Architecture, Clipboard, Clock, Definition, DiskController, Firmware, Forward, MachineId, Network, Share,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -62,6 +64,8 @@ pub struct Boot<'a> {
     pub disc_prompt: bool,
     /// The image in drive A: and whether the guest may write to it. A floppy boots before the disk and the disc.
     pub floppy: Option<(&'a Path, bool)>,
+    /// Host-local file for a normal BIOS disk boot, not used for a manual or guided install.
+    pub kernel: Option<&'a Path>,
     pub setup: Option<Setup<'a>>,
 }
 
@@ -1537,6 +1541,7 @@ fn begin(plan: Boot<'_>, saved: Option<&suspend::Saved>) -> Result<LiveSession, 
     let mut known = vec![plan.image];
     known.extend(plan.data.iter().map(PathBuf::as_path));
     known.extend(plan.optical);
+    known.extend(plan.kernel);
     known.extend(plan.shares.iter().map(|share| Path::new(&share.path)));
     known.extend(plan.efi.iter().flat_map(|(code, vars)| [code.as_path(), vars.as_path()]));
     known.extend(plan.setup.iter().flat_map(|s| [s.kernel, s.initrd, s.seed, s.drivers]).flatten());
@@ -2153,6 +2158,19 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     ) {
         cmd.arg("-no-reboot");
     }
+    if let Some(kernel) = plan.kernel.filter(|_| !plan.installer && plan.setup.is_none()) {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || cfg.architecture.resolved() != Architecture::X86_64
+            || cfg.firmware != Firmware::Bios
+            || cfg.secure_boot != boxcraft_model::SecureBoot::Off
+        {
+            return Err("Direct kernel boot needs an x86-64 QEMU disk guest with BIOS on Linux x86-64.".into());
+        }
+        if !kernel.is_absolute() || !kernel.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+            return Err(format!("{} is not an existing nonempty regular kernel file", kernel.display()));
+        }
+        cmd.arg("-kernel").arg(kernel);
+    }
     if let Some(setup) = &plan.setup {
         if let Some(seed) = setup.seed {
             // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
@@ -2388,6 +2406,7 @@ fn every_linux_only_setting_the_definition_asks_for_is_refused_off_linux_under_i
             devices: &devices,
             optical: None,
             installer: false,
+            kernel: None,
             setup: None,
             key: None,
             floppy: None,
@@ -2454,6 +2473,7 @@ fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
         optical: None,
         installer: false,
         disc_prompt: false,
+        kernel: None,
         setup,
         key: None,
         floppy: None,
@@ -2504,6 +2524,7 @@ fn a_3d_display_is_refused_off_linux_instead_of_starting_without_it() {
             devices: &devices,
             optical: None,
             installer: false,
+            kernel: None,
             setup: None,
             key: None,
             floppy: None,
@@ -2613,6 +2634,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         installer: false,
         disc_prompt: false,
         floppy: None,
+        kernel: None,
         setup,
     };
     let setup = Setup {
@@ -3181,6 +3203,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             installer: true,
             disc_prompt: false,
             floppy: None,
+            kernel: None,
             setup: Some(setup),
         };
         let cmd = command(&plan, &run).unwrap();
@@ -3225,6 +3248,7 @@ fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
             installer,
             disc_prompt: false,
             floppy: None,
+            kernel: None,
             setup: None,
         })
         .unwrap();
@@ -3234,6 +3258,42 @@ fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
     assert_eq!(options(BootMenu::Show, false), "order=c,menu=on");
     assert_eq!(options(BootMenu::Hide, false), "order=c,menu=off");
     assert_eq!(options(BootMenu::Hide, true), "order=c,menu=on");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_saved_kernel_is_only_used_for_an_ordinary_bios_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    let kernel = dir.path().join("my kernel");
+    fs::write(&kernel, b"sample").unwrap();
+    let config = Definition { architecture: Architecture::X86_64, firmware: Firmware::Bios, ..Default::default() };
+    let plan = Boot {
+        id: MachineId::nil(),
+        config: &config,
+        dir: dir.path(),
+        image: &image,
+        key: None,
+        data: &[],
+        forwards: &[],
+        shares: &[],
+        efi: None,
+        devices: &Passthrough::default(),
+        optical: None,
+        installer: false,
+        disc_prompt: false,
+        floppy: None,
+        kernel: Some(&kernel),
+        setup: None,
+    };
+    let args = preview(&plan).unwrap();
+    assert!(args.windows(2).any(|pair| pair[0] == "-kernel" && pair[1] == kernel.to_str().unwrap()));
+    assert!(!preview(&Boot { installer: true, setup: None, ..plan }).unwrap().iter().any(|arg| arg == "-kernel"));
+    let uefi = Definition { firmware: Firmware::Uefi, ..config.clone() };
+    assert!(preview(&Boot { config: &uefi, setup: None, ..plan }).is_err());
+    fs::remove_file(&kernel).unwrap();
+    assert!(preview(&plan).unwrap_err().contains(kernel.to_str().unwrap()));
+    assert!(!preview(&Boot { kernel: None, setup: None, ..plan }).unwrap().iter().any(|arg| arg == "-kernel"));
 }
 
 #[test]
@@ -3260,6 +3320,7 @@ fn ordinary_qemu_disk_boot_can_power_off_on_guest_reset() {
             installer,
             disc_prompt: false,
             floppy: None,
+            kernel: None,
             setup,
         })
         .unwrap()
@@ -3312,6 +3373,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
             installer,
             disc_prompt: false,
             floppy: None,
+            kernel: None,
             setup: None,
         };
         command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
@@ -3399,6 +3461,7 @@ fn virtio_and_nvme_disks_and_the_random_number_generator_keep_their_pci_slots() 
             installer,
             disc_prompt: false,
             floppy: None,
+            kernel: None,
             setup: None,
         };
         let cmd = command(&plan, run).unwrap();
@@ -3525,6 +3588,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             installer: false,
             disc_prompt: false,
             floppy: None,
+            kernel: None,
             setup,
         };
         let cmd = command(&plan, &run).unwrap();
@@ -3615,6 +3679,7 @@ fn a_floppy_is_drive_a_boots_first_and_is_write_protected_unless_asked() {
             installer: optical.is_some(),
             disc_prompt: false,
             floppy,
+            kernel: None,
             setup: None,
             key: None,
         };
@@ -3679,6 +3744,7 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         installer,
         disc_prompt: false,
         floppy: None,
+        kernel: None,
         setup: None,
     };
     let args = |installer: bool| {
