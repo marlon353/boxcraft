@@ -578,13 +578,49 @@ boxcraft-cli import-disk ./legacy.vdi --name "Old VM" --architecture x86_64 --fi
 
 `--architecture aarch64 --firmware uefi` imports an Arm64 disk where QEMU can run one, and `--guest "Windows 11"` gives the machine the guest label a disk file cannot record, which on Arm64 [chooses its disk devices](#import-a-local-appliance). For a fixed or dynamically allocated VHD, use a .vhd path in the same command. The input is opened read-only. BoxCraft rejects parent-backed and snapshot VDIs, does not read another disk through a VDI, and builds a private managed copy from decoded sectors. Raw `.img` and `.raw` files are local sector dumps, up to 128 GiB. BoxCraft uses their byte length and does not infer the guest or its firmware from the sectors. It rounds the managed capacity up to a whole GiB and leaves the source unchanged. The input VM should be shut down before import. A standalone `.vmdk` must have one embedded sparse extent; BoxCraft does not open files named inside disk descriptors.
 
-To copy a trusted cold VirtualBox machine, place its standalone disks beside its `.vbox` file and shut down the source VM. The settings must reference each disk by a local basename and an attached UUID in the machine's media registry. For multiple disks, use one storage controller with distinct numbered slots; the lowest slot is imported as the system disk. Additional disks are copied and checked before any inventory is published, up to the host profile's data disk limit. Multiple storage controllers and snapshot chains still need separate handling.
+To copy a trusted cold VirtualBox machine, place its standalone disks beside its `.vbox` file and shut down the source VM. The settings must reference each disk by a local basename and an attached UUID in the machine's media registry. For multiple disks, use one storage controller with distinct numbered slots; the lowest slot is imported as the system disk. Additional disks are copied and checked before any inventory is published, up to the host profile's data disk limit. Multiple storage controllers still need separate handling. For cold single-disk VDI machines, see the snapshot import below.
 
 ```sh
 boxcraft-cli import-virtualbox ./Guest.vbox --architecture x86_64 --trust-source
 ```
 
 The import preserves the name, CPU count, RAM and supported BIOS/EFI firmware. For persistent UEFI, the host needs [UEFI firmware](HOSTS.md#uefi-firmware) (the `ovmf` package on Ubuntu). Select `x86` or `x86_64` explicitly because the VirtualBox x86 platform alone does not specify the guest bitness. For an Arm64 UEFI machine use `--architecture aarch64`; the desktop preselects this when the settings record the Arm platform. The recorded guest OS type is a hint, not a detection of the installed system. An Arm64 import still requires a host capable of running that profile. This is a powered-off copy with no inherited network, MAC address, port forwards, device/controller model, boot order, EFI variables or removable media. Only files owned by the importing user are accepted, and the source is left unchanged. Test the new VM before removing its source.
+
+### Import cold VirtualBox disk snapshots
+
+A powered-off x86 BIOS or UEFI machine, or Arm64 UEFI machine, with one VDI disk and up to 16 cold
+snapshots can be imported through the same `import-virtualbox` command or the
+desktop import review. Keep the entire source tree, including the snapshots in
+the adjacent `Snapshots/` folder. BoxCraft checks the VDI parent and revision
+IDs, reconstructs each disk state and compares its sectors with the new QCOW2,
+and retains snapshot names, branching parents and the working disk's current
+state. Use BoxCraft's normal snapshot manager to restore, rename, delete or
+create checkpoints. Names must meet BoxCraft's snapshot naming rules. The
+source remains untouched. Copying every disk state can require substantial time
+and storage; test the imported guest before removing the source.
+
+These are disk checkpoints, not saved execution states. They retain the current
+machine's imported settings, not historical device configuration; checkpoints
+with differing CPU count, RAM, firmware or disk slot are refused. Snapshot
+timestamps are import times. Multiple disks, saved RAM, encrypted media
+and other differencing formats are not imported as snapshots yet. An
+unsupported snapshot tree is refused, rather than silently flattened.
+
+For UEFI, explicitly accept **Import disk checkpoints with fresh firmware variables** in
+the desktop review, or pass `--fresh-snapshot-firmware` to the CLI. BoxCraft does not
+convert VirtualBox NVRAM. The working disk and each historical checkpoint receive
+separate, pristine QEMU variable stores. Restoring an imported checkpoint restores its
+disk and that fresh variable store together; subsequently created BoxCraft snapshots
+retain their actual variables normally. Source boot entries, enrolled keys, Secure
+Boot and TPM state are not migrated. You may need boot-loader repair or a disk
+recovery key. The import is refused without this additional acknowledgement.
+A change of platform or firmware between checkpoints is also refused.
+
+The synthetic branching-disk regression uses the actual CLI and QEMU tools:
+`python3 scripts/smoke-vbox-snapshots.py target/debug/boxcraft-cli`.
+For Arm64 firmware, run
+`python3 scripts/smoke-vbox-uefi-snapshots.py target/debug/boxcraft-cli /path/to/edk2-aarch64-code.fd`;
+each imported or restored EFI partition boots its own synthetic serial marker.
 
 ### Import a cold VMware machine
 

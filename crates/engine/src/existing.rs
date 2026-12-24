@@ -45,6 +45,10 @@ pub struct Existing {
     /// The size of the disk as the guest sees it.
     pub disk_bytes: u64,
     pub data_disk_bytes: Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_names: Vec<String>,
+    /// Import requires explicit acceptance of rebuilt UEFI stores for these checkpoints.
+    pub fresh_snapshot_firmware_required: bool,
     pub architecture: Option<Architecture>,
     pub guest: Option<String>,
     pub firmware: Option<Firmware>,
@@ -66,6 +70,7 @@ pub fn inspect_existing(path: &Path) -> Result<Existing, String> {
     let mut disks = disks.into_iter();
     let raw = disks.next().ok_or("The source has no system disk")?;
     let disk_bytes = raw.bytes;
+    let snapshot_names = raw.snapshot_names();
     let data_disk_bytes = disks.map(|raw| raw.bytes).collect();
     Ok(match settings {
         Some(settings) => Existing {
@@ -73,6 +78,8 @@ pub fn inspect_existing(path: &Path) -> Result<Existing, String> {
             name: settings.name,
             disk_bytes,
             data_disk_bytes,
+            fresh_snapshot_firmware_required: settings.firmware == Firmware::Uefi && !snapshot_names.is_empty(),
+            snapshot_names,
             architecture: settings.architecture,
             guest: settings.guest,
             firmware: Some(settings.firmware),
@@ -84,6 +91,8 @@ pub fn inspect_existing(path: &Path) -> Result<Existing, String> {
             name: raw.name,
             disk_bytes,
             data_disk_bytes,
+            fresh_snapshot_firmware_required: false,
+            snapshot_names,
             architecture: None,
             guest: None,
             firmware: None,

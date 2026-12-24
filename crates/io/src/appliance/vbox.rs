@@ -13,7 +13,33 @@ const INVALID: Error = Error::Appliance("Expected one standalone VirtualBox mach
 pub(crate) struct Machine {
     pub files: Vec<String>,
     pub settings: VirtualBoxMetadata,
+    pub snapshots: Option<ColdSnapshots>,
 }
+
+pub(crate) struct Medium {
+    pub id: MachineId,
+    pub parent: Option<MachineId>,
+    pub file: String,
+}
+
+pub(crate) struct Snapshot {
+    pub id: MachineId,
+    pub name: String,
+    pub parent: Option<String>,
+    pub medium: MachineId,
+}
+
+pub(crate) struct ColdSnapshots {
+    pub media: Vec<Medium>,
+    pub snapshots: Vec<Snapshot>,
+    pub current: MachineId,
+    pub current_parent: String,
+}
+
+const SNAPSHOT_LIMIT: usize = 16;
+const SNAPSHOT_DISK: Error = Error::Appliance(
+    "Snapshot import requires a powered-off VM with one local VDI disk and matching cold disk-only checkpoints",
+);
 
 fn optional<'a>(node: &'a El, name: &'static str) -> Result<Option<&'a El>, Error> {
     let mut all = node.children(name);
@@ -57,12 +83,13 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
         return Err(INVALID);
     }
     let machine = one(&xml, "vbox:Machine")?;
-    if ["stateFile", "currentSnapshot", "stateKeyId", "stateKeyStore"]
+    if ["stateFile", "stateKeyId", "stateKeyStore"]
         .into_iter()
         .any(|key| machine.attr(key).is_some_and(|v| !v.is_empty()))
-        || machine.find_all("vbox:Snapshot").next().is_some()
     {
-        return Err(Error::Appliance("Shut down the VirtualBox VM and flatten snapshots before importing"));
+        return Err(Error::Appliance(
+            "Shut down the VirtualBox VM before importing; saved or encrypted VM state cannot be migrated",
+        ));
     }
     let name = machine.attr("name").filter(|v| !v.trim().is_empty()).ok_or(INVALID)?;
     let hardware = one(machine, "vbox:Hardware")?;
@@ -100,6 +127,17 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
         return Err(Error::Appliance("An Arm64 machine needs UEFI firmware"));
     }
     let registry = one(one(machine, "vbox:MediaRegistry")?, "vbox:HardDisks")?;
+    if machine.attr("currentSnapshot").is_some_and(|v| !v.is_empty())
+        || machine.find_all("vbox:Snapshot").next().is_some()
+    {
+        let snapshots = cold_snapshots(machine, hardware, registry, (cpus, memory_mib, firmware, architecture))?;
+        let file = snapshots.media.iter().find(|m| m.id == snapshots.current).ok_or(INVALID)?.file.clone();
+        return Ok(Machine {
+            files: vec![file],
+            settings: VirtualBoxMetadata { name: name.to_owned(), architecture, guest, cpus, memory_mib, firmware },
+            snapshots: Some(snapshots),
+        });
+    }
     let mut registered: HashMap<MachineId, &str> = HashMap::new();
     for disk in registry.children("vbox:HardDisk") {
         if disk.children("vbox:HardDisk").next().is_some()
@@ -169,9 +207,173 @@ pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
     Ok(Machine {
         files: attached.into_iter().map(|(_, _, _, file)| file.to_owned()).collect(),
         settings: VirtualBoxMetadata { name: name.to_owned(), architecture, guest, cpus, memory_mib, firmware },
+        snapshots: None,
     })
 }
 
+fn snapshot_media(node: &El, parent: Option<MachineId>, out: &mut Vec<Medium>) -> Result<(), Error> {
+    if out.len() > SNAPSHOT_LIMIT
+        || node.children("vbox:Property").next().is_some()
+        || node.attr("type").is_some_and(|kind| kind != "Normal")
+        || node.attr("autoReset").is_some_and(|value| value != "false")
+        || !node.attr("format").is_some_and(|kind| kind.eq_ignore_ascii_case("VDI"))
+    {
+        return Err(SNAPSHOT_DISK);
+    }
+    let file = node.attr("location").ok_or(INVALID)?;
+    let leaf = if parent.is_some() {
+        file.strip_prefix("Snapshots/").or_else(|| file.strip_prefix("Snapshots\\")).unwrap_or(file)
+    } else {
+        file
+    };
+    basename(leaf).map_err(|_| SNAPSHOT_DISK)?;
+    if !leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("vdi")) {
+        return Err(SNAPSHOT_DISK);
+    }
+    let path = if leaf == file { file.to_owned() } else { format!("Snapshots/{leaf}") };
+    let id = uuid(node)?;
+    if out.iter().any(|m| m.id == id || m.file.eq_ignore_ascii_case(&path)) {
+        return Err(INVALID);
+    }
+    out.push(Medium { id, parent, file: path });
+    for child in node.children("vbox:HardDisk") {
+        snapshot_media(child, Some(id), out)?;
+    }
+    Ok(())
+}
+
+fn single_attachment(node: &El, hardware: &El) -> Result<(String, u16, u16, MachineId), Error> {
+    let storage = match (optional(node, "vbox:StorageControllers")?, optional(hardware, "vbox:StorageControllers")?) {
+        (Some(storage), None) | (None, Some(storage)) => storage,
+        _ => return Err(SNAPSHOT_DISK),
+    };
+    let mut result = None;
+    for sc in storage.children("vbox:StorageController") {
+        for device in sc.children("vbox:AttachedDevice") {
+            if device.children("vbox:HostDrive").next().is_some() {
+                return Err(SNAPSHOT_DISK);
+            }
+            match device.attr("type") {
+                Some("HardDisk") => {
+                    if result.is_some() {
+                        return Err(SNAPSHOT_DISK);
+                    }
+                    let controller = sc.attr("name").or(sc.attr("type")).ok_or(INVALID)?.to_owned();
+                    let port = device.attr("port").unwrap_or("0").parse::<u16>().map_err(|_| INVALID)?;
+                    let unit = device.attr("device").unwrap_or("0").parse::<u16>().map_err(|_| INVALID)?;
+                    result = Some((controller, port, unit, uuid(one(device, "vbox:Image")?)?));
+                }
+                Some("DVD" | "Floppy") if device.children("vbox:Image").next().is_none() => {}
+                _ => return Err(SNAPSHOT_DISK),
+            }
+        }
+    }
+    result.ok_or(SNAPSHOT_DISK)
+}
+
+fn snapshot_nodes(
+    node: &El,
+    parent: Option<&Snapshot>,
+    slot: &(String, u16, u16, MachineId),
+    media: &[Medium],
+    resources: (u16, u32, Firmware, Option<Architecture>),
+    out: &mut Vec<Snapshot>,
+) -> Result<(), Error> {
+    if out.len() >= SNAPSHOT_LIMIT
+        || ["stateFile", "stateKeyId", "stateKeyStore"]
+            .into_iter()
+            .any(|key| node.attr(key).is_some_and(|v| !v.is_empty()))
+    {
+        return Err(SNAPSHOT_DISK);
+    }
+    let id = uuid(node)?;
+    let name = node.attr("name").ok_or(INVALID)?.to_owned();
+    crate::storage::validate_name(&name)?;
+    if crate::storage::is_automatic(&name) || out.iter().any(|s| s.id == id || s.name.eq_ignore_ascii_case(&name)) {
+        return Err(Error::Appliance(
+            "Snapshot names must be unique supported names and cannot use BoxCraft automatic snapshot names",
+        ));
+    }
+    let hardware = one(node, "vbox:Hardware")?;
+    let firmware = match optional(hardware, "vbox:Firmware")?.and_then(|f| f.attr("type")) {
+        None | Some("BIOS") => Firmware::Bios,
+        Some("EFI" | "EFI64") => Firmware::Uefi,
+        _ => return Err(SNAPSHOT_DISK),
+    };
+    let platform = optional(node, "vbox:Platform")?;
+    let architecture = match platform.and_then(|p| p.attr("architecture")) {
+        Some(value) if value.eq_ignore_ascii_case("ARM") => Some(Architecture::Aarch64),
+        Some(value) if value.eq_ignore_ascii_case("x86") => None,
+        None => None,
+        _ => return Err(SNAPSHOT_DISK),
+    };
+    if (firmware, architecture) != (resources.2, resources.3) {
+        return Err(SNAPSHOT_DISK);
+    }
+    let cpus = optional(platform.unwrap_or(hardware), "vbox:CPU")?
+        .and_then(|cpu| cpu.attr("count"))
+        .unwrap_or("1")
+        .parse::<u16>()
+        .map_err(|_| INVALID)?;
+    let memory = one(hardware, "vbox:Memory")?.attr("RAMSize").ok_or(INVALID)?.parse::<u32>().map_err(|_| INVALID)?;
+    if (cpus, memory) != (resources.0, resources.1) {
+        return Err(Error::Appliance(
+            "Historical VirtualBox CPU or RAM settings differ from the current machine; only disk checkpoints with matching CPU and RAM can be imported",
+        ));
+    }
+    let state = single_attachment(node, hardware)?;
+    if (&state.0, state.1, state.2) != (&slot.0, slot.1, slot.2) {
+        return Err(SNAPSHOT_DISK);
+    }
+    let medium = media.iter().find(|m| m.id == state.3).ok_or(INVALID)?;
+    if medium.parent != parent.map(|p| p.medium) {
+        return Err(SNAPSHOT_DISK);
+    }
+    let snapshot = Snapshot { id, name, parent: parent.map(|p| p.name.clone()), medium: medium.id };
+    out.push(Snapshot {
+        id: snapshot.id,
+        name: snapshot.name.clone(),
+        parent: snapshot.parent.clone(),
+        medium: snapshot.medium,
+    });
+    if let Some(children) = optional(node, "vbox:Snapshots")? {
+        for child in children.children("vbox:Snapshot") {
+            snapshot_nodes(child, Some(&snapshot), slot, media, resources, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn cold_snapshots(
+    machine: &El,
+    hardware: &El,
+    registry: &El,
+    resources: (u16, u32, Firmware, Option<Architecture>),
+) -> Result<ColdSnapshots, Error> {
+    if machine.attr("snapshotFolder").is_some_and(|folder| folder != "Snapshots") {
+        return Err(SNAPSHOT_DISK);
+    }
+    let mut media = Vec::new();
+    snapshot_media(one(registry, "vbox:HardDisk")?, None, &mut media)?;
+    let slot = single_attachment(machine, hardware)?;
+    let current_snapshot: MachineId = machine.attr("currentSnapshot").ok_or(INVALID)?.parse().map_err(|_| INVALID)?;
+    let mut snapshots = Vec::new();
+    snapshot_nodes(one(machine, "vbox:Snapshot")?, None, &slot, &media, resources, &mut snapshots)?;
+    if snapshots.len() != machine.find_all("vbox:Snapshot").count() {
+        return Err(INVALID);
+    }
+    let parent = snapshots.iter().find(|s| s.id == current_snapshot).ok_or(INVALID)?;
+    let current = media.iter().find(|m| m.id == slot.3).ok_or(INVALID)?;
+    if current.parent != Some(parent.medium) {
+        return Err(SNAPSHOT_DISK);
+    }
+    let used: std::collections::HashSet<_> =
+        snapshots.iter().map(|s| s.medium).chain(std::iter::once(current.id)).collect();
+    if used.len() != media.len() || used.len() != snapshots.len() + 1 {
+        return Err(SNAPSHOT_DISK);
+    }
+    Ok(ColdSnapshots { current: slot.3, current_parent: parent.name.clone(), media, snapshots })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,4 +451,48 @@ mod tests {
             assert!(read(SAMPLE.replace(before, after).as_bytes()).is_err(), "{after}");
         }
     }
+
+    #[test]
+    fn cold_disk_tree_keeps_current_parent_and_refuses_bad_checkpoints() {
+        const BASE: &str = "{00000000-0000-0000-0000-000000000001}";
+        const CHILD: &str = "{00000000-0000-0000-0000-000000000002}";
+        const SNAP: &str = "{00000000-0000-0000-0000-000000000003}";
+        let storage = |id| {
+            format!(
+                r#"<StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{id}"/></AttachedDevice></StorageController></StorageControllers>"#
+            )
+        };
+        let fixture = format!(
+            r#"<VirtualBox xmlns="http://www.virtualbox.org/" version="1.20-linux"><Machine name="Tree" currentSnapshot="{SNAP}"><MediaRegistry><HardDisks><HardDisk uuid="{BASE}" location="base.vdi" format="VDI"><HardDisk uuid="{CHILD}" location="Snapshots/child.vdi" format="VDI"/></HardDisk></HardDisks></MediaRegistry><Platform architecture="x86"><CPU count="2"/></Platform><Hardware><Memory RAMSize="1024"/></Hardware>{}<Snapshot name="Root" uuid="{SNAP}"><Hardware><CPU count="2"/><Memory RAMSize="1024"/></Hardware>{}</Snapshot></Machine></VirtualBox>"#,
+            storage(CHILD),
+            storage(BASE)
+        );
+        let plan = read(fixture.as_bytes()).unwrap().snapshots.unwrap();
+        assert_eq!(plan.current_parent, "Root");
+        assert_eq!(plan.snapshots[0].parent, None);
+        assert_eq!(plan.media[1].parent, Some(BASE.parse().unwrap()));
+        let arm = fixture
+            .replace("architecture=\"x86\"", "architecture=\"ARM\"")
+            .replace("<Hardware>", "<Hardware><Firmware type=\"EFI\"/>")
+            .replace(
+                "<Hardware><Firmware type=\"EFI\"/><CPU count=\"2\"/>",
+                "<Platform architecture=\"ARM\"><CPU count=\"2\"/></Platform><Hardware><Firmware type=\"EFI\"/>",
+            );
+        let parsed = read(arm.as_bytes()).unwrap();
+        assert_eq!(parsed.settings.architecture, Some(Architecture::Aarch64));
+        assert_eq!(parsed.settings.firmware, Firmware::Uefi);
+        assert!(parsed.snapshots.is_some());
+        assert!(read(arm.replacen("type=\"EFI\"", "type=\"BIOS\"", 1).as_bytes()).is_err());
+        assert!(read(arm.replacen("architecture=\"ARM\"", "architecture=\"x86\"", 1).as_bytes()).is_err());
+        for bad in [
+            fixture.replace("Snapshots/child.vdi", "../child.vdi"),
+            fixture.replace("<Snapshot ", "<Snapshot stateFile=\"online.sav\" "),
+            fixture.replacen("RAMSize=\"1024\"", "RAMSize=\"2048\"", 1),
+            fixture.replace("currentSnapshot", "unknownSnapshot"),
+        ] {
+            assert!(read(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
 }
+
+// Only ordinary disks in the machine directory or its conventional Snapshots folder.

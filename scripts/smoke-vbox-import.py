@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="boxcraft-vbox-") as tmp:
     for bad_name, bad_xml, reason in [
         ("path", layout.replace(b"Old Disk.vdi", b"../Old Disk.vdi"), b"nearby filename"),
         ("uuid", layout.replace(b'<Image uuid="{e416031d', b'<Image uuid="{f416031d'), b"locally registered disk"),
-        ("snapshot", layout.replace(b"<Machine ", b'<Machine stateFile="saved.sav" '), b"flatten snapshots"),
+        ("snapshot", layout.replace(b"<Machine ", b'<Machine stateFile="saved.sav" '), b"saved or encrypted VM state"),
         ("link", layout.replace(b"Old Disk.vdi", b"Symlink.vdi"), None),
         ("hardlink", layout.replace(b"Old Disk.vdi", b"Hardlink.vdi"), b"without links"),
     ]:

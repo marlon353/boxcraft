@@ -320,6 +320,42 @@ pub struct RawAppliance {
     decoder: Option<Box<dyn std::io::Read + Send>>,
     #[cfg(qcow_store)]
     source_stamp: os::FileStamp,
+    #[cfg(qcow_store)]
+    source_checks: Vec<(std::fs::File, os::FileStamp)>,
+    #[cfg(qcow_store)]
+    snapshots: Option<SnapshotImport>,
+}
+
+impl RawAppliance {
+    /// Explicit approval to start imported UEFI disk checkpoints with fresh QEMU variables.
+    pub fn allow_fresh_snapshot_firmware(&mut self) {
+        #[cfg(qcow_store)]
+        if let Some(snapshots) = &mut self.snapshots {
+            snapshots.fresh_firmware = true;
+        }
+    }
+
+    pub fn snapshot_names(&self) -> Vec<String> {
+        #[cfg(qcow_store)]
+        if let Some(snapshots) = &self.snapshots {
+            return snapshots.states.iter().map(|s| s.name.clone()).collect();
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(qcow_store)]
+struct SnapshotImport {
+    fresh_firmware: bool,
+    states: Vec<SnapshotDisk>,
+    current_parent: String,
+}
+
+#[cfg(qcow_store)]
+struct SnapshotDisk {
+    name: String,
+    parent: Option<String>,
+    raw: RawAppliance,
 }
 
 #[cfg(target_os = "windows")]
@@ -853,6 +889,58 @@ mod platform {
         if source != stamp(&descriptor)? {
             return Err(Error::Appliance("VirtualBox settings changed during import"));
         }
+        if let Some(plan) = vm.snapshots {
+            let snapshot_dir = plan
+                .media
+                .iter()
+                .any(|m| m.file.starts_with("Snapshots/"))
+                .then(|| dir.subdir("Snapshots".as_ref()))
+                .transpose()?;
+            let open = |file: &str| -> Result<File, Error> {
+                if let Some(name) = file.strip_prefix("Snapshots/") {
+                    let f = snapshot_dir
+                        .as_ref()
+                        .ok_or(Error::Appliance("Missing Snapshots directory"))?
+                        .file(name.as_ref())?;
+                    let meta = f.metadata()?;
+                    if !meta.is_file() || !os::unlinked(&meta) || !os::owned(&meta) {
+                        return Err(Error::Appliance(
+                            "Choose a regular VirtualBox snapshot file you own, without links",
+                        ));
+                    }
+                    Ok(f)
+                } else {
+                    read_owned(file.as_ref())
+                }
+            };
+            // Open each source once. Every reconstructed state uses the same opened file
+            // and original stamp, so renames/replacements cannot mix different revisions.
+            let mut opened = std::collections::HashMap::new();
+            for medium in &plan.media {
+                let file = open(&medium.file)?;
+                let before = stamp(&file)?;
+                opened.insert(medium.id, (file, before));
+            }
+            let (mut current, mut map_bytes) = read_vdi_chain(&plan.media, plan.current, &opened)?;
+            let mut states = Vec::new();
+            for state in plan.snapshots {
+                let (raw, size) = read_vdi_chain(&plan.media, state.medium, &opened)?;
+                map_bytes += size;
+                if map_bytes > 64 * 1024 * 1024 || raw.bytes != current.bytes {
+                    return Err(Error::Appliance(
+                        "Snapshot disk geometries differ or the snapshot chain exceeds the metadata budget",
+                    ));
+                }
+                states.push(super::SnapshotDisk { name: state.name, parent: state.parent, raw });
+            }
+            current.source_checks.push((descriptor, source));
+            current.snapshots =
+                Some(super::SnapshotImport { fresh_firmware: false, states, current_parent: plan.current_parent });
+            if !source_is_unchanged(&current)? {
+                return Err(Error::Appliance("VDI chain changed during import"));
+            }
+            return Ok((vec![current], vm.settings));
+        }
         // The parser permits only a plain basename; lookup stays on the same directory handle.
         let disks = vm
             .files
@@ -910,6 +998,53 @@ mod platform {
         read_standalone(path, source_file(path)?)
     }
 
+    fn read_vdi_chain(
+        media: &[crate::appliance::vbox::Medium],
+        mut id: MachineId,
+        opened: &std::collections::HashMap<MachineId, (File, os::FileStamp)>,
+    ) -> Result<(RawAppliance, usize), Error> {
+        let mut chain = Vec::new();
+        loop {
+            let medium = media.iter().find(|m| m.id == id).ok_or(Error::Appliance("Missing VDI parent"))?;
+            chain.push(medium);
+            match medium.parent {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        let mut decoder = None;
+        let mut checks = Vec::new();
+        for medium in chain.into_iter().rev() {
+            let (original, before) = opened.get(&medium.id).ok_or(Error::Appliance("Missing VDI source"))?;
+            let file = original.try_clone()?;
+            if *before != stamp(&file)? {
+                return Err(Error::Appliance("VDI chain changed during import"));
+            }
+            decoder =
+                Some(crate::appliance::vdi::Decoder::open_chain(file.try_clone()?, before.length, medium.id, decoder)?);
+            if *before != stamp(&file)? {
+                return Err(Error::Appliance("VDI chain changed during import"));
+            }
+            checks.push((file, before.clone()));
+        }
+        let decoder = decoder.ok_or(Error::Appliance("Empty VDI chain"))?;
+        let size = decoder.map_bytes();
+        let (file, source_stamp) = checks.pop().ok_or(Error::Appliance("Empty VDI chain"))?;
+        Ok((
+            RawAppliance {
+                name: "Imported virtual disk".into(),
+                bytes: decoder.virtual_size(),
+                declared: Default::default(),
+                file,
+                decoder: Some(Box::new(decoder)),
+                source_stamp,
+                source_checks: checks,
+                snapshots: None,
+            },
+            size,
+        ))
+    }
+
     fn read_standalone(path: &Path, mut file: File) -> Result<RawAppliance, Error> {
         let source_stamp = stamp(&file)?;
         let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
@@ -931,6 +1066,8 @@ mod platform {
                 file,
                 decoder: None,
                 source_stamp,
+                source_checks: Vec::new(),
+                snapshots: None,
             });
         }
         let (bytes, decoder): (u64, Box<dyn Read + Send>) = if extension.eq_ignore_ascii_case("vdi") {
@@ -954,6 +1091,8 @@ mod platform {
             file,
             decoder: Some(decoder),
             source_stamp,
+            source_checks: Vec::new(),
+            snapshots: None,
         })
     }
 
@@ -987,13 +1126,22 @@ mod platform {
         if source_stamp != stamp(&file)? {
             return Err(Error::Disk("Appliance changed during import; no machine was registered".into()));
         }
-        Ok(RawAppliance { name: desc.name, bytes, declared: desc.declared, file, decoder, source_stamp })
+        Ok(RawAppliance {
+            name: desc.name,
+            bytes,
+            declared: desc.declared,
+            file,
+            decoder,
+            source_stamp,
+            source_checks: Vec::new(),
+            snapshots: None,
+        })
     }
 
     enum Source<'a> {
         Empty,
         Clone(&'a DiskLease),
-        Raw(RawAppliance),
+        Raw(Box<RawAppliance>),
         /// An empty disk encrypted with this passphrase.
         #[cfg(target_os = "linux")]
         Keyed(&'a str),
@@ -1007,7 +1155,7 @@ mod platform {
         raw: RawAppliance,
         extra: Vec<RawAppliance>,
     ) -> Result<(), Error> {
-        publish(path, previous, next, id, Source::Raw(raw), extra)
+        publish(path, previous, next, id, Source::Raw(Box::new(raw)), extra)
     }
 
     pub fn allocate(path: &Path, previous: &Library, next: &Library, id: MachineId) -> Result<(), Error> {
@@ -1085,6 +1233,80 @@ mod platform {
             && header[72..96] == [0; 24]
     }
 
+    fn source_is_unchanged(source: &RawAppliance) -> Result<bool, Error> {
+        if source.source_stamp != stamp(&source.file)? {
+            return Ok(false);
+        }
+        for (file, before) in &source.source_checks {
+            if *before != stamp(file)? {
+                return Ok(false);
+            }
+        }
+        if let Some(snapshots) = &source.snapshots {
+            for state in &snapshots.states {
+                if !source_is_unchanged(&state.raw)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_raw(
+        parent: &Path,
+        image: &Path,
+        disk: &Disk,
+        source: &mut RawAppliance,
+        overwrite: bool,
+    ) -> Result<(), Error> {
+        // Stage only raw guest-visible bytes. Compressed VMDK is decoded
+        // in process, never passed to qemu-img or given external paths.
+        free_space(parent, source.bytes.saturating_mul(2).saturating_add(GIB))?;
+        let mut raw = tempfile::NamedTempFile::new_in(image.parent().expect("staging parent"))?;
+        let before = stamp(&source.file)?;
+        if before != source.source_stamp || !source_is_unchanged(source)? {
+            return Err(Error::Disk("Appliance changed during import; no machine was registered".into()));
+        }
+        let copied = if let Some(decoder) = &mut source.decoder {
+            let mut buffered = std::io::BufReader::with_capacity(1024 * 1024, decoder);
+            std::io::copy(&mut buffered, raw.as_file_mut())?
+        } else {
+            std::io::copy(&mut (&mut source.file).take(source.bytes), raw.as_file_mut())?
+        };
+        if copied != source.bytes || before != stamp(&source.file)? || !source_is_unchanged(source)? {
+            return Err(Error::Disk("Appliance changed during import; no machine was registered".into()));
+        }
+        raw.as_file_mut().rewind()?;
+        if source.decoder.is_none() {
+            reject_structured_media(raw.as_file_mut())?;
+        }
+        raw.as_file().sync_all()?;
+        // qemu-img on Windows cannot open a file this process still holds open for writing.
+        let raw = raw.into_temp_path();
+        let mut cmd = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg);
+        cmd.arg("convert");
+        if overwrite {
+            cmd.arg("-n");
+        }
+        run(cmd.args(["-f", "raw", "-O", "qcow2"]).arg(&raw).arg(image))?;
+        let capacity = u64::from(disk.gib) * GIB;
+        if capacity < source.bytes {
+            return Err(Error::Disk("The target capacity is smaller than the source appliance disk".into()));
+        }
+        if !overwrite && capacity > source.bytes {
+            run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
+                .args(["resize", "-f", "qcow2"])
+                .arg(image)
+                .arg(capacity.to_string()))?;
+        }
+        run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
+            .args(["compare", "-q", "-f", "raw", "-F", "qcow2"])
+            .arg(&raw)
+            .arg(image))?;
+        command(&["check", "-q", "-f", "qcow2"], image)?;
+        Ok(())
+    }
+
     fn make_image(parent: &Path, image: &Path, disk: &Disk, source: &mut Source<'_>) -> Result<(), Error> {
         let mut cmd = boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg);
         if let Source::Clone(source) = source {
@@ -1104,46 +1326,22 @@ mod platform {
                 .arg(&source.image)
                 .arg(image))?;
         } else if let Source::Raw(source) = source {
-            // Stage only raw guest-visible bytes. Compressed VMDK is decoded
-            // in process, never passed to qemu-img or given external paths.
-            free_space(parent, source.bytes.saturating_mul(2).saturating_add(GIB))?;
-            let mut raw = tempfile::NamedTempFile::new_in(image.parent().expect("staging parent"))?;
-            let before = stamp(&source.file)?;
-            if before != source.source_stamp {
-                return Err(Error::Disk("Appliance changed during import; no machine was registered".into()));
-            }
-            let copied = if let Some(decoder) = &mut source.decoder {
-                let mut buffered = std::io::BufReader::with_capacity(1024 * 1024, decoder);
-                std::io::copy(&mut buffered, raw.as_file_mut())?
+            if let Some(mut snapshots) = source.snapshots.take() {
+                for (index, state) in snapshots.states.iter_mut().enumerate() {
+                    write_raw(parent, image, disk, &mut state.raw, index != 0)?;
+                    command(&["snapshot", "-f", "qcow2", "-c", &state.name], image)?;
+                }
+                write_raw(parent, image, disk, source, true)?;
+                let folder = image.parent().ok_or(Error::Appliance("Missing snapshot staging directory"))?;
+                tree::imported(
+                    folder,
+                    snapshots.states.iter().map(|s| (s.name.as_str(), s.parent.as_deref())),
+                    &snapshots.current_parent,
+                )?;
+                source.snapshots = Some(snapshots);
             } else {
-                std::io::copy(&mut (&mut source.file).take(source.bytes), raw.as_file_mut())?
-            };
-            if copied != source.bytes || before != stamp(&source.file)? {
-                return Err(Error::Disk("Appliance changed during import; no machine was registered".into()));
+                write_raw(parent, image, disk, source, false)?;
             }
-            raw.as_file_mut().rewind()?;
-            if source.decoder.is_none() {
-                reject_structured_media(raw.as_file_mut())?;
-            }
-            raw.as_file().sync_all()?;
-            // qemu-img on Windows cannot open a file this process still holds open for writing.
-            let raw = raw.into_temp_path();
-            run(cmd.args(["convert", "-f", "raw", "-O", "qcow2"]).arg(&raw).arg(image))?;
-            let capacity = u64::from(disk.gib) * GIB;
-            if capacity < source.bytes {
-                return Err(Error::Disk("The target capacity is smaller than the source appliance disk".into()));
-            }
-            if capacity > source.bytes {
-                run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
-                    .args(["resize", "-f", "qcow2"])
-                    .arg(image)
-                    .arg(capacity.to_string()))?;
-            }
-            run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
-                .args(["compare", "-q", "-f", "raw", "-F", "qcow2"])
-                .arg(&raw)
-                .arg(image))?;
-            command(&["check", "-q", "-f", "qcow2"], image)?;
         } else {
             free_space(parent, GIB)?;
             #[cfg(target_os = "linux")]
@@ -1163,7 +1361,17 @@ mod platform {
         }
         private_file(image)?;
         os::restrict(image)?;
-        if !inspect(image, disk)?.is_empty() {
+        let mut expected: Vec<String> = match source {
+            Source::Raw(raw) => raw
+                .snapshots
+                .as_ref()
+                .map_or_else(Vec::new, |s| s.states.iter().map(|state| state.name.clone()).collect()),
+            _ => Vec::new(),
+        };
+        expected.sort_unstable();
+        let mut actual = inspect(image, disk)?;
+        actual.sort_unstable();
+        if actual != expected {
             return Err(Error::Disk("Unexpected snapshots on the new disk".into()));
         }
         Ok(())
@@ -1353,8 +1561,21 @@ mod platform {
         }
         Library { machines: vec![machine.clone()] }.validate()?;
         let pending = lease_or_grow(path, &machine, None)?;
-        if machine != read()? || !pending.snapshots.is_empty() {
+        if machine != read()? {
             return Err(Error::Disk("Pending clone changed. Reload before recovery.".into()));
+        }
+        if !pending.snapshots.is_empty() {
+            let tree = tree::list(&pending.dir, &pending.details);
+            if tree.note.is_some() || !tree.current.parent_known || tree.nodes.iter().any(|n| !n.parent_known) {
+                return Err(Error::Disk(
+                    "Pending snapshot import metadata is incomplete. No machine was registered.".into(),
+                ));
+            }
+        }
+        if let Some((_, vars)) = &pending.efi {
+            for name in &pending.snapshots {
+                saved_vars_for(&pending.dir, vars, name)?;
+            }
         }
         command(&["check", "-q", "-f", "qcow2"], &pending.image)?;
         for image in &pending.data {
@@ -1377,7 +1598,7 @@ mod platform {
         if extra.len() != machine.data_disks.len() {
             return Err(Error::Disk("Import does not have a source for each data disk".into()));
         }
-        let mut extra_sources: Vec<_> = extra.into_iter().map(Source::Raw).collect();
+        let mut extra_sources: Vec<_> = extra.into_iter().map(|raw| Source::Raw(Box::new(raw))).collect();
         let dir = directory(path, id)?;
         let parent = dir.parent().expect("parent");
         // A clone keeps its source's firmware build and copies its variables, enrolled keys included.
@@ -1394,6 +1615,14 @@ mod platform {
         } else {
             (None, SecureBoot::Off)
         };
+        if disk.firmware == Firmware::Uefi
+            && let Source::Raw(raw) = &source
+            && raw.snapshots.as_ref().is_some_and(|s| !s.fresh_firmware)
+        {
+            return Err(Error::Appliance(
+                "UEFI disk checkpoints require explicit approval to replace source firmware variables with fresh QEMU variables",
+            ));
+        }
         let pending_registration = matches!(source, Source::Clone(_) | Source::Raw(_));
         let mut published = false;
         let result = commit_volume(path, previous, next, || {
@@ -1416,7 +1645,26 @@ mod platform {
             }
             if let Some((_, template)) = &pair {
                 // A clone's source is already a private raw copy.
-                write_vars(template, &stage.path().join(VARS), matches!(source, Source::Clone(_)))?;
+                let vars = stage.path().join(VARS);
+                write_vars(template, &vars, matches!(source, Source::Clone(_)))?;
+                if let Source::Raw(raw) = &source
+                    && let Some(snapshots) = &raw.snapshots
+                {
+                    // These are explicitly accepted fresh firmware checkpoints, not
+                    // converted VirtualBox variable stores. The existing snapshot restore
+                    // transaction pairs each disk with its own pristine vars copy.
+                    if !snapshots.fresh_firmware {
+                        return Err(Error::Appliance(
+                            "UEFI disk checkpoints require explicit approval to replace source firmware variables with fresh QEMU variables",
+                        ));
+                    }
+                    let saved = stage.path().join(SNAPSHOT_VARS);
+                    os::create_dir(&saved)?;
+                    for state in &snapshots.states {
+                        copy_vars(&vars, &saved_vars(stage.path(), &state.name))?;
+                    }
+                    os::sync_dir(&saved)?;
+                }
             }
             let spec = Spec {
                 version: 1,
@@ -1441,7 +1689,7 @@ mod platform {
             // Earlier disks must remain unchanged while later disks are copied.
             for source in std::iter::once(&source).chain(extra_sources.iter()) {
                 if let Source::Raw(raw) = source
-                    && stamp(&raw.file)? != raw.source_stamp
+                    && !source_is_unchanged(raw)?
                 {
                     return Err(Error::Disk("Source disk changed during import; no machine was registered".into()));
                 }
