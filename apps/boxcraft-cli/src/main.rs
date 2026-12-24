@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(version, about = "Manage BoxCraft definitions and inspect the host")]
+#[command(version = boxcraft_engine::BUILD_VERSION, about = "Manage BoxCraft definitions and inspect the host")]
 struct Cli {
     /// Inventory file. Defaults to the per-user BoxCraft data directory.
     #[arg(long, global = true)]
