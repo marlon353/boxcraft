@@ -235,6 +235,14 @@ enum Command {
         #[arg(long, conflicts_with = "iso")]
         clear: bool,
     },
+    /// Show, save or clear the host-local kernel for direct boot on an x86-64 QEMU BIOS disk guest on Linux.
+    BootKernel {
+        id: MachineId,
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        #[arg(long, conflicts_with = "kernel")]
+        clear: bool,
+    },
     /// Start in the background. On Windows wait instead: in VMConnect for a Hyper-V disk, with no window for a QEMU disk. Optionally boot a manual installer once with the writable disk attached.
     Start {
         id: MachineId,
@@ -1341,6 +1349,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 manager.set_optical(id, iso.as_deref())?;
             }
             json!({"id":id,"optical":manager.optical(id)?})
+        }
+        Command::BootKernel { id, kernel, clear } => {
+            let manager = open()?;
+            if clear || kernel.is_some() {
+                manager.set_boot_kernel(id, kernel.as_deref())?;
+            }
+            json!({"id":id,"boot_kernel":manager.boot_kernel(id)?})
         }
         Command::Floppy { id, image, writable, clear } => {
             let manager = open()?;
