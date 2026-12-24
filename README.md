@@ -430,7 +430,8 @@ through KVM and QEMU, and [the test requirements](docs/GUIDED-SETUP.md#repeat-th
 actual unattended install. The [screenshot guide](docs/SCREENSHOTS.md) explains how to refresh the
 images when the interface changes. The [shared-library map](docs/CRAFT-LIBS.md) distinguishes
 integrated Craft dependencies from proposed protocol, format and codec integrations. Contributor
-rules are in [AGENTS.md](AGENTS.md).
+rules are in [AGENTS.md](AGENTS.md). See the [mutation testing guide](docs/TESTING.md)
+for the optional local check.
 
 ## Downloads
 
