@@ -206,7 +206,7 @@ impl Manager {
         let tools: serde_json::Map<_, _> =
             TOOLS.iter().map(|(program, flag)| ((*program).to_owned(), json!(tool_version(program, flag)))).collect();
         let mut installation = json!({
-            "boxcraft": env!("CARGO_PKG_VERSION"),
+            "boxcraft": crate::BUILD_VERSION,
             "host": Host::probe(),
             "tools": tools,
             "gpu_readiness": if gpu.supported || gpu.partitioning.is_some() { json!(gpu) } else { json!("not available on this host") },
