@@ -454,7 +454,18 @@ impl Manager {
         }
         // The disk is checked against this definition and held until the library names it. A disk
         // another program has open is refused here.
-        let _lease = storage::lease(&self.path, &machine).map_err(|e| e.to_string())?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let linked = storage::linked_disk(&self.path, id).map_err(|e| e.to_string())?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let linked = false;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let _linked = if linked {
+            notes.push("This machine still depends on its original raw disk. Leave it in place and unchanged.".into());
+            Some(storage::linked_start(&self.path, &machine).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let _lease = if linked { None } else { Some(storage::lease(&self.path, &machine).map_err(|e| e.to_string())?) };
         let restored = RestoredDisk { id, name: machine.config.name.clone(), saved_definition, notes };
         let mut next = self.library.clone();
         next.machines.push(machine);
@@ -542,6 +553,16 @@ impl Manager {
             .map(|meta| allocated(&meta))
             .sum();
         Ok((dir, bytes))
+    }
+
+    pub(crate) fn has_linked_disk(&self, id: MachineId) -> Result<bool, String> {
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if machine.disk.is_some() {
+            return storage::linked_disk(&self.path, id).map_err(|e| e.to_string());
+        }
+        let _ = machine;
+        Ok(false)
     }
 
     /// The disc kept in this machine's optical drive on this computer. It is host-local state
@@ -712,6 +733,66 @@ impl Manager {
     ) -> Result<MachineId, String> {
         let raw = storage::open_standalone_disk(path).map_err(|err| err.to_string())?;
         self.register_import(vec![raw], name, architecture, firmware, None, guest)
+    }
+
+    /// Register a read-only local raw disk with a separate managed overlay, without copying its sectors.
+    pub fn link_raw_disk(
+        &mut self,
+        path: &Path,
+        name: Option<String>,
+        guest: Option<String>,
+        defaults: &super::Definition,
+    ) -> Result<MachineId, String> {
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (path, name, guest, defaults);
+            Err("Linking a raw disk needs QEMU on Linux x86-64".into())
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use super::{Architecture, Definition, Firmware, Machine};
+            let base = storage::LinkedBase::open(path).map_err(|e| e.to_string())?;
+            let id = MachineId::new_v4();
+            let name = name.unwrap_or_else(|| "Linked raw disk".to_owned());
+            if self.has_name(&name) {
+                return Err(name_taken(&name, &self.free_name(&name)));
+            }
+            let config = Definition {
+                name,
+                guest: guest.unwrap_or_else(|| "Linked raw disk".to_owned()),
+                architecture: Architecture::X86_64,
+                firmware: Firmware::Bios,
+                disk_gib: u32::try_from(base.bytes().div_ceil(1 << 30)).map_err(|e| e.to_string())?,
+                network: boxcraft_model::Network::Disconnected,
+                cpus: defaults.cpus,
+                memory_mib: defaults.memory_mib,
+                serial: defaults.serial,
+                ..Definition::default()
+            };
+            config.validate().map_err(|e| e.to_string())?;
+            boxcraft_host::cpus_fit(&config)?;
+            boxcraft_host::memory_exists(&config)?;
+            qemu_import(&config)?;
+            let disk = Disk {
+                id: MachineId::new_v4(),
+                gib: config.disk_gib,
+                architecture: config.architecture,
+                firmware: config.firmware,
+            };
+            let mut next = self.library.clone();
+            next.machines.push(Machine {
+                id,
+                config,
+                disk: Some(disk),
+                forwards: Vec::new(),
+                shares: Vec::new(),
+                data_disks: Vec::new(),
+                created: super::now(),
+            });
+            storage::import_linked_disk(&self.path, &self.library, &next, id, base).map_err(|e| e.to_string())?;
+            self.library = next;
+            Ok(id)
+        }
     }
 
     /// Copy the validated disk and settings of a trusted powered-off VirtualBox machine.
