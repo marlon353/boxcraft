@@ -856,6 +856,9 @@ struct Options {
     /// On a QEMU disk guest reset: restart (default) or power-off. Does not change installer restarts.
     #[arg(long)]
     guest_reset: Option<boxcraft_engine::GuestReset>,
+    /// Firmware boot menu on QEMU PC disk boots: default, show or hide. The boot order stays the same.
+    #[arg(long)]
+    boot_menu: Option<boxcraft_engine::BootMenu>,
     /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
     /// systems with no e1000 driver).
     #[arg(long)]
@@ -970,6 +973,7 @@ impl Options {
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
             guest_reset: self.guest_reset.unwrap_or(current.guest_reset),
+            boot_menu: self.boot_menu.unwrap_or(current.boot_menu),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
             guest_agent: self.guest_agent.or(current.guest_agent),
