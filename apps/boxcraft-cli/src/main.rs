@@ -35,6 +35,7 @@ enum Snapshot {
     Restore,
     Delete,
     Rename,
+    Describe,
 }
 
 use serde_json::{Value, json};
@@ -551,7 +552,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Work with QEMU disk snapshots, which on a UEFI disk keep its UEFI variables too, or on Windows full copies of a powered-off Hyper-V disk. On a running Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to and a powered-off guest.
+    /// Work with QEMU disk snapshots, which on a UEFI disk keep its UEFI variables too, or on Windows full copies of a powered-off Hyper-V disk. On a running Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to. Describe takes --description. Both need a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,
@@ -559,6 +560,9 @@ enum Command {
         /// New name for rename.
         #[arg(long)]
         to: Option<String>,
+        /// Snapshot description for describe. An empty string removes it.
+        #[arg(long)]
+        description: Option<String>,
         #[arg(long)]
         confirm: bool,
     },
@@ -1681,9 +1685,18 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!(open()?.guest_exec(id, &command)?)
         }
-        Command::Snapshot { id, action, name, to, confirm } => {
+        Command::Snapshot { id, action, name, to, description, confirm } => {
             let manager = open()?;
-            if matches!(action, Snapshot::Rename) {
+            if description.is_some() && !matches!(action, Snapshot::Describe) {
+                return Err("Only describe takes --description".into());
+            }
+            if matches!(action, Snapshot::Describe) {
+                if to.is_some() {
+                    return Err("Only rename takes --to".into());
+                }
+                let name = name.as_deref().ok_or("Enter a snapshot name")?;
+                manager.describe_snapshot(id, name, description.as_deref().ok_or("Add --description TEXT")?)?;
+            } else if matches!(action, Snapshot::Rename) {
                 let name = name.as_deref().ok_or("Enter a snapshot name")?;
                 manager.rename_snapshot(id, name, to.as_deref().ok_or("Add --to NEW_NAME")?)?;
             } else if to.is_some() {
