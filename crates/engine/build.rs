@@ -9,6 +9,7 @@ use std::path::Path;
 use serde_json::Value;
 
 fn main() {
+    build_version();
     credits();
     println!("cargo::rustc-check-cfg=cfg(qemu_host)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -16,6 +17,50 @@ fn main() {
     if matches!((os.as_str(), arch.as_str()), ("linux", "x86_64") | ("macos", "aarch64") | ("windows", "x86_64")) {
         println!("cargo::rustc-cfg=qemu_host");
     }
+}
+
+// The Linux packager passes the same prepared identity to the desktop and both headless programs.
+// Emit one compile-time value for headless clients and any engine-generated metadata.
+fn build_version() {
+    for name in ["BOXCRAFT_BUILD_CHANNEL", "BOXCRAFT_VERSION", "BOXCRAFT_OVERRIDE_VERSION"] {
+        println!("cargo::rerun-if-env-changed={name}");
+    }
+    let version = if std::env::var("BOXCRAFT_BUILD_CHANNEL").as_deref() == Ok("nightly-v1") {
+        let prepared = std::env::var("BOXCRAFT_VERSION").ok();
+        let overridden = std::env::var("BOXCRAFT_OVERRIDE_VERSION").ok();
+        if let (Some(prepared), Some(overridden)) = (&prepared, &overridden)
+            && prepared != overridden
+        {
+            eprintln!("BOXCRAFT_VERSION and BOXCRAFT_OVERRIDE_VERSION disagree");
+            std::process::exit(1);
+        }
+        let Some(version) = overridden.or(prepared).filter(|version| is_nightly_version(version)) else {
+            eprintln!("nightly-v1 requires BOXCRAFT_VERSION to be X.Y.Z-nightly.YYYYMMDD.<run>.<attempt>.g<sha12>");
+            std::process::exit(1);
+        };
+        version
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    };
+    println!("cargo::rustc-env=BOXCRAFT_ENGINE_BUILD_VERSION={version}");
+}
+
+fn is_nightly_version(version: &str) -> bool {
+    let Some((base, suffix)) = version.split_once("-nightly.") else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = suffix.split('.');
+    base.split('.').count() == 3
+        && base.split('.').all(digits)
+        && parts.next().is_some_and(|s| s.len() == 8 && digits(s))
+        && parts.next().is_some_and(digits)
+        && parts.next().is_some_and(digits)
+        && parts
+            .next()
+            .and_then(|s| s.strip_prefix('g'))
+            .is_some_and(|sha| sha.len() == 12 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        && parts.next().is_none()
 }
 
 fn credits() {
