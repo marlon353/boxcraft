@@ -1181,6 +1181,16 @@ impl Manager {
         self.lease(id)?.snapshot(name, action).map_err(|e| e.to_string())
     }
 
+    pub fn describe_snapshot(&self, id: MachineId, name: &str, text: &str) -> Result<(), String> {
+        self.without_tpm(id, "Snapshots")?;
+        self.without_encryption(id, "A snapshot")?;
+        if self.is_running(id) {
+            return Err("Power off the guest to change a snapshot description.".into());
+        }
+        self.not_suspended(id)?;
+        self.lease(id)?.describe_snapshot(name, text).map_err(|e| e.to_string())
+    }
+
     pub fn rename_snapshot(&self, id: MachineId, from: &str, to: &str) -> Result<(), String> {
         self.without_tpm(id, "Snapshots")?;
         self.without_encryption(id, "A snapshot")?;
