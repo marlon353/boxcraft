@@ -128,6 +128,7 @@ fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
         network: false,
         clipboard: Default::default(),
         live: false,
+        disposable: false,
         emulated: false,
         balloon: false,
     };

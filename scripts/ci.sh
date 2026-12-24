@@ -65,6 +65,14 @@ step 'Verify cold VMware machine import and its refusals'
 python3 scripts/smoke-vmware-import.py "$cli"
 step 'Verify atomic multi-disk and hardware-metadata checkpoints'
 python3 scripts/smoke-multidisk-snapshots.py "$cli"
+step 'Check the overlays of a disposable run against real qemu-img'
+cargo test --locked -p boxcraft-io disposable_overlays_leave_the_disk_alone_and_a_foreign_entry_is_refused -- --ignored
+step 'Verify that a disposable run keeps the disks unchanged'
+if [[ -n "${GITHUB_ACTIONS:-}" && -c /dev/kvm ]]; then
+  sg kvm -c "python3 scripts/smoke-disposable.py '$cli' --skip-no-kvm"
+else
+  python3 scripts/smoke-disposable.py "$cli" --skip-no-kvm
+fi
 step 'Compare VDI, VHD and VMDK disk exports'
 python3 scripts/smoke-disk-export.py "$cli"
 step 'Round-trip a cold OVA export and check its sectors'

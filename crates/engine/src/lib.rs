@@ -257,6 +257,9 @@ impl Manager {
     /// stays beside the library, with its size, for the client to tell the user. None when the
     /// machine had no folder.
     pub fn remove(&mut self, id: MachineId) -> Result<Option<KeptDisk>, Error> {
+        // An interrupted CLI can leave the files of a stopped disposable session behind. Cleaning them
+        // goes through the disk's own lease, so run before the removal hold below takes the same lock.
+        self.finish_disposable(id);
         // Not a lease: removing needs neither the firmware nor the image, only that nothing uses the disk.
         let _held = self.removal_guard(id)?;
         // An interrupted CLI can leave the files of a stopped live session behind.

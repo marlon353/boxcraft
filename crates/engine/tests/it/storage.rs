@@ -1036,11 +1036,11 @@ fn an_arm64_uefi_machine_with_a_tpm_round_trips_without_its_tpm_and_variables_an
     assert_eq!(machine.config.network, Network::Disconnected);
 }
 
-/// The driver disc goes to the machine whose adapter Windows has no driver for, and only the pinned
+/// The driver disc goes to every machine guided Windows setup runs on, and only the pinned
 /// disc is ever attached: another file is refused before a disk exists.
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
-fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only_for_a_virtio_adapter() {
+fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle() {
     use boxcraft_engine::guided::{Account, windows::Answers};
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
@@ -1057,7 +1057,7 @@ fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(owner.windows_wants_drivers(id), mac);
+    assert!(owner.windows_wants_drivers(id));
     let answers = Answers {
         account: Account { user: "tester", hostname: "lab", password: "Synthetic test 1!" },
         edition: None,
@@ -1069,7 +1069,7 @@ fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only
     std::fs::write(&other, b"not the disc").unwrap();
     let pinned = boxcraft_engine::DriverDisc::Pinned(other.clone());
     let refused = owner.install_windows(id, &other, &answers, Some(&pinned)).err().unwrap();
-    assert!(refused.contains(if mac { "not the pinned VirtIO driver disc" } else { "Arm64 machine" }), "{refused}");
+    assert!(refused.contains("not the pinned VirtIO driver disc"), "{refused}");
     assert!(owner.get(id).unwrap().disk.is_none());
     assert_eq!(std::fs::read(&other).unwrap(), b"not the disc");
     // A bundle whose files do not match the manifest built into BoxCraft is refused before a disk exists.
@@ -1077,7 +1077,7 @@ fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only
     std::fs::create_dir_all(&bundle).unwrap();
     let damaged = boxcraft_engine::DriverDisc::Bundled(bundle);
     let refused = owner.install_windows(id, &other, &answers, Some(&damaged)).err().unwrap();
-    assert!(refused.contains(if mac { "is missing" } else { "Arm64 machine" }), "{refused}");
+    assert!(refused.contains("is missing"), "{refused}");
     assert!(owner.get(id).unwrap().disk.is_none());
 }
 
