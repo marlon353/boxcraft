@@ -755,7 +755,8 @@ fn snapshot_does_not_overwrite_a_replaced_image_or_use_an_abandoned_stage() {
     use boxcraft_engine::SnapshotAction::Create;
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("lab.json"))).unwrap();
-    let id = owner.create(Definition { name: "Source".into(), disk_gib: 1, ..Default::default() }).unwrap();
+    let id =
+        owner.create(Definition { name: "Source".into(), disk_gib: 1, memory_mib: 512, ..Default::default() }).unwrap();
     owner.allocate_disk(id).unwrap();
     let lease = owner.lease(id).unwrap();
     let image = lease.image.clone();
@@ -774,7 +775,11 @@ fn snapshot_does_not_overwrite_a_replaced_image_or_use_an_abandoned_stage() {
     fs::rename(&other, &spec).unwrap();
     assert!(lease.snapshot("Lost lock", Create).unwrap_err().to_string().contains("changed"));
     assert_eq!(fs::read(&image).unwrap(), before);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    // The snapshot tree is persisted beside the disk. The failed stage must not leave any
+    // additional image, journal or staging file behind.
+    let mut files: Vec<_> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    files.sort();
+    assert_eq!(files, ["disk.qcow2", "snapshots.json", "spec.json"]);
     let stale = dir.join("snapshot-unfinished");
     fs::write(&stale, b"partial").unwrap();
     assert!(owner.snapshots(id).unwrap().is_empty());
