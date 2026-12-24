@@ -16,8 +16,6 @@ mod keys;
 mod live;
 mod macos;
 pub mod pointer;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod vnc_probe;
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) use console::check_send_file;
 pub use console::{Console, Control, Frame, Notice, Paste, clipboard_text_limit, clipboard_text_too_large};
@@ -76,6 +74,9 @@ pub struct Activity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_display: Option<String>,
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod vnc_probe;
 
 /// What the QEMU guest agent or Hyper-V's key-value daemon in a running guest reports. The guest writes every field.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
