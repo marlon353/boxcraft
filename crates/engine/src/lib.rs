@@ -3,6 +3,9 @@
 /// The packaged nightly version or the workspace version for other builds.
 pub const BUILD_VERSION: &str = env!("BOXCRAFT_ENGINE_BUILD_VERSION");
 
+/// The version reported by --version, with the local build label where present.
+pub const DISPLAY_VERSION: &str = env!("BOXCRAFT_ENGINE_DISPLAY_VERSION");
+
 mod existing;
 mod export;
 mod guest_tools;
