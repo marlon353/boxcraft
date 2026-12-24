@@ -254,13 +254,17 @@ fn removing_with_files_deletes_only_owned_data_and_refuses_what_is_not_boxcrafts
     let tmp = tempfile::tempdir().unwrap();
     let library = tmp.path().join("lab.json");
     let mut mgr = Manager::open(Some(library.clone())).unwrap();
-    let existing = mgr.create(Definition { name: "Keep disk".into(), disk_gib: 1, ..Default::default() }).unwrap();
+    let existing = mgr
+        .create(Definition { name: "Keep disk".into(), disk_gib: 1, memory_mib: 512, ..Default::default() })
+        .unwrap();
     mgr.allocate_disk(existing).unwrap();
     let keep_dir = mgr.disk_dir(existing).unwrap();
     mgr.remove(existing).unwrap();
     assert!(keep_dir.join("disk.qcow2").is_file());
 
-    let id = mgr.create(Definition { name: "Delete disk".into(), disk_gib: 1, ..Default::default() }).unwrap();
+    let id = mgr
+        .create(Definition { name: "Delete disk".into(), disk_gib: 1, memory_mib: 512, ..Default::default() })
+        .unwrap();
     mgr.allocate_disk(id).unwrap();
     mgr.snapshot(id, "Baseline", SnapshotAction::Create).unwrap();
     let dir = mgr.disk_dir(id).unwrap();
