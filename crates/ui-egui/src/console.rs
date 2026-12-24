@@ -705,16 +705,10 @@ impl Running {
         // cannot stall the frame or thrash the host clipboard: only the
         // latest clipboard notice in the batch can cross automatically,
         // because it is the guest clipboard's current text.
-        let mut events = Vec::new();
-        if let Some(console) = self.session.console() {
-            while events.len() < 256 {
-                match console.next_event() {
-                    Some(event) => events.push(event),
-                    None => break,
-                }
-            }
-        }
-        if events.len() == 256 {
+        const NOTICE_LIMIT: usize = 256;
+        let (events, picture) =
+            self.session.console().map_or_else(Default::default, |c| c.display_snapshot(NOTICE_LIMIT));
+        if events.len() == NOTICE_LIMIT {
             ctx.request_repaint();
         }
         let latest_clipboard = events.iter().rposition(|event| matches!(event, Notice::Clipboard { .. }));
@@ -925,7 +919,7 @@ impl Running {
             }
             ctx.request_repaint_after(Duration::from_millis(20));
         }
-        if let Some(frame) = console.frame() {
+        if let Some(frame) = picture {
             let image = egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.pixels);
             if let Some(handle) = &mut self.texture {
                 handle.set(image, TextureOptions::LINEAR)
