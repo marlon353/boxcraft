@@ -125,3 +125,7 @@ The following additional private preview marks use publisher assets as well:
   Courtesy of Univention GmbH. Unauthorised use prohibited. Univention’s
   [press terms](https://www.univention.com/about-us/press-downloads/) require written permission for copying for
   distribution and other commercial purposes. Included only for private identification, not for distribution.
+
+## Serial concurrency test
+
+The BoxCraft host test target uses [Loom](https://github.com/tokio-rs/loom) (0.7.3, MIT) to model serial terminal output ordering. It is not linked into the application.
