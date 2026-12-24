@@ -611,6 +611,29 @@ This importer was built from the public `.vmx` key names and checked against han
 
 [VirtualBox's storage guide](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/storage.html) distinguishes the VDI, VMDK, VHD and legacy HDD containers. A successful disk copy does not prove a guest will boot. On Apple silicon and Windows an import always makes a QEMU disk; an Apple raw disk or a Hyper-V VHDX can neither be imported into nor exported. Migrated guests may require firmware, drivers or security devices not provided by the target host.
 
+### Copy a disk from GNOME Boxes
+
+BoxCraft cannot read a libvirt domain XML file or reuse its NVRAM. If the source has a single trusted standalone QCOW2 disk, you can copy its guest-visible contents through VDI, which BoxCraft already imports. This is not a way to attach the original disk or preserve snapshots, settings or firmware state.
+
+1. Shut down the source guest completely in GNOME Boxes. Do not use this procedure for a running or suspended guest, an encrypted image, or a disk with a backing file or external data file. Confirm the guest architecture and whether it used BIOS or UEFI before leaving the source settings.
+2. Set `source` to the trusted QCOW2 file. Write to a new private scratch folder, not to the original disk or the BoxCraft library. Use a volume with enough space for the temporary VDI and the new managed copy.
+
+   ```sh
+   source=/absolute/path/to/source.qcow2
+   scratch=$(mktemp -d)
+   qemu-img convert -f qcow2 -O vdi "$source" "$scratch/boxcraft-copy.vdi" &&
+     qemu-img compare -f qcow2 -F vdi "$source" "$scratch/boxcraft-copy.vdi"
+   ```
+
+3. If both commands succeed, select the new VDI in **File → Add existing machine or disk…** or use the CLI. For an x86-64 guest that used BIOS:
+
+   ```sh
+   boxcraft-cli inspect "$scratch/boxcraft-copy.vdi"
+   boxcraft-cli import-disk "$scratch/boxcraft-copy.vdi" --architecture x86_64 --firmware bios --name "Migrated guest"
+   ```
+
+   Choose the source guest's actual firmware. UEFI imports use new variables, not the libvirt NVRAM: a guest that needs a saved boot entry may need boot repair. Import does not prove the guest will start. Review the copied machine's settings while it is powered off and disconnected, and keep the original until you have verified the copy. After a successful import, the managed machine does not depend on the scratch VDI.
+
 ## See every disk and disc
 
 **File → Disks and media…** is one page for everything the library keeps on this computer or points at, across all machines. While it is open, the top row's machine buttons (Settings, Choose ISO, Start) are switched off, as on the preferences and About pages, because the page is not about one machine. It has three sections, each a table you can sort by any heading:
