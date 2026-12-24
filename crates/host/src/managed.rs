@@ -2232,6 +2232,8 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
         unavailable_here(&plan, &run)?;
     }
     let mut cmd = command(&plan, &run)?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    crate::vnc_probe::require(cmd.get_program())?;
     let record = suspend::Launch::new(&plan, &run, &cmd);
     if let Some(saved) = saved {
         saved.fits(&record, &suspend::written(plan.image, plan.data, plan.efi))?;
