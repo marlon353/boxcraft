@@ -19,6 +19,8 @@ pub(super) const EDITABLE: &[&str] = &[
     "group",
     "favorite",
     "serial",
+    "sound",
+    "sound_model",
     "disk_controller",
     "rng",
 ];
@@ -315,6 +317,8 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "group":string("Group heading the machine is listed under. Empty for none"),
                 "favorite":{"type":"boolean","description":"Favorites are listed first in their group"},
                 "serial":{"type":"string","enum":["off","log","socket"],"description":"Guest serial port of a QEMU disk guest, where the host offers one. log keeps the end of what the guest writes for serial_log"},
+                "sound":{"type":"boolean","description":"Turn guest playback on from the next disk start. Off by default; no host microphone"},
+                "sound_model":{"type":"string","enum":["default","ac97"],"description":"Choose the sound card from the next disk start while sound is on. default keeps the engine's existing card; ac97 needs an x86 or x86-64 QEMU disk guest"},
                 "disk_controller":{"type":"string","enum":["sata","ide","virtio","nvme"],"description":"Where a 64-bit x86 QEMU disk guest finds its disks, from the next start: sata (the default), ide (the legacy PC, 1 data disk), virtio (VirtIO block) or nvme. VirtIO and NVMe need the guest's driver and keep the CD on SATA. 32-bit and Arm64 guests ignore it"},
                 "rng":{"type":"boolean","description":"A VirtIO random number generator fed from the host, at PCI slot 4 of a QEMU disk guest, from the next start. On for a new machine"},
             })
