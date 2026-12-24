@@ -446,3 +446,25 @@ fn inspect_reports_a_standalone_raw_disk_without_creating_a_library() {
 
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_qemu_system_disk_serial_is_saved_validated_and_clearable() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library.json");
+    let run = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+    let json = |args: &[&str]| -> Value {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let machine = json(&["create", "Lab", "--memory-mib", "512", "--disk-serial", "LAB-A.42"]);
+    let id = machine["id"].as_str().unwrap();
+    assert_eq!(machine["config"]["disk_serial"], "LAB-A.42");
+    let invalid = run(&["edit", id, "--disk-serial", "wrong,drive=other"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Disk serial"));
+    assert_eq!(json(&["config", id])["config"]["disk_serial"], "LAB-A.42");
+    let cleared = json(&["edit", id, "--disk-serial", ""]);
+    assert!(cleared["config"].get("disk_serial").is_none());
+}
