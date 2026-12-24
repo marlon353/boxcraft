@@ -40,5 +40,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # Tests on every host use temporary folders; the Linux build also needs it at run time.
 [dev-dependencies]
+# Dev-only model of the terminal reader and output drain, MIT.
+loom = "0.7.3"
 tempfile.workspace = true
 serde_json.workspace = true
