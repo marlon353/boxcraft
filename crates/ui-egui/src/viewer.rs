@@ -315,6 +315,7 @@ const CHORDS: &[(&str, &[u32])] = &[
     ("Ctrl+Esc", &[CTRL, 0xff1b]),
     ("Alt+Tab", &[ALT, 0xff09]),
     ("Alt+F4", &[ALT, 0xffc1]),
+    ("Ctrl+Alt+Backspace", &[CTRL, ALT, 0xff08]),
     ("Ctrl+Alt+F1", &[CTRL, ALT, 0xffbe]),
     ("Ctrl+Alt+F2", &[CTRL, ALT, 0xffbf]),
     ("Ctrl+Alt+F3", &[CTRL, ALT, 0xffc0]),
@@ -339,11 +340,29 @@ mod tests {
 
     #[test]
     fn every_virtual_terminal_chord_releases_in_reverse() {
-        for (i, (_, chord)) in CHORDS[6..].iter().enumerate() {
-            let f = 0xffbe + i as u32;
+        for number in 1..=12 {
+            let label = format!("Ctrl+Alt+F{number}");
+            let (_, chord) = CHORDS.iter().find(|(name, _)| *name == label).unwrap();
+            let f = 0xffbd + number;
             assert_eq!(
                 sequence(chord).collect::<Vec<_>>(),
                 [(CTRL, true), (ALT, true), (f, true), (f, false), (ALT, false), (CTRL, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn backspace_chord_is_a_named_action_for_a_running_guest_only() {
+        let view = View::default();
+        for (active, blocked) in [(true, false), (false, false), (true, true)] {
+            let menus = view.entries(Options { active, blocked, ..Default::default() });
+            let keys = &menus.iter().find(|(label, _)| *label == "Keys").unwrap().1;
+            let action = keys.iter().find(|entry| entry.label == "Ctrl+Alt+Backspace").unwrap();
+            assert_eq!(action.enabled, active && !blocked);
+            let Choice::Keys(keys) = action.choice else { panic!("a guest key action") };
+            assert_eq!(
+                sequence(keys).collect::<Vec<_>>(),
+                [(CTRL, true), (ALT, true), (0xff08, true), (0xff08, false), (ALT, false), (CTRL, false),]
             );
         }
     }
