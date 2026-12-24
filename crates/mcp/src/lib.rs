@@ -18,7 +18,7 @@ mod tests;
 const INVENTORY: &str = "boxcraft://machines";
 const CATALOG: &str = "boxcraft://installers";
 const INFO: Info =
-    Info { name: "boxcraft", title: "BoxCraft", version: env!("CARGO_PKG_VERSION"), max_line: 64 * 1024 };
+    Info { name: "boxcraft", title: "BoxCraft", version: boxcraft_engine::BUILD_VERSION, max_line: 64 * 1024 };
 
 enum Output {
     Json(Value),
