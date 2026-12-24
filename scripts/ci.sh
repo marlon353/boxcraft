@@ -50,7 +50,13 @@ python3 scripts/smoke-vdi-import.py "$cli"
 step 'Compare standalone VHD imports and reject unsafe variants'
 python3 scripts/smoke-vhd-import.py "$cli"
 step 'Verify managed disk removal and Trash safeguards'
-cargo test --locked -p boxcraft-engine --test it managed_disk_trash_preserves_owned_data_and_refuses_collisions -- --ignored
+removal_test=storage::removing_with_files_deletes_only_owned_data_and_refuses_what_is_not_boxcrafts
+removal_tests=$(cargo test --locked -p boxcraft-engine --test it "$removal_test" -- --ignored --exact --list)
+if ! grep -Fxq "$removal_test: test" <<< "$removal_tests"; then
+  printf 'Expected ignored integration test not found: %s\n' "$removal_test" >&2
+  exit 1
+fi
+cargo test --locked -p boxcraft-engine --test it "$removal_test" -- --ignored --exact
 
 cargo build --locked --workspace
 cargo xtask layers
