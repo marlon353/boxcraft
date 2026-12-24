@@ -24,3 +24,5 @@ writing in qemu/share/doc/boxcraft-qemu/SOURCE-OFFER. In BoxCraft, About BoxCraf
 software, or boxcraft-cli licenses, shows the same information and says when no QEMU is bundled.
 
 QEMU is a trademark of Fabrice Bellard. BoxCraft is not affiliated with the QEMU project.
+
+The BoxCraft host tests use Loom under MIT; see ATTRIBUTION.md.
