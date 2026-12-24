@@ -246,6 +246,46 @@ impl Console {
     pub fn frame(&self) -> Option<Frame> {
         self.frame.lock().ok()?.take()
     }
+
+    /// Take up to `limit` notices and the pending picture for one display redraw.
+    /// A full notice batch may leave a monitor change queued, so defer the picture in that case.
+    pub fn display_snapshot(&self, limit: usize) -> (Vec<Notice>, Option<Frame>) {
+        // QEMU announces a monitor change under this lock before it can publish that monitor's
+        // picture. Hold it across both reads so a redraw cannot take that picture ahead of the notice.
+        let frame = self.frame.lock().ok();
+        let notices: Vec<_> = std::iter::from_fn(|| self.next_event()).take(limit).collect();
+        let picture = frame.filter(|_| notices.len() < limit).and_then(|mut slot| slot.take());
+        (notices, picture)
+    }
+}
+
+#[test]
+fn a_monitor_notice_cannot_lag_behind_its_idle_picture() {
+    let (tx, _) = std::sync::mpsc::sync_channel(1);
+    let (events, rx) = std::sync::mpsc::channel();
+    let frame = Arc::new(Mutex::new(None));
+    let console = Console { tx, events: rx, frame: frame.clone() };
+    events.send(Notice::Paused).unwrap();
+
+    // The new monitor sends one full picture and then stays idle. QEMU
+    // queues the switch under the same lock it uses to publish the picture.
+    let pixels = vec![40, 180, 90, 255];
+    {
+        let mut slot = frame.lock().unwrap();
+        events.send(Notice::Monitor(1)).unwrap();
+        *slot = Some(Frame { width: 1, height: 1, pixels: pixels.clone() });
+    }
+
+    // A redraw that has not reached the notice cannot take the picture.
+    let (notices, first) = console.display_snapshot(1);
+    assert!(matches!(notices.as_slice(), [Notice::Paused]));
+    assert!(first.is_none(), "the first redraw took the new picture before its monitor notice");
+
+    // The next redraw can clear the old texture and use the new picture.
+    let (notices, next) = console.display_snapshot(2);
+    assert!(matches!(notices.as_slice(), [Notice::Monitor(1)]));
+    assert_eq!(next.unwrap().pixels, pixels);
+    assert!(console.frame().is_none());
 }
 
 /// The host path a copy carries, with a Windows verbatim prefix taken
