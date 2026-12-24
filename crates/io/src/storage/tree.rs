@@ -45,6 +45,8 @@ struct Entry {
     /// The name this snapshot had before a rename that may not have reached the disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renamed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +84,9 @@ pub struct SnapshotNode {
     /// It also holds the memory and devices of a running guest.
     pub memory: bool,
     pub automatic: bool,
+    /// Optional text kept in the local snapshot record, not in the disk image.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// Nesting below a root, which has 0.
     pub depth: usize,
 }
@@ -257,6 +262,10 @@ impl Record {
                 taken: taken(at),
                 memory: disk[at].memory,
                 automatic: super::is_automatic(&disk[at].name),
+                description: self
+                    .snapshots
+                    .get(&disk[at].name)
+                    .map_or_else(String::new, |entry| entry.description.clone()),
                 depth,
             });
             stack.extend(
@@ -353,12 +362,38 @@ pub fn list(dir: &Path, disk: &[OnDisk]) -> SnapshotTree {
     record.tree(disk, note.filter(|_| !disk.is_empty()))
 }
 
+/// Set metadata on a known snapshot. Unlike lifecycle bookkeeping, report any write failure.
+pub(super) fn describe(dir: &Path, disk: &[String], name: &str, text: &str) -> Result<(), super::Error> {
+    if !disk.iter().any(|known| known == name) {
+        return Err(super::Error::Disk(format!("No snapshot named {name:?}")));
+    }
+    let description = text.trim();
+    if description.chars().count() > 256 || text.chars().any(char::is_control) {
+        return Err(super::Error::Disk("Use up to 256 characters on one line for a snapshot description".into()));
+    }
+    let (mut record, unreadable) = load(dir);
+    if let Some(note) = unreadable {
+        return Err(super::Error::Disk(note));
+    }
+    record.reconcile(&disk.iter().map(String::as_str).collect());
+    if description.is_empty() && !record.snapshots.contains_key(name) {
+        return Ok(());
+    }
+    record.snapshots.entry(name.into()).or_default().description = description.into();
+    let bytes = serde_json::to_vec_pretty(&record)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(super::Error::Disk("The snapshot record is too large to save another description".into()));
+    }
+    craft_atomic::atomic_write(&dir.join(FILE), &bytes)?;
+    Ok(())
+}
+
 /// Call just before the disk changes, with the names on disk now.
 pub fn before(dir: &Path, disk: &[String], change: &Change) -> Plan {
     let mut plan = Plan::default();
     edit(dir, disk, |record| {
         if let Some(name) = change.create {
-            let entry = Entry { taken: now(), parent: record.current.clone(), renamed_from: None };
+            let entry = Entry { taken: now(), parent: record.current.clone(), ..Default::default() };
             record.snapshots.insert(name.to_owned(), entry.clone());
             record.current = Origin::Snapshot(name.to_owned());
             record.restoring = None;
@@ -405,6 +440,30 @@ mod tests {
     use proptest::option;
     use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
     use proptest::sample::{select, subsequence};
+
+    #[test]
+    fn description_is_metadata_and_follows_a_snapshot_through_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = ["Before".to_owned()];
+        let after = ["Later".to_owned()];
+        let current = |name: &str| OnDisk { name: name.to_owned(), ..Default::default() };
+        assert!(describe(dir.path(), &before, "Missing", "no").is_err());
+        describe(dir.path(), &before, "Before", "Before updates").unwrap();
+        let node = list(dir.path(), &[current("Before")]);
+        assert_eq!(node.nodes[0].description, "Before updates");
+        assert!(!node.nodes[0].parent_known);
+        let rename = Change { rename: Some(("Before", "Later")), ..Default::default() };
+        let plan = super::before(dir.path(), &before, &rename);
+        super::after(dir.path(), &after, &rename, &plan);
+        assert_eq!(list(dir.path(), &[current("Later")]).nodes[0].description, "Before updates");
+        assert!(describe(dir.path(), &after, "Later", "not\none line").is_err());
+        describe(dir.path(), &after, "Later", "").unwrap();
+        assert!(list(dir.path(), &[current("Later")]).nodes[0].description.is_empty());
+        let unreadable = b"not a snapshot record";
+        std::fs::write(dir.path().join(FILE), unreadable).unwrap();
+        assert!(describe(dir.path(), &after, "Later", "leave the old record alone").is_err());
+        assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), unreadable);
+    }
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -628,7 +687,7 @@ mod tests {
     /// renames and restores may name anything, including loops and snapshots that are not on disk.
     fn record() -> impl Strategy<Value = Record> {
         let entry = (option::of(0_u64..10), origin(), option::of(name()))
-            .prop_map(|(taken, parent, renamed_from)| Entry { taken, parent, renamed_from });
+            .prop_map(|(taken, parent, renamed_from)| Entry { taken, parent, renamed_from, ..Default::default() });
         (origin(), option::of(name()), btree_map(name(), entry, 0..=NAMES.len()))
             .prop_map(|(current, restoring, snapshots)| Record { version: 1, current, restoring, snapshots })
     }
