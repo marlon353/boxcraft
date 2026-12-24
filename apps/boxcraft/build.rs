@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BOXCRAFT_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=BOXCRAFT_VERSION");
     println!("cargo:rerun-if-env-changed=BOXCRAFT_OVERRIDE_VERSION");
+    println!("cargo:rerun-if-env-changed=BOXCRAFT_BUILD_LABEL");
     println!("cargo:rerun-if-env-changed=BOXCRAFT_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=BOXCRAFT_BUILD_DATE");
     println!("cargo:rustc-check-cfg=cfg(boxcraft_nightly_v1)");
@@ -82,6 +83,19 @@ fn main() {
     };
     // One compile-time identity for `--version`, About and the session record.
     println!("cargo:rustc-env=BOXCRAFT_BUILT_VERSION={built_version}");
+    // Keep the label a display-only marker. It must not change the nightly feed identity.
+    let label = if nightly {
+        String::new()
+    } else {
+        match std::env::var("BOXCRAFT_BUILD_LABEL") {
+            Ok(label) => label,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => die("BOXCRAFT_BUILD_LABEL must be valid text"),
+        }
+    };
+    let display = build_channel::display_version(&built_version, &label)
+        .unwrap_or_else(|| die("BOXCRAFT_BUILD_LABEL may hold only ASCII letters, digits and inner dots"));
+    println!("cargo:rustc-env=BOXCRAFT_DISPLAY_VERSION={display}");
 
     println!("cargo:rerun-if-changed=../../assets/app-icon/boxcraft.ico");
     println!("cargo:rerun-if-changed=../../assets/app-icon/boxcraft-nightly.ico");
