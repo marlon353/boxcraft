@@ -181,9 +181,9 @@ pub enum Said {
 impl From<Said> for Notice {
     fn from(notice: Said) -> Self {
         match notice {
-            Said::Running => Notice::Running,
+            Said::Running => Notice::Running { at: std::time::Instant::now() },
             Said::Paused => Notice::Paused,
-            Said::Message(text) => Notice::Message(text),
+            Said::Message(text) => Notice::message(text),
         }
     }
 }
@@ -209,7 +209,6 @@ pub fn power(v2: &dyn Cim, vm: &Vm, control: Control) -> Result<Done, String> {
 pub(crate) struct Link {
     pub frame: Arc<Mutex<Option<Frame>>>,
     pub notices: Sender<Notice>,
-    pub paste: Arc<Mutex<Option<String>>>,
 }
 
 /// How a console ended.
@@ -253,7 +252,8 @@ pub(crate) fn serve(v2: &dyn Cim, vm: &Vm, controls: &Receiver<Control>, link: &
         held: 0,
         told: String::new(),
     };
-    let _ = link.notices.send(if seen.paused { Notice::Paused } else { Notice::Running });
+    let _ =
+        link.notices.send(if seen.paused { Notice::Paused } else { Notice::Running { at: std::time::Instant::now() } });
     let mut tick = 0u64;
     loop {
         let mut point = None;
@@ -268,7 +268,7 @@ pub(crate) fn serve(v2: &dyn Cim, vm: &Vm, controls: &Receiver<Control>, link: &
                 if !seen.mouse {
                     if buttons != 0 && !seen.warned {
                         seen.warned = true;
-                        let _ = link.notices.send(Notice::Message(NO_POINTER.into()));
+                        let _ = link.notices.send(Notice::message(NO_POINTER.into()));
                     }
                     continue;
                 }
@@ -286,7 +286,7 @@ pub(crate) fn serve(v2: &dyn Cim, vm: &Vm, controls: &Receiver<Control>, link: &
                     report(link, press(v2, vm, seen.held, buttons));
                     seen.held = buttons;
                 }
-                control => match act(v2, vm, control, link) {
+                control => match act(v2, vm, control) {
                     Ok(Done::Off) => return Ended::Off,
                     Ok(Done::On(notice)) => {
                         match notice {
@@ -360,7 +360,7 @@ fn poll(v2: &dyn Cim, vm: &Vm, id: &str, seen: &mut Seen, tick: u64, link: &Link
         }
         State::Running if seen.paused => {
             seen.paused = false;
-            let _ = link.notices.send(Notice::Running);
+            let _ = link.notices.send(Notice::Running { at: std::time::Instant::now() });
         }
         _ => {}
     }
@@ -516,7 +516,7 @@ fn press(v2: &dyn Cim, vm: &Vm, held: u8, buttons: u8) -> Result<(), String> {
 }
 
 /// One console request other than the pointer.
-fn act(v2: &dyn Cim, vm: &Vm, control: Control, link: &Link) -> Result<Done, String> {
+fn act(v2: &dyn Cim, vm: &Vm, control: Control) -> Result<Done, String> {
     match control {
         Control::Key(sym, down) => {
             let Some(key) = crate::keys::virtual_key(sym) else { return Ok(Done::On(None)) };
@@ -525,19 +525,15 @@ fn act(v2: &dyn Cim, vm: &Vm, control: Control, link: &Link) -> Result<Done, Str
             run(v2, &keyboard.path, method, &[("keyCode", Value::U32(key.into()))]).map(|_| Done::On(None))
         }
         Control::Link(up) => cable(v2, vm, up),
-        Control::SendFile => {
-            let line = link.paste.lock().ok().and_then(|mut line| line.take());
-            match line.as_deref().and_then(|line| line.strip_prefix("copy\t")?.split_once('\t')) {
-                Some((source, folder)) => copy(v2, vm, source, folder),
-                None => Ok(Done::On(None)),
-            }
+        Control::SendFile { source, folder } => copy(v2, vm, &source, &folder),
+        // No clipboard channel here, and a paste queued anyway is
+        // refused out loud rather than dropped after the console said
+        // the text was offered. A refused copy above reports the same
+        // way, through the error this returns.
+        Control::Paste(_) => Err("This guest has no clipboard channel, so the text was not sent".into()),
+        Control::Motion(..) | Control::Eject | Control::Resize(..) | Control::Monitor(_) | Control::Pointer(..) => {
+            Ok(Done::On(None))
         }
-        Control::Motion(..)
-        | Control::Eject
-        | Control::Resize(..)
-        | Control::Paste
-        | Control::Monitor(_)
-        | Control::Pointer(..) => Ok(Done::On(None)),
         control => power(v2, vm, control),
     }
 }
@@ -565,7 +561,9 @@ fn cable(v2: &dyn Cim, vm: &Vm, up: bool) -> Result<Done, String> {
 /// Copy one host file into a guest folder through the Guest Service Interface, which stays off until a file
 /// is first sent. An existing file is never replaced, and the folder must exist.
 fn copy(v2: &dyn Cim, vm: &Vm, source: &str, folder: &str) -> Result<Done, String> {
-    let size = std::fs::metadata(source).map_err(|e| format!("Cannot read {source} ({e})"))?.len();
+    // Checked here as well as where it was queued: a regular file within
+    // the limit, into an absolute guest folder, or nothing is copied.
+    let size = crate::check_send_file(source, folder)?;
     let prefix = literal(&format!("Microsoft:{}%", vm.id))?;
     let services =
         format!("SELECT * FROM Msvm_GuestServiceInterfaceComponentSettingData WHERE InstanceID LIKE {prefix}");

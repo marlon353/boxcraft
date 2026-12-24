@@ -56,6 +56,9 @@ pub(crate) fn open<'a, R: Read + Seek + Send + 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::vec;
+    use proptest::option;
+    use proptest::prelude::{Just, Strategy, any, prop_assert_eq, proptest};
     use std::io::Cursor;
 
     fn image(kind: u32, size: u64) -> Vec<u8> {
@@ -140,6 +143,112 @@ mod tests {
         assert_eq!(disk.read(&mut [0]).unwrap(), 0);
         assert_eq!(&contents[..512], vec![17; 512]);
         assert_eq!(&contents[512..], vec![0; 1536]);
+    }
+
+    /// A dynamic image as its generator describes it: the block size, the capacity, each block's
+    /// optional (fill seed, per-sector bitmap), the order of allocated blocks in the file, and the
+    /// sizes of successive reads.
+    #[derive(Debug)]
+    struct DynamicCase {
+        block: usize,
+        capacity: usize,
+        blocks: Vec<Option<(u8, Vec<bool>)>>,
+        order: Vec<usize>,
+        reads: Vec<usize>,
+    }
+
+    fn pattern(seed: u8, i: usize) -> u8 {
+        seed.wrapping_add(i as u8).wrapping_add(((i >> 8) as u8).wrapping_mul(97))
+    }
+
+    fn dynamic_case() -> impl Strategy<Value = DynamicCase> {
+        (0_u32..4, 1_usize..=6).prop_flat_map(|(shift, count)| {
+            let block = 512 << shift;
+            let sectors = block / 512;
+            (
+                1..=sectors,
+                vec(option::of((any::<u8>(), vec(any::<bool>(), sectors))), count),
+                Just((0..count).collect::<Vec<_>>()).prop_shuffle(),
+                vec(1_usize..=1500, 1..24),
+            )
+                .prop_map(move |(last, blocks, order, reads)| DynamicCase {
+                    block,
+                    capacity: (count - 1) * block + last * 512,
+                    blocks,
+                    order,
+                    reads,
+                })
+        })
+    }
+
+    /// Builds the image and the contents it should read back as.
+    fn build_dynamic(case: &DynamicCase) -> (Vec<u8>, Vec<u8>) {
+        let (block, count) = (case.block, case.blocks.len());
+        let extent = 512 + block;
+        let mut footer = image_fixture_footer();
+        footer[40..48].copy_from_slice(&(case.capacity as u64).to_be_bytes());
+        footer[48..56].copy_from_slice(&(case.capacity as u64).to_be_bytes());
+        footer[16..24].copy_from_slice(&512_u64.to_be_bytes());
+        let sum = checksum(&footer, 64);
+        footer[64..68].copy_from_slice(&sum.to_be_bytes());
+        let mut image = vec![0; 2048];
+        image[..512].copy_from_slice(&footer);
+        let h = &mut image[512..1536];
+        h[..8].copy_from_slice(b"cxsparse");
+        h[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+        h[16..24].copy_from_slice(&1536_u64.to_be_bytes());
+        h[24..28].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        h[28..32].copy_from_slice(&(count as u32).to_be_bytes());
+        h[32..36].copy_from_slice(&(block as u32).to_be_bytes());
+        let sum = checksum(h, 36);
+        h[36..40].copy_from_slice(&sum.to_be_bytes());
+        let mut table = vec![u32::MAX; count];
+        let mut expected = vec![0; count * block];
+        for &index in &case.order {
+            let Some((seed, bitmap)) = &case.blocks[index] else { continue };
+            table[index] = (image.len() / 512) as u32;
+            let mut stored = vec![0; extent];
+            for (sector, &present) in bitmap.iter().enumerate() {
+                if present {
+                    stored[sector / 8] |= 0x80 >> (sector % 8);
+                }
+                for i in sector * 512..(sector + 1) * 512 {
+                    // Absent sectors hold the same bytes, which the reader must not return.
+                    stored[512 + i] = pattern(*seed, i);
+                    if present {
+                        expected[index * block + i] = pattern(*seed, i);
+                    }
+                }
+            }
+            image.extend(stored);
+        }
+        for (index, entry) in table.iter().enumerate() {
+            image[1536 + index * 4..1540 + index * 4].copy_from_slice(&entry.to_be_bytes());
+        }
+        image.extend(footer);
+        expected.truncate(case.capacity);
+        (image, expected)
+    }
+
+    proptest! {
+        #![proptest_config(craft_testkit::prop::config(256))]
+
+        #[test]
+        fn dynamic_reads_back_as_its_block_table_and_bitmaps_say(case in dynamic_case()) {
+            let (image, expected) = build_dynamic(&case);
+            let (capacity, mut disk) = parse(&image).unwrap();
+            prop_assert_eq!(capacity, case.capacity as u64);
+            let mut contents = Vec::new();
+            for &size in case.reads.iter().cycle() {
+                let mut chunk = vec![0; size];
+                let n = disk.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                contents.extend_from_slice(&chunk[..n]);
+            }
+            prop_assert_eq!(contents, expected);
+        }
     }
 
     #[test]

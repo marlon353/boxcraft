@@ -171,9 +171,32 @@ pub(crate) fn check_disk(mut disk: impl Read + Seek) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::{any, prop_assert_eq, proptest};
     use std::io::Cursor;
 
     const SAMPLE: &str = include_str!("../../../../scripts/fixtures/vmware-single-disk.vmx");
+
+    proptest! {
+        #![proptest_config(craft_testkit::prop::config(256))]
+
+        /// Each character comes with whether to write it as a bar code and whether its hex digits
+        /// are upper case. A bar is always written as a code, and only ASCII can be one.
+        #[test]
+        fn an_escaped_value_unescapes_to_itself(chars in vec((any::<char>(), any::<bool>(), any::<bool>()), 0..40)) {
+            let mut escaped = String::new();
+            for &(c, escape, upper) in &chars {
+                if c == '|' || (escape && c.is_ascii()) {
+                    let code = c as u8;
+                    escaped.push_str(&if upper { format!("|{code:02X}") } else { format!("|{code:02x}") });
+                } else {
+                    escaped.push(c);
+                }
+            }
+            let original: String = chars.iter().map(|&(c, _, _)| c).collect();
+            prop_assert_eq!(unescape(&escaped).unwrap(), original);
+        }
+    }
 
     fn reason(vmx: &str) -> String {
         read(vmx.as_bytes()).err().map(|error| error.to_string()).unwrap_or_default()

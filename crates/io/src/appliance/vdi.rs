@@ -108,6 +108,9 @@ impl<R: Read + Seek> Read for Decoder<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::vec;
+    use proptest::option;
+    use proptest::prelude::{Just, Strategy, any, prop_assert_eq, proptest};
     use std::io::Cursor;
 
     fn fixture(kind: u32, map: [u32; 3], allocated: u32) -> Vec<u8> {
@@ -149,6 +152,102 @@ mod tests {
             let mut decoded = Vec::new();
             decoder.read_to_end(&mut decoded).unwrap();
             assert_eq!(decoded, expected.into_iter().flat_map(|x| [x; 512]).collect::<Vec<_>>());
+        }
+    }
+
+    /// A dynamic VDI as its generator describes it: the block size, the capacity, each block's map
+    /// entry (`None` for free, `Some(None)` for zero, `Some(Some(seed))` for stored data), the order
+    /// of stored blocks in the file, and the sizes of successive reads.
+    #[derive(Debug)]
+    struct DynamicCase {
+        block: usize,
+        capacity: usize,
+        blocks: Vec<Option<Option<u8>>>,
+        order: Vec<usize>,
+        reads: Vec<usize>,
+    }
+
+    fn pattern(seed: u8, i: usize) -> u8 {
+        seed.wrapping_add(i as u8).wrapping_add(((i >> 8) as u8).wrapping_mul(97))
+    }
+
+    fn dynamic_case() -> impl Strategy<Value = DynamicCase> {
+        (0_u32..4, 1_usize..=6).prop_flat_map(|(shift, count)| {
+            let block = 512 << shift;
+            (
+                1..=block / 512,
+                vec(option::of(option::of(any::<u8>())), count),
+                Just((0..count).collect::<Vec<_>>()).prop_shuffle(),
+                vec(1_usize..=1500, 1..24),
+            )
+                .prop_map(move |(last, blocks, order, reads)| DynamicCase {
+                    block,
+                    capacity: (count - 1) * block + last * 512,
+                    blocks,
+                    order,
+                    reads,
+                })
+        })
+    }
+
+    /// Builds the image and the contents it should read back as.
+    fn build_dynamic(case: &DynamicCase) -> (Vec<u8>, Vec<u8>) {
+        let (block, count) = (case.block, case.blocks.len());
+        let stored: Vec<_> = case.order.iter().filter(|&&i| matches!(case.blocks[i], Some(Some(_)))).collect();
+        let mut data = vec![0; 1024];
+        for (at, n) in [
+            (64, 0xbeda_107f),
+            (68, 0x10001),
+            (72, 384),
+            (76, 1),
+            (340, 512),
+            (344, 1024),
+            (360, 512),
+            (376, block as u32),
+            (384, count as u32),
+            (388, stored.len() as u32),
+        ] {
+            data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        data[368..376].copy_from_slice(&(case.capacity as u64).to_le_bytes());
+        let mut expected = vec![0; count * block];
+        for (index, entry) in case.blocks.iter().enumerate() {
+            let value = match entry {
+                None => FREE,
+                Some(None) => ZERO,
+                Some(Some(_)) => stored.iter().position(|&&i| i == index).unwrap() as u32,
+            };
+            data[512 + index * 4..516 + index * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for &&index in &stored {
+            let Some(Some(seed)) = case.blocks[index] else { unreachable!() };
+            for i in 0..block {
+                data.push(pattern(seed, i));
+                expected[index * block + i] = pattern(seed, i);
+            }
+        }
+        expected.truncate(case.capacity);
+        (data, expected)
+    }
+
+    proptest! {
+        #![proptest_config(craft_testkit::prop::config(256))]
+
+        #[test]
+        fn dynamic_reads_back_as_its_block_map_says(case in dynamic_case()) {
+            let (data, expected) = build_dynamic(&case);
+            let mut decoder = open(&data).unwrap();
+            prop_assert_eq!(decoder.virtual_size(), case.capacity as u64);
+            let mut contents = Vec::new();
+            for &size in case.reads.iter().cycle() {
+                let mut chunk = vec![0; size];
+                let n = decoder.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                contents.extend_from_slice(&chunk[..n]);
+            }
+            prop_assert_eq!(contents, expected);
         }
     }
 

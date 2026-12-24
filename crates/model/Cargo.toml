@@ -18,3 +18,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+craft-testkit.workspace = true
+proptest.workspace = true

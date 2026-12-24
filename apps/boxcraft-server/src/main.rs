@@ -38,6 +38,9 @@ enum Command {
         /// Allow supported disk start and power operations. Defaults to read-only.
         #[arg(long)]
         allow_power: bool,
+        /// Allow authenticated clients to read still guest screen previews. Off by default, separate from power.
+        #[arg(long)]
+        allow_preview: bool,
         /// Exact browser Origin URL allowed via CORS (repeatable, e.g. https://boxcraft.example.com).
         #[arg(long = "allow-origin")]
         allow_origins: Vec<String>,
@@ -57,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             token_file,
             library,
             allow_power,
+            allow_preview,
             allow_origins,
             static_dir,
         }) => web::serve(web::Config {
@@ -65,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             token_file,
             library,
             allow_power,
+            allow_preview,
             allow_origins,
             static_dir,
         }),

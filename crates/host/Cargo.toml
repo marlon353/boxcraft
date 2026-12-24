@@ -36,7 +36,7 @@ wmi = { version = "0.18", default-features = false }
 
 # Linux reads /proc/meminfo. Other hosts have no file to read for the memory they have.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # Tests on every host use temporary folders; the Linux build also needs it at run time.
 [dev-dependencies]
