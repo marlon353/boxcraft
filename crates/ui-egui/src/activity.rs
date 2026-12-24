@@ -1,14 +1,15 @@
 //! The sampler belongs to a single attached console. Discard its inbox when the view changes.
 use super::*;
 use boxcraft_engine::{Activity, GuestInfo};
-use std::{sync::mpsc, time::Instant};
+use std::{collections::VecDeque, sync::mpsc, time::Instant};
 
 const INTERVAL: Duration = Duration::from_secs(3);
+const CPU_INTERVALS: usize = 10;
 
 pub(super) type Guest = Result<GuestInfo, String>;
 
 enum Sample {
-    Activity(Option<Activity>),
+    Activity(Instant, Option<Activity>),
     // Sent after the activity, since a guest without the agent takes two seconds to not answer.
     Guest(Guest),
 }
@@ -19,6 +20,7 @@ pub(super) struct Meter {
     next: Option<Instant>,
     last: Option<Activity>,
     guest: Option<Guest>,
+    cpu: CpuHistory,
 }
 
 impl Meter {
@@ -35,7 +37,7 @@ impl Meter {
                 let manager = Manager::open(Some(path)).ok();
                 let result = manager.as_ref().and_then(|m| m.activity(id).ok());
                 let running = result.as_ref().is_some_and(|sample| sample.state == "running");
-                if tx.send(Sample::Activity(result)).is_ok() {
+                if tx.send(Sample::Activity(Instant::now(), result)).is_ok() {
                     wake.request_repaint();
                 }
                 // A paused guest cannot answer, and asking it would only queue requests.
@@ -59,12 +61,25 @@ impl Meter {
         self.guest.as_ref()
     }
 
+    pub fn cpu(&self) -> &VecDeque<u8> {
+        &self.cpu.percent
+    }
+
     fn receive(&mut self) {
         while let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
-                Ok(Sample::Activity(sample)) => {
+                Ok(Sample::Activity(time, sample)) => {
+                    let running = sample.as_ref().filter(|sample| sample.state == "running");
+                    self.cpu.observe(running.and_then(|sample| {
+                        Some(CpuReading {
+                            at: time,
+                            session: sample.vcpu_session?,
+                            ns: sample.vcpu_time_ns?,
+                            cpus: sample.cpus,
+                        })
+                    }));
                     if sample.as_ref().is_none_or(|sample| sample.state != "running") {
                         self.guest = None;
                     }
@@ -72,6 +87,40 @@ impl Meter {
                 }
                 Ok(Sample::Guest(guest)) => self.guest = Some(guest),
             }
+        }
+    }
+}
+
+struct CpuReading {
+    at: Instant,
+    session: MachineId,
+    ns: u64,
+    cpus: usize,
+}
+
+#[derive(Default)]
+struct CpuHistory {
+    previous: Option<CpuReading>,
+    percent: VecDeque<u8>,
+}
+
+impl CpuHistory {
+    fn observe(&mut self, reading: Option<CpuReading>) {
+        let fraction = self.previous.as_ref().zip(reading.as_ref()).and_then(|(old, new)| {
+            if old.session != new.session || old.cpus != new.cpus || new.cpus == 0 {
+                return None;
+            }
+            let available = new.at.checked_duration_since(old.at)?.as_nanos() as f64 * new.cpus as f64;
+            (available > 0.).then_some(new.ns.checked_sub(old.ns)? as f64 / available)
+        });
+        self.previous = reading;
+        if let Some(fraction) = fraction {
+            if self.percent.len() >= CPU_INTERVALS {
+                self.percent.pop_front();
+            }
+            self.percent.push_back((fraction * 100.).clamp(0., 100.).round() as u8);
+        } else {
+            self.percent.clear();
         }
     }
 }
@@ -90,13 +139,51 @@ pub(super) fn bytes(value: u64) -> String {
     format!("{:.1} TiB", amount / 1024.)
 }
 
-pub(super) fn show(ui: &mut Ui, sample: &Activity) {
+pub(super) fn show(ui: &mut Ui, sample: &Activity, cpu: &VecDeque<u8>) {
+    if let Some(current) = cpu.back() {
+        section(ui, "Guest CPU activity");
+        Text::new(format!("{current}% of virtual CPU capacity")).show(ui);
+        if cpu.len() > 1 {
+            cpu_graph(ui, cpu);
+            let samples = cpu.iter().map(|value| format!("{value}%")).collect::<Vec<_>>().join(" · ");
+            caption(ui, &format!("Recent samples, oldest first: {samples}"));
+        }
+    }
     section(ui, "Disk activity");
     Text::new(format!("{} read   ·   {} written", bytes(sample.read_bytes), bytes(sample.written_bytes))).show(ui);
     if let Some(memory) = memory(sample) {
         section(ui, "Guest memory");
         Text::new(memory).show(ui);
     }
+}
+
+/// Plot this overview's own vCPU samples. The adjacent text also gives every value and its order.
+fn cpu_graph(ui: &mut Ui, samples: &VecDeque<u8>) {
+    let (height, inset, width, ink) = {
+        let env = craft_ui::runtime::env::Env::of(ui);
+        let t = &env.tokens;
+        (
+            t.space.gap.section + t.space.gap.stack,
+            t.stroke.medium,
+            t.stroke.thick,
+            craft_ui::style::rgba_color(t.color.text.normal),
+        )
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+    let rect = rect.shrink(inset);
+    if !rect.is_positive() {
+        return;
+    }
+    let points = samples
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let x = i as f32 / (samples.len() - 1) as f32;
+            egui::pos2(rect.left() + rect.width() * x, rect.bottom() - rect.height() * (f32::from(*p) / 100.))
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(width, ink)));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "CPU history from 0 to 100 percent"));
 }
 
 /// Configured against balloon-adjusted memory, for a session that has a balloon.
@@ -111,6 +198,32 @@ fn memory(sample: &Activity) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_history_limits_its_length_and_uses_elapsed_time_and_cpu_capacity() {
+        let mut history = CpuHistory::default();
+        let at = Instant::now();
+        let session = MachineId::new_v4();
+        for n in 0..=(CPU_INTERVALS + 4) as u64 {
+            history.observe(Some(CpuReading {
+                at: at + Duration::from_secs(n * 2),
+                session,
+                ns: n * 1_000_000_000,
+                cpus: 2,
+            }));
+        }
+        assert_eq!(history.percent.len(), CPU_INTERVALS);
+        assert!(history.percent.iter().all(|&value| value == 25));
+        history.observe(Some(CpuReading {
+            at: at + Duration::from_secs(60),
+            session: MachineId::new_v4(),
+            ns: 0,
+            cpus: 2,
+        }));
+        assert!(history.percent.is_empty());
+        history.observe(None);
+        assert!(history.previous.is_none());
+    }
 
     #[test]
     fn byte_units_follow_binary_thresholds() {
@@ -128,7 +241,7 @@ mod tests {
         meter.receive();
         assert!(meter.pending.is_some());
         meter = Meter::default();
-        assert!(tx.send(Sample::Activity(None)).is_err());
+        assert!(tx.send(Sample::Activity(Instant::now(), None)).is_err());
         assert!(meter.last.is_none());
     }
 }

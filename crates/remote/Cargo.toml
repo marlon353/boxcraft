@@ -15,7 +15,7 @@ default = []
 clap = ["dep:clap"]
 
 [dependencies]
-base64 = "0.22" # MIT OR Apache-2.0
+base64 = "0.23" # MIT OR Apache-2.0
 boxcraft-model.workspace = true
 clap = { workspace = true, optional = true }
 craft-http-url.workspace = true

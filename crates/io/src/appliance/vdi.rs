@@ -73,6 +73,7 @@ impl<R: Read + Seek> Decoder<R> {
             || capacity > MAX_DISK
             || !capacity.is_multiple_of(512)
             || capacity.div_ceil(block) != count
+            // (These two only refuse early: the map below names each stored block exactly once.)
             || allocated > count
             || (fixed && allocated != count)
             || count * 4 > MAP_CAP
@@ -321,6 +322,218 @@ mod tests {
         difference[440] ^= 1;
         assert!(Decoder::open_chain(Cursor::new(&difference), difference.len() as u64, child, Some(parent())).is_err());
         assert!(Decoder::open(Cursor::new(&difference), difference.len() as u64).is_err());
+    }
+
+    /// A VDI as its header describes it. The default is one the decoder reads: three blocks of 512
+    /// bytes, the second of them stored. A test changes one thing and leaves the rest true of it.
+    struct Image {
+        block: u32,
+        capacity: u64,
+        /// Bytes of header the file says it has after its first 72.
+        header: u32,
+        table: u32,
+        start: u32,
+        allocated: u32,
+        map: Vec<u32>,
+        /// Little-endian words written over the finished header.
+        words: Vec<(usize, u32)>,
+    }
+
+    impl Default for Image {
+        fn default() -> Self {
+            let map = vec![FREE, 0, ZERO];
+            Image { block: 512, capacity: 1536, header: 384, table: 512, start: 1024, allocated: 1, map, words: vec![] }
+        }
+    }
+
+    impl Image {
+        fn bytes(&self) -> Vec<u8> {
+            let map_end = self.table as usize + self.map.len() * 4;
+            let mut data = vec![0; map_end.max(self.start as usize + self.allocated as usize * self.block as usize)];
+            for (i, entry) in self.map.iter().enumerate() {
+                data[self.table as usize + i * 4..][..4].copy_from_slice(&entry.to_le_bytes());
+            }
+            let fields = [
+                (64, 0xbeda_107f),
+                (68, 0x10001),
+                (72, self.header),
+                (76, 1),
+                (340, self.table),
+                (344, self.start),
+                (360, 512),
+                (376, self.block),
+                (384, self.map.len() as u32),
+                (388, self.allocated),
+            ];
+            for (at, n) in fields.into_iter().chain(self.words.iter().copied()) {
+                data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+            data[368..376].copy_from_slice(&self.capacity.to_le_bytes());
+            data
+        }
+    }
+
+    /// Why `result` was refused.
+    fn refusal<T>(result: Result<T, Error>) -> &'static str {
+        match result {
+            Err(Error::Appliance(why)) => why,
+            Err(e) => panic!("another error: {e:?}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
+    // The limits as numbers, so a change to the reader's own constants shows here.
+    const LARGEST_BLOCK: u32 = 16_777_216;
+    const LARGEST_DISK: u64 = 137_438_953_472;
+    /// Entries in the largest block map, 4 MiB of them.
+    const MOST_ENTRIES: u32 = 1_048_576;
+
+    const MALFORMED: &str = "Malformed or unsupported VDI 1.1 disk";
+    const NOT_STANDALONE: &str = "Only standalone dynamic or fixed VDI disks without snapshots are supported";
+
+    #[test]
+    fn a_header_with_one_field_out_of_range_is_malformed() {
+        let word = |at, n| Image { words: vec![(at, n)], ..Image::default() };
+        let free = |block, count: u32, capacity| Image {
+            block,
+            capacity,
+            allocated: 0,
+            map: vec![FREE; count as usize],
+            start: 512 + count * 4,
+            ..Image::default()
+        };
+        for (what, image) in [
+            ("signature", word(64, 0xbeda_107e)),
+            ("version", word(68, 0x10002)),
+            ("header size", Image { header: 383, ..Image::default() }),
+            ("image flags", word(80, 1)),
+            ("sector size", word(360, 1024)),
+            ("extra data in each block", word(380, 1)),
+            ("block smaller than a sector", free(256, 6, 1536)),
+            ("block too large", free(2 * LARGEST_BLOCK, 1, 512)),
+            ("block not a power of two", free(1536, 1, 1536)),
+            ("empty disk", free(512, 0, 0)),
+            (
+                "disk too large",
+                free(LARGEST_BLOCK, (LARGEST_DISK / u64::from(LARGEST_BLOCK)) as u32 + 1, LARGEST_DISK + 512),
+            ),
+            ("part of a sector", Image { capacity: 1535, ..Image::default() }),
+            ("more blocks than the disk has", Image { map: vec![FREE, 0, ZERO, FREE], ..Image::default() }),
+            ("fewer blocks than the disk has", Image { map: vec![FREE, 0], ..Image::default() }),
+            ("block map too large", free(512, MOST_ENTRIES + 1, (u64::from(MOST_ENTRIES) + 1) * 512)),
+            // (The four bytes the map shares with the header are zero: block 0, as a map may say.)
+            ("block map inside the header", Image { table: 452, map: vec![0, FREE, ZERO], ..Image::default() }),
+            ("data inside the block map", Image { start: 520, ..Image::default() }),
+        ] {
+            let data = image.bytes();
+            assert_eq!(refusal(open(&data)), MALFORMED, "{what}");
+        }
+        // Data that ends one byte before its last block does.
+        let data = Image::default().bytes();
+        assert_eq!(refusal(open(&data[..data.len() - 1])), MALFORMED);
+    }
+
+    #[test]
+    fn a_header_at_each_limit_is_read() {
+        let free = |block, count: u32, capacity| Image {
+            block,
+            capacity,
+            allocated: 0,
+            map: vec![FREE; count as usize],
+            start: 512 + count * 4,
+            ..Image::default()
+        };
+        for (what, image) in [
+            ("the default", Image::default()),
+            ("block map right after the header", Image { table: 456, ..Image::default() }),
+            ("data right after the block map", Image { start: 524, ..Image::default() }),
+            (
+                "largest block and disk",
+                free(LARGEST_BLOCK, (LARGEST_DISK / u64::from(LARGEST_BLOCK)) as u32, LARGEST_DISK),
+            ),
+            ("largest block map", free(512, MOST_ENTRIES, u64::from(MOST_ENTRIES) * 512)),
+            ("last block partly used", Image { capacity: 512, block: 1024, map: vec![0], ..Image::default() }),
+        ] {
+            let data = image.bytes();
+            let decoder = open(&data).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!((decoder.virtual_size(), decoder.map_bytes()), (image.capacity, image.map.len() * 4), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_block_map_names_each_stored_block_once() {
+        let dynamic = |allocated, map: [u32; 3]| Image { allocated, map: map.to_vec(), ..Image::default() };
+        let fixed = |allocated, map: [u32; 3]| Image { words: vec![(76, 2)], ..dynamic(allocated, map) };
+        for (what, image) in [
+            ("a block past the stored ones", dynamic(1, [FREE, 1, ZERO])),
+            ("one block named twice", dynamic(2, [0, 1, 1])),
+            ("a stored block never named", dynamic(2, [FREE, 0, ZERO])),
+            ("more stored blocks than the disk has", dynamic(4, [0, 1, 2])),
+            ("a fixed disk with a free block", fixed(3, [0, FREE, 1])),
+            ("a fixed disk with a zero block", fixed(3, [0, 1, ZERO])),
+            ("a fixed disk with blocks left out", fixed(2, [0, 1, 1])),
+        ] {
+            let data = image.bytes();
+            assert_eq!(refusal(open(&data)), MALFORMED, "{what}");
+        }
+        assert!(open(&fixed(3, [2, 0, 1]).bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_disk_that_needs_another_is_not_standalone() {
+        for kind in [0, 3, 4, 5] {
+            let data = Image { words: vec![(76, kind)], ..Image::default() }.bytes();
+            assert_eq!(refusal(open(&data)), NOT_STANDALONE, "type {kind}");
+        }
+        // Any byte of the parent's two UUIDs.
+        for at in 424..456 {
+            let mut data = Image::default().bytes();
+            data[at] = 1;
+            assert_eq!(refusal(open(&data)), NOT_STANDALONE, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_layer_matches_the_registry_and_its_parent_in_every_field() {
+        let [root, child, revision, change] = std::array::from_fn(|_| MachineId::new_v4());
+        let layer = |image: &Image, own: [MachineId; 2], parent: Option<[MachineId; 2]>| {
+            let mut data = image.bytes();
+            for (at, id) in [392, 408, 424, 440].into_iter().zip(own.into_iter().chain(parent.into_iter().flatten())) {
+                data[at..at + 16].copy_from_slice(&id.to_bytes_le());
+            }
+            data
+        };
+        let difference = || Image { words: vec![(76, 4)], ..Image::default() };
+        let base = layer(&Image::default(), [root, revision], None);
+        let chain =
+            |data: &[u8], id, parent| Decoder::open_chain(Cursor::new(data.to_vec()), data.len() as u64, id, parent);
+        let parent = || Some(chain(&base, root, None).unwrap());
+        let good = layer(&difference(), [child, change], Some([root, revision]));
+        // Both maps are held: the layer's and its parent's.
+        assert_eq!(chain(&good, child, parent()).unwrap().map_bytes(), 24);
+
+        let registry = "VDI UUID or modification UUID does not match the media registry";
+        assert_eq!(refusal(chain(&base, child, None)), registry);
+        let mut unset = base.clone();
+        unset[408..424].fill(0);
+        assert_eq!(refusal(chain(&unset, root, None)), registry);
+
+        let link = "VDI parent UUID or modification UUID does not match";
+        for (what, named) in [("UUID", [child, revision]), ("modification UUID", [root, change])] {
+            let data = layer(&difference(), [child, change], Some(named));
+            assert_eq!(refusal(chain(&data, child, parent())), link, "{what}");
+        }
+
+        let geometry = "VDI differencing disk geometry does not match its parent";
+        for (what, image) in [
+            ("block size", Image { block: 1024, map: vec![FREE, 0], ..difference() }),
+            ("disk size", Image { capacity: 1024, map: vec![FREE, 0], ..difference() }),
+        ] {
+            let data = layer(&image, [child, change], Some([root, revision]));
+            assert_eq!(refusal(chain(&data, child, parent())), geometry, "{what}");
+        }
+        // A standalone disk is no layer over a parent.
+        assert_eq!(refusal(chain(&base, root, parent())), NOT_STANDALONE);
     }
 
     #[test]

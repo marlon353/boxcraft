@@ -366,6 +366,40 @@ fn disk_engine_is_refused_by_name_where_it_cannot_run_the_machine() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn catalog_and_plan_distinguish_guided_recipes_from_manual_and_foreign_media() {
+    let run = |args: &[&str]| -> Value {
+        let output = boxcraft().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let catalog = run(&["catalog"]);
+    let rows = catalog.as_array().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (id, recipe, here) in
+        [("alpine-extended", true, true), ("alpine", false, false), ("debian", true, true), ("debian-arm", true, false)]
+    {
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        // A sparse placeholder exercises the size-based hint, not integrity or guest setup.
+        let path = dir.path().join(row["filename"].as_str().unwrap());
+        std::fs::File::create(&path).unwrap().set_len(row["iso_size"].as_u64().unwrap()).unwrap();
+        let plan = run(&["plan", path.to_str().unwrap()]);
+        assert_eq!(row["guided_recipe"], recipe, "catalog recipe for {id}");
+        assert_eq!(row["guided_here"], here, "catalog host support for {id}");
+        assert_eq!(plan["guided_recipe"], recipe, "plan recipe for {id}");
+        assert_eq!(plan["guided_here"], here, "plan host support for {id}");
+        let hint = plan["guidance"].as_str().unwrap();
+        if here {
+            assert!(hint.contains("size") && hint.contains("digest"), "{id}: {hint}");
+        } else if !recipe {
+            assert!(hint.contains("manual install"), "{id}: {hint}");
+        } else {
+            assert!(hint.contains("Arm64"), "{id}: {hint}");
+        }
+    }
+}
+
 #[test]
 fn firmware_boot_menu_can_be_saved_and_reset_without_baking_in_the_default() {
     let dir = tempfile::tempdir().unwrap();
@@ -444,5 +478,86 @@ fn inspect_reports_a_standalone_raw_disk_without_creating_a_library() {
     }
 }
 
+#[test]
+fn start_disposable_refuses_installer_and_diskless_machines() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let created = boxcraft().args(["--library", library.to_str().unwrap(), "create", "Disp"]).output().unwrap();
+    assert!(created.status.success());
+    let id = serde_json::from_slice::<Value>(&created.stdout).unwrap()["id"].as_str().unwrap().to_owned();
+    let iso = dir.path().join("disc.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+
+    let combo = boxcraft()
+        .args([
+            "--library",
+            library.to_str().unwrap(),
+            "start",
+            &id,
+            "--disposable",
+            "--installer",
+            iso.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!combo.status.success());
+    assert!(String::from_utf8_lossy(&combo.stderr).contains("installer"));
+
+    let no_disk =
+        boxcraft().args(["--library", library.to_str().unwrap(), "start", &id, "--disposable"]).output().unwrap();
+    assert!(!no_disk.status.success());
+    let no_disk_err = String::from_utf8_lossy(&no_disk.stderr);
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    ))]
+    const EXPECTED_NO_DISK: &str = "No disk";
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
+    const EXPECTED_NO_DISK: &str = "this host does not run";
+    assert!(no_disk_err.contains(EXPECTED_NO_DISK), "{no_disk_err}");
+
+    let status = boxcraft().args(["--library", library.to_str().unwrap(), "status", &id]).output().unwrap();
+    assert!(status.status.success());
+    let parsed: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(parsed["state"], "off");
+    assert!(parsed.get("disposable").is_none());
+}
+
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn host_reports_the_selected_qemu_vnc_support_without_starting_a_guest() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let qemu = dir.path().join("qemu-system-x86_64");
+    let launch = dir.path().join("launched");
+    for (options, expected) in [
+        ("printf '%s\\n' '-machine type' '-display type' '-vnc display'", Value::Bool(true)),
+        ("printf '%s\\n' '-machine type' '-display type'", Value::Bool(false)),
+        ("exit 1", Value::Null),
+    ] {
+        std::fs::write(
+            &qemu,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n --version) echo 'QEMU emulator version 11.1.3' ;;\n -help) {options} ;;\n -no-user-config) case \"$*\" in *\"-machine none\"*\"-sandbox \"*) cat >/dev/null; exit 0 ;; *) : > \"$QEMU_LAUNCH_SENTINEL\"; exit 99 ;; esac ;;\n *) : > \"$QEMU_LAUNCH_SENTINEL\"; exit 99 ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output =
+            boxcraft().env("PATH", dir.path()).env("QEMU_LAUNCH_SENTINEL", &launch).arg("host").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let host: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(host["qemu"]["path"], qemu.to_str().unwrap());
+        assert_eq!(host["qemu"]["seccomp_sandbox"], Value::Bool(true));
+        assert_eq!(host["qemu_vnc"], expected);
+        assert!(!launch.exists(), "host started the fake guest");
+    }
+}

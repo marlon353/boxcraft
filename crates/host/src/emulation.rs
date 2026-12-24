@@ -172,6 +172,9 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     if headless {
         cmd.args(crate::tablet(machine == "pc"));
     }
+    if let Some(sandbox) = crate::sandbox::args(cmd.get_program(), false, false) {
+        cmd.args(sandbox);
+    }
     Ok(cmd)
 }
 

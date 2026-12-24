@@ -18,7 +18,7 @@ mod tests;
 const INVENTORY: &str = "boxcraft://machines";
 const CATALOG: &str = "boxcraft://installers";
 const INFO: Info =
-    Info { name: "boxcraft", title: "BoxCraft", version: env!("CARGO_PKG_VERSION"), max_line: 64 * 1024 };
+    Info { name: "boxcraft", title: "BoxCraft", version: boxcraft_engine::BUILD_VERSION, max_line: 64 * 1024 };
 
 enum Output {
     Json(Value),
@@ -284,7 +284,13 @@ impl LibraryTools {
                 let manager = open()?;
                 let id = id()?;
                 let machine = manager.get(id)?;
-                json!({"id":id, "state":manager.machine_state(id)?, "install":manager.install_state(id), "disk":machine.disk})
+                let state = manager.machine_state(id)?;
+                let mut status =
+                    json!({"id":id, "state":state, "install":manager.install_state(id), "disk":machine.disk});
+                if manager.is_disposable(id) {
+                    status["disposable"] = json!(true);
+                }
+                status
             }
             "list_snapshots" => {
                 let manager = open()?;
@@ -648,15 +654,31 @@ impl LibraryTools {
                     Value::Null => None,
                     _ => Some(file("installer", Access::Read)?),
                 };
+                let disposable = match &args["disposable"] {
+                    Value::Null => false,
+                    Value::Bool(flag) => *flag,
+                    _ => return Err("disposable must be a boolean".into()),
+                };
+                if disposable && installer.is_some() {
+                    return Err("disposable cannot be combined with installer".into());
+                }
                 let manager = open()?;
                 // A suspended machine does not boot: its saved memory is loaded, as the CLI reports it.
-                let boot = match (manager.is_suspended(id), &installer) {
-                    (true, _) => "saved state",
-                    (false, Some(_)) => "installer",
-                    (false, None) => "disk",
+                let boot = match (disposable, manager.is_suspended(id), &installer) {
+                    (true, ..) => "disposable",
+                    (false, true, _) => "saved state",
+                    (false, false, Some(_)) => "installer",
+                    (false, false, None) => "disk",
                 };
-                let session = manager.start(id, installer.as_deref(), &Default::default())?;
+                let session = if disposable {
+                    manager.start_disposable(id, &Default::default())?
+                } else {
+                    manager.start(id, installer.as_deref(), &Default::default())?
+                };
                 let mut result = json!({"id":id, "requested":"start", "boot":boot});
+                if disposable {
+                    result["disposable"] = json!(true);
+                }
                 if let Some(notice) = session.notice() {
                     result["notice"] = json!(notice);
                 }
@@ -779,7 +801,7 @@ fn install(
         .guided_install(id, &request, &mut |report| {
             match report {
                 Report::Notice(notice) => notes.push(notice.to_owned()),
-                Report::DriversLeftOut => notes.push("The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see guest_tools.".into()),
+                Report::DriversLeftOut(without) => notes.push(format!("{without}: see guest_tools.")),
                 Report::PreparingDrivers | Report::DriverPhase(_) | Report::Phase(_) => {}
             }
             true
@@ -795,7 +817,6 @@ fn install(
             Refusal::WindowsOnly => {
                 "edition, product_key, accept_license, unverified_media and no_virtio_drivers apply to Windows media only: leave them out or false".into()
             }
-            Refusal::DriversNotNeeded => "no_virtio_drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into(),
             Refusal::Other(reason) => reason,
         })?;
     // The guest runs on without this process, as after `start_machine`.

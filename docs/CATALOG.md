@@ -4,7 +4,7 @@
 
 ![The ISO browser on a Linux PC listing popular installers for this computer with their sizes and sources. The Debian image already downloaded and verified offers Launch.](catalog.png)
 
-The CLI can perform the same steps without a GUI.
+The CLI can perform the same steps without a GUI. Plain `catalog` reports `guided_recipe` for a pinned image with a recipe and `guided_here` when that recipe supports this host OS and architecture. `plan` offers the same catalog recipe hints for a local image based on file size. These are hints only: `install` still checks the full digest and the host requirements before creating a disk. Windows installer guidance is separate from catalog recipes.
 
 ```sh
 target/debug/boxcraft-cli catalog

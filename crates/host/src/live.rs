@@ -180,6 +180,16 @@ impl LiveSession {
             Process::Managed(runtime) => runtime.live,
         }
     }
+    /// A disposable QEMU disk session whose disk, UEFI and TPM writes are discarded when it stops.
+    pub fn disposable(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(target_os = "windows")]
+            Process::HyperV(_) => false,
+            #[cfg(qemu_host)]
+            Process::Managed(runtime) => runtime.disposable,
+        }
+    }
     /// Software CPU emulation instead of the host's hypervisor.
     pub fn emulated(&self) -> bool {
         match &self.process {
@@ -907,6 +917,9 @@ fn prepare(
         crate::devices::locked_memory_fits(Path::new("/"), config.memory_mib)?;
     }
     add_devices(&mut cmd, devices)?;
+    if let Some(sandbox) = crate::sandbox::args(cmd.get_program(), false, devices.gpu.is_some()) {
+        cmd.args(sandbox);
+    }
     cmd.args(crate::tablet(config.architecture.resolved() == Architecture::X86));
     Ok(cmd)
 }

@@ -136,7 +136,8 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
     Project's VirtIO driver disc and checks it. `--no-virtio-drivers` declines, and Windows then
     has no network. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
     BoxCraft cannot verify: the review shows the file's SHA-256 for you to compare with Microsoft's
-    value and asks you to confirm it. On a UEFI machine with Secure Boot firmware and a TPM,
+    value and asks you to confirm it. That install adds the VirtIO drivers and the QEMU guest agent the
+    same way; its network needs neither. On a UEFI machine with Secure Boot firmware and a TPM,
     Windows Setup runs its own checks. On a BIOS machine the install skips Setup's TPM and
     Secure Boot checks. Without a product key Windows is not activated. The MCP tool `install_machine` runs the same
     guided setup. See [guided setup](docs/GUIDED-SETUP.md).
@@ -162,7 +163,9 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
   full clones, can grow a disk, add data disks and encrypt the system disk with LUKS, and can take
   an opt-in automatic snapshot before each start. A UEFI snapshot keeps the firmware's variables
   from the same moment. A QEMU disk guest can be suspended to disk, which was run on a Mac and not
-  yet with KVM. On Windows a machine has one VHDX, and snapshots and clones are full
+  yet with KVM. On Linux and on a Mac it can also be started for a
+  [disposable run](docs/STORAGE.md#run-a-guest-without-keeping-its-changes), which drops what the
+  guest wrote to its disks, UEFI variables and TPM when it stops. On Windows a machine has one VHDX, and snapshots and clones are full
   copies of a powered-off disk. On Apple silicon a QEMU disk works as on Linux, except for
   snapshots with memory and encryption, and an Apple disk is a private sparse disk without
   snapshots or clones. Removing a machine can keep its disk folder, which can be restored as a

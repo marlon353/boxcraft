@@ -513,9 +513,22 @@ fn a_write_session_edits_and_removes_what_it_made_and_the_engine_refuses_the_res
         ("machine_log", json!({"id":id})),
         ("resize_disk", json!({"id":id,"gib":64})),
         ("clone_machine", json!({"id":id,"name":"Copy"})),
+        ("start_machine", json!({"id":id,"disposable":true})),
     ] {
         assert_eq!(call(&mut server, name, args)["result"]["isError"], true, "{name}");
     }
+    // Disposable start validates its boolean flag and refuses combination with an installer ISO.
+    let bad_flag =
+        server.tools().execute("start_machine", &json!({"id":id,"disposable":"yes"})).unwrap_err().to_string();
+    assert!(bad_flag.contains("boolean"), "{bad_flag}");
+    let iso = path("in/installer.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+    let combo = server
+        .tools()
+        .execute("start_machine", &json!({"id":id,"disposable":true,"installer":iso}))
+        .unwrap_err()
+        .to_string();
+    assert!(combo.contains("cannot be combined with installer"), "{combo}");
     assert_eq!(count(&mut server), 1);
     // Port rules and folders are saved only where a host applies them, and cleared anywhere.
     let rules = call(&mut server, "set_forwards", json!({"id":id,"rules":["tcp:2222:22"]}));
