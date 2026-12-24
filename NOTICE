@@ -8,6 +8,8 @@ Builds made with `CRAFT_FONTS_DIR` embed the interface fonts listed in
 https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md (SIL OFL 1.1; font
 licences are packaged beside the binary as `OFL-<family>.txt`).
 
+The optional benchmark workspace uses Criterion.rs under MIT; see ATTRIBUTION.md.
+
 Bundled QEMU
 
 A BoxCraft package may include QEMU, its firmware and the libraries it needs, in a folder
