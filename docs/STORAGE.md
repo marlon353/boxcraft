@@ -113,6 +113,8 @@ Each image supports up to 128 named snapshots. Names start with an ASCII letter,
 
 Every offline create, restore, delete and rename runs against a temporary copy in the same private directory. BoxCraft checks the resulting snapshot list, runs a read-only `qemu-img check` and verifies that the original disk and metadata lease still match. Only then does it replace the image atomically. The machine and disk IDs stay the same across that replacement. Keep external disk tools closed while BoxCraft is working.
 
+Offline QCOW2 snapshot create, restore and delete do not require QEMU 10.1's `qemu-img snapshot -f` option. BoxCraft passes the format explicitly through `--image-opts`; this path was checked with QEMU 6.2 on Linux. Other workflows can have different QEMU requirements; see [host setup](HOSTS.md).
+
 ### The snapshot tree
 
 Snapshots are listed as a tree. Each one sits below the snapshot it was taken from, and **Current state** sits below the snapshot the disk's present contents are based on. That is the snapshot taken or restored last, so it shows what a restore would leave behind and where a new snapshot will go.
