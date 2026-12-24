@@ -1,6 +1,6 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware,
+    Architecture, BootMenu, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware,
     GuestReset, Machine, MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan,
     Status, agent_by_default, describe, live_compatibility,
 };
@@ -345,6 +345,7 @@ pub struct Editor {
     clock: Clock,
     keep_running_on_close: bool,
     guest_reset: GuestReset,
+    boot_menu: BootMenu,
     network_card: NetworkCard,
     disk_controller: DiskController,
     /// None follows the guest label, as the saved definition does.
@@ -474,6 +475,7 @@ impl Editor {
             gpu_report: super::HYPERV_MANAGED_HOST.then(boxcraft_engine::gpu_partition::host_report),
             keep_running_on_close: config.keep_running_on_close,
             guest_reset: config.guest_reset,
+            boot_menu: config.boot_menu,
         }
     }
 
@@ -668,6 +670,7 @@ impl Editor {
             clock: self.clock,
             keep_running_on_close: self.keep_running_on_close,
             guest_reset: self.guest_reset,
+            boot_menu: self.boot_menu,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
             // A choice that matches the label's default is not saved, so it follows a later change of label.
@@ -1080,6 +1083,10 @@ impl Editor {
                     ui,
                     "Power off ends a QEMU disk session when the guest resets. Installer restarts are unchanged.",
                 );
+                if self.runs_on_qemu && self.architecture.resolved() != Architecture::Aarch64 {
+                    choices(ui, "Firmware boot menu", &mut self.boot_menu, BootMenu::ALL, BootMenu::label);
+                    caption(ui, "Default keeps the menu available. This does not change the boot device order.");
+                }
             });
         }
         // A QEMU disk guest on Linux and on a Mac, and a Hyper-V disk guest on Windows, keeps running without its
