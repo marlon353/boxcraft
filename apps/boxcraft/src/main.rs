@@ -222,7 +222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spec = AppSpec::new(app_id, app_title, Defaults::new([1000., 700.], [790., 520.])).icon(APP_ICON);
     start_maximized(&spec);
     run(spec, move |ctx| {
-        let mut desktop = Desktop::with_preferences(ctx, manager, args.iso, preferences, note);
+        let mut desktop = Desktop::with_preferences(ctx, manager, args.iso, preferences, note)
+            .with_display_version(build_flavor::DISPLAY_VERSION);
         if let Some(path) = args.inspect {
             desktop.preview_appliance(path);
         }
