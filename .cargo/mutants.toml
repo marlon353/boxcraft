@@ -1,0 +1,4 @@
+# Begin with the code that writes an appliance. Expand the list as each new
+# area has a useful baseline and runs in a reasonable time on its own.
+examine_globs = ["crates/io/src/appliance/export.rs"]
+minimum_test_timeout = 20
