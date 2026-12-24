@@ -2122,6 +2122,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     if run.balloon {
         cmd.args(BALLOON);
     }
+    let mut uses_bridge_helper = false;
     if run.network {
         let netdev = match (plan.setup.is_some(), cfg.network) {
             (true, _) => nat(&[], false)?,
@@ -2131,6 +2132,7 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
             (false, Network::Bridged) => bridged(cfg)?,
             (false, Network::Disconnected) => return Err("A disconnected guest has no network adapter".into()),
         };
+        uses_bridge_helper = netdev.starts_with("bridge,");
         let (model, _) = network_card(cfg);
         cmd.args(["-netdev", &netdev, "-device"])
             .arg(format!("{model},id=nic0,netdev=nat0,mac={}", super::live::mac(run.id)));
@@ -2139,6 +2141,13 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
         }
     } else {
         cmd.args(["-nic", "none"]);
+    }
+    // `-sandbox on` sets PR_SET_NO_NEW_PRIVS, which prevents QEMU from running setuid
+    // `qemu-bridge-helper`; skip seccomp only for bridge-helper networking (TAP keeps it).
+    if !uses_bridge_helper
+        && let Some(sandbox) = crate::sandbox::args(cmd.get_program(), true, plan.devices.gpu.is_some())
+    {
+        cmd.args(sandbox);
     }
     if plan.setup.is_none() {
         cmd.args(serial::args(serial_port(plan)));
@@ -2241,6 +2250,8 @@ fn launch(plan: Boot<'_>, known: &[&Path], saved: Option<&suspend::Saved>) -> Re
         checked_path(plan.dir, INSTALL_LOG, false).map_err(text)?;
         checked_path(plan.dir, INSTALL_PORT_LOG, false).map_err(text)?;
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    crate::vnc_probe::require(cmd.get_program())?;
     let _guard = register(&run)?;
     let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, serial_port(&plan))? };
     if wants_tpm(&plan) {

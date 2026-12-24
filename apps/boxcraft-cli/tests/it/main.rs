@@ -480,3 +480,33 @@ fn inspect_reports_a_standalone_raw_disk_without_creating_a_library() {
 
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn host_reports_the_selected_qemu_vnc_support_without_starting_a_guest() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let qemu = dir.path().join("qemu-system-x86_64");
+    let launch = dir.path().join("launched");
+    for (options, expected) in [
+        ("printf '%s\\n' '-machine type' '-display type' '-vnc display'", Value::Bool(true)),
+        ("printf '%s\\n' '-machine type' '-display type'", Value::Bool(false)),
+        ("exit 1", Value::Null),
+    ] {
+        std::fs::write(
+            &qemu,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n --version) echo 'QEMU emulator version 11.1.3' ;;\n -help) {options} ;;\n *) : > \"$QEMU_LAUNCH_SENTINEL\"; exit 99 ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output =
+            boxcraft().env("PATH", dir.path()).env("QEMU_LAUNCH_SENTINEL", &launch).arg("host").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let host: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(host["qemu"]["path"], qemu.to_str().unwrap());
+        assert_eq!(host["qemu_vnc"], expected);
+        assert!(!launch.exists(), "host started the fake guest");
+    }
+}

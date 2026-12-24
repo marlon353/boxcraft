@@ -907,6 +907,9 @@ fn prepare(
         crate::devices::locked_memory_fits(Path::new("/"), config.memory_mib)?;
     }
     add_devices(&mut cmd, devices)?;
+    if let Some(sandbox) = crate::sandbox::args(cmd.get_program(), false, devices.gpu.is_some()) {
+        cmd.args(sandbox);
+    }
     cmd.args(crate::tablet(config.architecture.resolved() == Architecture::X86));
     Ok(cmd)
 }
