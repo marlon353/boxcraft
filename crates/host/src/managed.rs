@@ -1751,15 +1751,17 @@ impl DiskBus {
     /// a VirtIO or NVMe disk has a fixed PCI slot, and when it is to boot first it is named to the firmware,
     /// so that OVMF tries it before the network once a change of controller has put its entry last. A start
     /// that boots a floppy or an installer first leaves the order to `-boot`, as a SATA disk does.
-    fn system(self, pc: bool, first: bool) -> String {
+    fn system(self, pc: bool, first: bool, serial: Option<&str>) -> String {
         let index = if first { ",bootindex=1" } else { "" };
         let addr = slot::SYSTEM_DISK;
+        let nvme_serial = serial.unwrap_or("boxcraft-system");
+        let other_serial = serial.map_or_else(String::new, |value| format!(",serial={value}"));
         match (self, pc) {
-            (Self::Nvme, false) => "nvme,drive=system,serial=boxcraft-system,bootindex=1".into(),
-            (Self::VirtioBlock, false) => "virtio-blk-pci,drive=system,bootindex=1".into(),
-            (Self::Nvme, true) => format!("nvme,drive=system,serial=boxcraft-system,addr={addr:#04x}{index}"),
-            (Self::VirtioBlock, true) => format!("{VIRTIO_BLOCK},drive=system,addr={addr:#04x}{index}"),
-            (Self::Sata | Self::Ide, _) => "ide-hd,bus=ide.0,unit=0,drive=system".into(),
+            (Self::Nvme, false) => format!("nvme,drive=system,serial={nvme_serial},bootindex=1"),
+            (Self::VirtioBlock, false) => format!("virtio-blk-pci,drive=system,bootindex=1{other_serial}"),
+            (Self::Nvme, true) => format!("nvme,drive=system,serial={nvme_serial},addr={addr:#04x}{index}"),
+            (Self::VirtioBlock, true) => format!("{VIRTIO_BLOCK},drive=system,addr={addr:#04x}{index}{other_serial}"),
+            (Self::Sata | Self::Ide, _) => format!("ide-hd,bus=ide.0,unit=0,drive=system{other_serial}"),
         }
     }
 
@@ -2055,7 +2057,8 @@ fn command(plan: &Boot<'_>, run: &Instance) -> Result<Command, String> {
     }
     let bus = DiskBus::of(cfg);
     let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
-    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first));
+    let disk_serial = cfg.checked_disk_serial().map_err(text)?;
+    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, disk_serial));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -3200,6 +3203,19 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
     assert!(has(&direct, "-kernel") && has(&direct, "-no-reboot") && has(&direct, "file:install.log"));
     // The marker file is the only serial port of an install, whatever the machine's own setting.
     assert!(!has(&disc, "serial0") && !has(&direct, "serial0"));
+}
+
+#[test]
+fn a_saved_system_disk_serial_changes_only_the_guest_visible_identifier() {
+    for bus in [DiskBus::Nvme, DiskBus::VirtioBlock, DiskBus::Sata, DiskBus::Ide] {
+        let default = bus.system(true, true, None);
+        let labelled = bus.system(true, true, Some("LAB-A.42"));
+        assert_eq!(labelled.matches("serial=").count(), 1, "{labelled}");
+        assert!(labelled.split(',').any(|part| part == "serial=LAB-A.42"), "{labelled}");
+        let other =
+            |args: &str| args.split(',').filter(|part| !part.starts_with("serial=")).collect::<Vec<_>>().join(",");
+        assert_eq!(other(&labelled), other(&default));
+    }
 }
 
 #[test]
