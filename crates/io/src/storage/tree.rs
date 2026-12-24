@@ -313,6 +313,37 @@ fn edit(dir: &Path, disk: &[String], change: impl FnOnce(&mut Record)) {
     }
 }
 
+/// A newly staged imported tree must be durable before its disk is published.
+#[cfg(qcow_store)]
+pub(super) fn imported<'a>(
+    dir: &Path,
+    nodes: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    current: &str,
+) -> Result<(), super::Error> {
+    use std::io::Write;
+    let mut record = Record { version: 1, current: Origin::Snapshot(current.into()), ..Default::default() };
+    for (name, parent) in nodes {
+        if parent.is_some_and(|p| !record.snapshots.contains_key(p))
+            || record
+                .snapshots
+                .insert(
+                    name.into(),
+                    Entry { parent: parent.map_or(Origin::Root, |p| Origin::Snapshot(p.into())), ..Default::default() },
+                )
+                .is_some()
+        {
+            return Err(super::Error::Appliance("Invalid imported snapshot tree"));
+        }
+    }
+    if !record.snapshots.contains_key(current) {
+        return Err(super::Error::Appliance("Invalid imported current snapshot"));
+    }
+    let mut file = super::os::create_new(&dir.join(FILE))?;
+    file.write_all(&serde_json::to_vec_pretty(&record)?)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Read the tree of the snapshots `disk` reports. Listing writes nothing, so read-only clients stay
 /// read-only: records of snapshots that are gone are left out here and removed by the next edit.
 pub fn list(dir: &Path, disk: &[OnDisk]) -> SnapshotTree {

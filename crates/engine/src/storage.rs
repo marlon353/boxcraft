@@ -720,7 +720,27 @@ impl Manager {
         name: Option<String>,
         architecture: super::Architecture,
     ) -> Result<MachineId, String> {
-        let (disks, settings) = storage::open_virtualbox(path).map_err(|err| err.to_string())?;
+        self.import_virtualbox_with_fresh_firmware(path, name, architecture, false)
+    }
+
+    /// Import disk checkpoints with explicit permission to initialize every UEFI checkpoint
+    /// with fresh QEMU firmware variables, rather than the incompatible source firmware state.
+    pub fn import_virtualbox_with_fresh_firmware(
+        &mut self,
+        path: &Path,
+        name: Option<String>,
+        architecture: super::Architecture,
+        fresh_firmware: bool,
+    ) -> Result<MachineId, String> {
+        let (mut disks, settings) = storage::open_virtualbox(path).map_err(|err| err.to_string())?;
+        if settings.firmware == super::Firmware::Uefi && disks.iter().any(|d| !d.snapshot_names().is_empty()) {
+            if !fresh_firmware {
+                return Err("UEFI snapshot import needs explicit approval to start each checkpoint with fresh QEMU firmware variables. Source boot entries, enrolled keys and TPM state cannot be retained; boot repair or a recovery key may be needed. Use --fresh-snapshot-firmware to proceed.".into());
+            }
+            for disk in &mut disks {
+                disk.allow_fresh_snapshot_firmware();
+            }
+        }
         if settings.architecture.is_some_and(|known| known != architecture)
             || (settings.architecture.is_none() && architecture == super::Architecture::Aarch64)
         {

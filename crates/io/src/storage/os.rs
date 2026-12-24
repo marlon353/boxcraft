@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 /// Identity, size and times of a file, to notice that it was edited or replaced.
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileStamp {
     pub length: u64,
     identity: [u64; 2],
@@ -167,6 +167,10 @@ mod unix {
         }
         pub fn file(&self, name: &std::ffi::OsStr) -> io::Result<File> {
             Ok(File::from(openat(&self.0, name, SOURCE, Mode::empty())?))
+        }
+        pub fn subdir(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            Ok(Self(openat(&self.0, name, flags, Mode::empty())?))
         }
         pub fn has(&self, name: &std::ffi::OsStr) -> bool {
             statat(&self.0, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok()
@@ -372,6 +376,9 @@ mod windows {
         }
         pub fn file(&self, name: &std::ffi::OsStr) -> io::Result<File> {
             open_source(&self.0.join(name))
+        }
+        pub fn subdir(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+            Self::open(&self.0.join(name))
         }
         pub fn has(&self, name: &std::ffi::OsStr) -> bool {
             fs::symlink_metadata(self.0.join(name)).is_ok()
