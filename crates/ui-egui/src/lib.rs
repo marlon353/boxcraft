@@ -152,6 +152,7 @@ pub struct Desktop {
     #[cfg(target_os = "macos")]
     native_menu: Option<craft_menu::NativeMenu>,
     nightly: Option<NightlyConfig>,
+    display_version: &'static str,
     manager: Manager,
     host: Host,
     remote: remote::Page,
@@ -260,6 +261,12 @@ impl Desktop {
         Self::with_profile(ctx, manager, installer, preferences, note, None)
     }
 
+    /// Set the stable About version shown by the packaged desktop.
+    pub fn with_display_version(mut self, version: &'static str) -> Self {
+        self.display_version = version;
+        self
+    }
+
     /// A desktop configured for either stable or an isolated nightly profile.
     pub fn with_profile(
         ctx: &Context,
@@ -304,6 +311,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             native_menu: Self::install_native_menu(&ctx, nightly.is_some()),
             nightly,
+            display_version: env!("CARGO_PKG_VERSION"),
             starts: manager.last_starts(),
             manager,
             host: Host::probe(),
@@ -1019,7 +1027,7 @@ impl Desktop {
                 }
                 None => {
                     heading(ui, "About BoxCraft");
-                    Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+                    Text::new(format!("Version {}   ·   Experimental build", self.display_version)).show(ui);
                 }
             }
             let engines = match &self.host.qemu {
