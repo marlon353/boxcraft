@@ -269,6 +269,7 @@ impl Manager {
             installer: false,
             disc_prompt: false,
             floppy: None,
+            kernel: self.checked_boot_kernel(id)?.as_deref(),
             setup: None,
         })
     }
