@@ -689,6 +689,43 @@ mod platform {
         run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg).args(args).arg(image))
     }
 
+    /// Snapshot did not accept `-f` before QEMU 10.1. Keep the format explicit on older tools too.
+    pub(super) fn snapshot_command(flag: &str, name: &str, image: &Path) -> Result<Vec<u8>, Error> {
+        use std::ffi::OsString;
+        // The image-opts parser treats doubled commas as a literal comma. Preserve the path's native
+        // encoding, including Unix filenames that are not UTF-8.
+        #[cfg(unix)]
+        let filename = {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let bytes = image.as_os_str().as_bytes();
+            let mut escaped = Vec::with_capacity(bytes.len());
+            for &byte in bytes {
+                escaped.push(byte);
+                if byte == b',' {
+                    escaped.push(byte);
+                }
+            }
+            OsString::from_vec(escaped)
+        };
+        #[cfg(windows)]
+        let filename = {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            let mut escaped = Vec::new();
+            for unit in image.as_os_str().encode_wide() {
+                escaped.push(unit);
+                if unit == u16::from(b',') {
+                    escaped.push(unit);
+                }
+            }
+            OsString::from_wide(&escaped)
+        };
+        let mut options = OsString::from("driver=qcow2,file.driver=file,file.filename=");
+        options.push(filename);
+        run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
+            .args(["snapshot", "--image-opts", flag, name])
+            .arg(options))
+    }
+
     pub(super) fn run(cmd: &mut Command) -> Result<Vec<u8>, Error> {
         feed(cmd, None)
     }
@@ -718,6 +755,12 @@ mod platform {
             // QEMU locks an image it has open. Its own wording does not say what to do.
             if detail.contains("Failed to get") && detail.contains("lock") {
                 return Err(Error::Disk(IN_USE.into()));
+            }
+            if detail.contains("unrecognized option") || detail.contains("unknown option") {
+                return Err(Error::Disk(format!(
+                    "The installed qemu-img does not support an option BoxCraft requested. {}",
+                    detail.trim().chars().take(400).collect::<String>()
+                )));
             }
             return Err(Error::Disk(format!(
                 "Disk busy or unavailable. {}",
@@ -1383,7 +1426,7 @@ mod platform {
             if let Some(mut snapshots) = source.snapshots.take() {
                 for (index, state) in snapshots.states.iter_mut().enumerate() {
                     write_raw(parent, image, disk, &mut state.raw, index != 0)?;
-                    command(&["snapshot", "-f", "qcow2", "-c", &state.name], image)?;
+                    snapshot_command("-c", &state.name, image)?;
                 }
                 write_raw(parent, image, disk, source, true)?;
                 let folder = image.parent().ok_or(Error::Appliance("Missing snapshot staging directory"))?;
@@ -2432,7 +2475,7 @@ mod platform {
                 return Err(Error::Disk("Snapshot list changed. Original disk preserved.".into()));
             }
             for (flag, name) in steps {
-                command(&["snapshot", "-f", "qcow2", flag, name], &stage_sys)?;
+                snapshot_command(flag, name, &stage_sys)?;
             }
             os::flush(&stage_sys)?;
             let mut actual_sys = inspect(&stage_sys, &lease.disk)?;
@@ -2457,7 +2500,7 @@ mod platform {
                     return Err(Error::Disk("Data disk snapshot list changed. Original disks preserved.".into()));
                 }
                 for (flag, name) in &data_steps {
-                    command(&["snapshot", "-f", "qcow2", flag, name], &stage_data)?;
+                    snapshot_command(flag, name, &stage_data)?;
                 }
                 os::flush(&stage_data)?;
                 let mut actual_data = inspect(&stage_data, &identity)?;
@@ -2794,7 +2837,7 @@ mod platform {
                         .arg(&image),
                 )
                 .unwrap();
-                command(&["snapshot", "-f", "qcow2", "-c", "Child"], &image).unwrap();
+                super::snapshot_command("-c", "Child", &image).unwrap();
                 assert_eq!(inspect(&image, &source.disk).unwrap(), ["Child"]);
                 assert!(inspect(&source.image, &source.disk).unwrap().is_empty());
                 fs::remove_file(&image).unwrap();
@@ -2935,7 +2978,7 @@ mod tests {
     #[ignore = "requires qemu-img"]
     fn a_qcow2_snapshot_tree_follows_restores_deletes_renames_pruning_and_hand_made_snapshots() {
         use super::{SnapshotAction, allocate, lease};
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new().prefix("boxcraft, snapshots ").tempdir().unwrap();
         let path = temp.path().join("lab.json");
         let (before, after, id) = fixture(&path);
         allocate(&path, &before, &after, id).unwrap();
@@ -2973,7 +3016,7 @@ mod tests {
         assert_eq!(shape(), "B<- C<- Auto 2026-12-21 08.31.55<C current<Auto 2026-12-21 08.31.55");
         // One made with qemu-img by hand is listed with an unknown parent.
         let image = open().image.clone();
-        super::platform::command(&["snapshot", "-f", "qcow2", "-c", "Manual"], &image).unwrap();
+        super::platform::snapshot_command("-c", "Manual", &image).unwrap();
         assert_eq!(shape(), "B<- C<- Auto 2026-12-21 08.31.55<C Manual<? current<Auto 2026-12-21 08.31.55");
     }
 
@@ -3007,7 +3050,7 @@ mod tests {
         assert_eq!(open().snapshots().unwrap(), ["Clean"]);
         // One made with qemu-img by hand has no saved variables, so its disk is not restored alone.
         let image = open().image.clone();
-        super::platform::command(&["snapshot", "-f", "qcow2", "-c", "Manual"], &image).unwrap();
+        super::platform::snapshot_command("-c", "Manual", &image).unwrap();
         let stamp = std::fs::metadata(&image).unwrap().modified().unwrap();
         assert!(open().snapshot("Manual", SnapshotAction::Restore).is_err());
         assert_eq!(std::fs::metadata(&image).unwrap().modified().unwrap(), stamp, "the disk is untouched");
