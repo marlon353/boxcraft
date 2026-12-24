@@ -38,12 +38,18 @@ impl Manager {
     /// Whether this machine can have data disks here, and if not, why. Only QEMU attaches them, for the disks it
     /// runs on Linux x86-64 and on an Apple silicon Mac.
     pub fn data_disks(&self, id: MachineId) -> Result<(), String> {
+        if self.has_linked_disk(id)? {
+            return Err("A linked disk boots without extra data disks.".into());
+        }
         self.qemu_disk_feature(id, "Data disks are")
     }
 
     /// Whether this machine has a floppy drive here, and if not, why. QEMU gives one to the PC board of an x86
     /// machine whose disk it runs on Linux x86-64 or on an Apple silicon Mac. The Arm board has no floppy controller.
     pub fn floppy_drive(&self, id: MachineId) -> Result<(), String> {
+        if self.has_linked_disk(id)? {
+            return Err("A linked disk boots without a floppy.".into());
+        }
         self.qemu_disk_feature(id, "A floppy drive is")?;
         let arm =
             self.get(id).map_err(|e| e.to_string())?.config.architecture.resolved() == crate::Architecture::Aarch64;
@@ -56,6 +62,9 @@ impl Manager {
     /// Whether this computer keeps a disc in this machine's optical drive between starts, and if not, why. Only a
     /// start from a disk QEMU runs inserts it.
     pub fn kept_disc(&self, id: MachineId) -> Result<(), String> {
+        if self.has_linked_disk(id)? {
+            return Err("A linked disk boots without an optical disc.".into());
+        }
         self.qemu_disk_feature(id, "Keeping a disc in the optical drive is")
     }
 
@@ -427,6 +436,9 @@ mod qemu {
                 return Err(NATIVE_SUSPEND.into());
             }
             let machine = self.get(id).map_err(|e| e.to_string())?;
+            if self.has_linked_disk(id)? {
+                return Err("A guest using a linked disk cannot suspend. Shut it down instead.".into());
+            }
             let run = self.instance(id)?;
             if !run.running() {
                 return Err("This machine is not running, so there is nothing to suspend.".into());
@@ -587,6 +599,9 @@ mod qemu {
         }
         #[cfg(target_os = "linux")]
         pub(crate) fn live_snapshots(&self, id: MachineId) -> Result<Vec<(String, bool)>, String> {
+            if self.has_linked_disk(id)? {
+                return Err("Snapshots are unavailable for a linked disk.".into());
+            }
             let run = self.instance(id)?;
             // Only the system disk is captured, so an unfinished install is not.
             if run.guided {
@@ -766,6 +781,44 @@ mod qemu {
             let resume = self.is_suspended(id);
             if resume && (optical.is_some() || !devices.is_empty() || setup.is_some() || passphrase.is_some()) {
                 return Err("This machine is suspended. Start it from its disk with nothing added to resume it, or discard its saved state first.".into());
+            }
+            #[cfg(target_os = "linux")]
+            if self.has_linked_disk(id)? {
+                let machine = self.get(id).map_err(|e| e.to_string())?;
+                if resume || optical.is_some() || !devices.is_empty() || setup.is_some() || passphrase.is_some() {
+                    return Err("Boot a linked disk on its own, without an installer, passthrough or a password".into());
+                }
+                let linked = storage::linked_start(&self.path, machine).map_err(|e| e.to_string())?;
+                if boxcraft_io::load(&self.path).map_err(|e| e.to_string())? != self.library {
+                    return Err(boxcraft_io::Error::Conflict.to_string());
+                }
+                if self.optical(id)?.is_some() || self.floppy(id)?.is_some() {
+                    return Err("Eject saved media before starting a linked disk".into());
+                }
+                let result = managed::start_linked(
+                    Boot {
+                        id,
+                        config: &machine.config,
+                        dir: &linked.dir,
+                        image: &linked.image,
+                        key: None,
+                        data: &[],
+                        forwards: &machine.forwards,
+                        shares: &machine.shares,
+                        efi: None,
+                        devices,
+                        optical: None,
+                        installer: false,
+                        disc_prompt: false,
+                        floppy: None,
+                        setup: None,
+                    },
+                    &linked.base.pinned_path(),
+                );
+                if result.is_ok() {
+                    self.note_start(id);
+                }
+                return result;
             }
             // A snapshot taken now would change the disk under the saved memory.
             if setup.is_none() && !resume {
