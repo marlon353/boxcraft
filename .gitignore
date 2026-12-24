@@ -24,3 +24,6 @@ __pycache__/
 *.nvram
 *.vmem
 *.sav
+
+# Local mutation-testing reports.
+/mutants.out*/
