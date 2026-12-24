@@ -1346,6 +1346,9 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
         bridged(cfg)?;
     }
     cfg.validate().map_err(text)?;
+    if !guided {
+        ac97_supported(cfg)?;
+    }
     // Guided setup's answers name the PC's SATA or IDE disk, and Windows Setup has no driver for the others.
     let bus = DiskBus::of(cfg);
     if guided
@@ -1428,6 +1431,40 @@ fn a_guest_larger_than_available_host_memory_is_refused_unless_allowed() {
 // Playback only: the codec has no input and `in.voices=0` keeps QEMU from opening a capture stream.
 // PipeWire hosts serve the same PulseAudio socket through pipewire-pulse.
 const SOUND: [&str; 4] = ["-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+
+/// AC97 is a PCI device on the QEMU PC boards; the Arm board does not offer it.
+pub fn ac97_supported(cfg: &Definition) -> Result<(), String> {
+    if cfg.wants_ac97() && cfg.architecture.resolved() == Architecture::Aarch64 {
+        return Err("AC97 needs an x86 or x86-64 QEMU disk guest. Choose Default in Settings → Sound → Sound model, or turn Sound off.".into());
+    }
+    Ok(())
+}
+
+/// AC97 has input pins, but no host capture is enabled by `sound_arg`.
+fn sound_devices(cfg: &Definition, guided: bool) -> Result<&'static [&'static str], String> {
+    if !cfg.sound || guided {
+        return Ok(&[]);
+    }
+    ac97_supported(cfg)?;
+    Ok(if cfg.wants_ac97() { &["-device", "AC97,audiodev=sound"] } else { &SOUND })
+}
+
+#[test]
+fn only_an_enabled_pc_disk_sound_choice_adds_ac97() {
+    use boxcraft_model::SoundModel;
+    let mut pc = Definition { sound: true, architecture: Architecture::X86_64, ..Default::default() };
+    assert_eq!(sound_devices(&pc, false).unwrap(), SOUND);
+    pc.sound_model = SoundModel::Ac97;
+    for arch in [Architecture::X86, Architecture::X86_64] {
+        pc.architecture = arch;
+        assert_eq!(sound_devices(&pc, false).unwrap(), ["-device", "AC97,audiodev=sound"]);
+    }
+    pc.architecture = Architecture::Aarch64;
+    assert!(sound_devices(&pc, false).unwrap_err().contains("x86 or x86-64"));
+    assert!(sound_devices(&pc, true).unwrap().is_empty());
+    pc.sound = false;
+    assert!(sound_devices(&pc, false).unwrap().is_empty());
+}
 
 /// QEMU's PulseAudio output. Unless it is told the server, QEMU refuses to start when
 /// `$XDG_RUNTIME_DIR/pulse/pid` is missing, as it is in a Flatpak sandbox, so `PULSE_SERVER` is passed on.
@@ -1750,14 +1787,17 @@ fn unsupported_sound(linux: bool, macos: bool, sound: bool) -> Option<(&'static 
 
 /// The saved settings a start from a QEMU disk refuses on this host, each with the member of the definition
 /// it is about and the reason. `create`, `edit` and the raw configuration refuse them with the same reason
-/// before they are saved, and every start refuses them again. Empty on Linux x86-64, where QEMU has them
-/// all. What a start finds missing on the host, such as swtpm, is not here: installing it fixes the start.
+/// before they are saved, and every start refuses them again. What a start finds missing on the host,
+/// such as swtpm, is not here: installing it fixes the start.
 pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     let mut refused = Vec::new();
     if cfg.tpm
         && let Err(why) = crate::tpm_offered(cfg.architecture)
     {
         refused.push(("tpm", why));
+    }
+    if let Err(why) = ac97_supported(cfg) {
+        refused.push(("sound_model", why));
     }
     if cfg!(target_os = "linux") {
         return refused;
@@ -2270,8 +2310,9 @@ fn command_with_backing(
     if wants_tpm(plan) {
         cmd.args(tpm_args(arm));
     }
-    if cfg.sound && plan.setup.is_none() {
-        cmd.arg("-audiodev").arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref())).args(SOUND);
+    let sound = sound_devices(cfg, plan.setup.is_some())?;
+    if !sound.is_empty() {
+        cmd.arg("-audiodev").arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref())).args(sound);
     }
     if run.balloon {
         cmd.args(BALLOON);
