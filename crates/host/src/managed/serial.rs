@@ -182,6 +182,19 @@ struct Output {
     closed: bool,
 }
 
+impl Output {
+    fn keep(&mut self, chunk: &[u8], closed: bool) {
+        self.bytes.extend(chunk);
+        let over = self.bytes.len().saturating_sub(HELD);
+        self.bytes.drain(..over);
+        self.closed |= closed;
+    }
+
+    fn take(&mut self) -> (Vec<u8>, bool) {
+        (self.bytes.drain(..).collect(), self.closed)
+    }
+}
+
 /// The most output held between two calls of `Terminal::take`, as while a window is minimized and
 /// draws nothing. Older bytes are dropped first.
 const HELD: usize = 256 * 1024;
@@ -197,8 +210,7 @@ impl Terminal {
     /// What the guest wrote since the last call, at most the last `HELD` bytes, and whether the
     /// connection has ended.
     pub fn take(&mut self) -> (Vec<u8>, bool) {
-        let mut output = self.held();
-        (output.bytes.drain(..).collect(), output.closed)
+        self.held().take()
     }
     fn held(&self) -> std::sync::MutexGuard<'_, Output> {
         // A thread that panicked holding the lock left whole bytes behind.
@@ -213,11 +225,7 @@ impl Terminal {
         std::thread::spawn(move || {
             let mut buffer = [0; 4096];
             let keep = |chunk: &[u8], closed: bool| {
-                let mut output = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                output.bytes.extend(chunk);
-                let over = output.bytes.len().saturating_sub(HELD);
-                output.bytes.drain(..over);
-                output.closed |= closed;
+                shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(chunk, closed);
             };
             while let Ok(read @ 1..) = reader.read(&mut buffer) {
                 keep(&buffer[..read], false);
@@ -282,6 +290,33 @@ impl Instance {
         answer.extend_from_slice(&terminal.take().0);
         Ok(answer)
     }
+}
+
+#[test]
+fn serial_output_is_complete_when_a_concurrent_reader_sees_close() {
+    use loom::sync::{Arc, Mutex};
+    use loom::thread;
+
+    // Use the same keep and take operations as Terminal, with an explored mutex instead of an OS
+    // socket. Unlike the socket test below, this drains while the worker is still publishing.
+    loom::model(|| {
+        let output = Arc::new(Mutex::new(Output::default()));
+        let pending = Arc::clone(&output);
+        let writer = thread::spawn(move || {
+            pending.lock().unwrap().keep(b"one", false);
+            pending.lock().unwrap().keep(b"two", false);
+            pending.lock().unwrap().keep(&[], true);
+        });
+        let (mut seen, closed) = output.lock().unwrap().take();
+        writer.join().unwrap();
+        if closed {
+            assert_eq!(seen, b"onetwo", "reported close before all bytes were available");
+        }
+        let (tail, ended) = output.lock().unwrap().take();
+        assert!(ended, "end of input was lost");
+        seen.extend(tail);
+        assert_eq!(seen, b"onetwo", "lost, duplicated or reordered bytes");
+    });
 }
 
 #[cfg(unix)]
