@@ -139,6 +139,21 @@ enum Command {
         #[arg(long)]
         guest: Option<String>,
     },
+    /// Link a raw .img/.raw disk on x86-64 Linux (BIOS). Guest writes go to an overlay.
+    /// The original must remain in place and must not be edited or started elsewhere.
+    LinkRawDisk {
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        guest: Option<String>,
+        /// Serial output: off, log, or socket.
+        #[arg(long, default_value = "off")]
+        serial: Serial,
+        /// Confirm the disk is trusted and will remain powered off and unchanged outside BoxCraft.
+        #[arg(long, required = true)]
+        trust_source: bool,
+    },
     /// Copy a trusted cold VirtualBox machine with nearby disks into a new QEMU disk machine.
     ImportVirtualbox {
         path: PathBuf,
@@ -1180,6 +1195,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             result
         }
 
+        Command::LinkRawDisk { path, name, guest, serial, trust_source: true } => {
+            let mut manager = open()?;
+            let id = manager.link_raw_disk(&path, name, guest, &Definition { serial, ..preferred.new_machine() })?;
+            json!({"id": id, "machine": manager.get(id)?, "disk_mode": "linked_read_only", "note": "Guest writes are kept in BoxCraft. Leave the source file in place and unchanged; disk export, resize, snapshots and suspend are not supported."})
+        }
+        Command::LinkRawDisk { trust_source: false, .. } => {
+            return Err("An explicit --trust-source is required".into());
+        }
         Command::ImportVirtualbox { path, name, architecture, fresh_snapshot_firmware, trust_source: true } => {
             let mut manager = open()?;
             let id =
