@@ -702,6 +702,7 @@ impl Editor {
             boot_menu: self.boot_menu,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
+            disk_serial: self.suggested.disk_serial.clone(),
             // A choice that matches the label's default is not saved, so it follows a later change of label.
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
             rng: self.rng,
