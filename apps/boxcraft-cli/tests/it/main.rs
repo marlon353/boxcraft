@@ -478,6 +478,56 @@ fn inspect_reports_a_standalone_raw_disk_without_creating_a_library() {
     }
 }
 
+#[test]
+fn start_disposable_refuses_installer_and_diskless_machines() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let created = boxcraft().args(["--library", library.to_str().unwrap(), "create", "Disp"]).output().unwrap();
+    assert!(created.status.success());
+    let id = serde_json::from_slice::<Value>(&created.stdout).unwrap()["id"].as_str().unwrap().to_owned();
+    let iso = dir.path().join("disc.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+
+    let combo = boxcraft()
+        .args([
+            "--library",
+            library.to_str().unwrap(),
+            "start",
+            &id,
+            "--disposable",
+            "--installer",
+            iso.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!combo.status.success());
+    assert!(String::from_utf8_lossy(&combo.stderr).contains("installer"));
+
+    let no_disk =
+        boxcraft().args(["--library", library.to_str().unwrap(), "start", &id, "--disposable"]).output().unwrap();
+    assert!(!no_disk.status.success());
+    let no_disk_err = String::from_utf8_lossy(&no_disk.stderr);
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    ))]
+    const EXPECTED_NO_DISK: &str = "No disk";
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
+    const EXPECTED_NO_DISK: &str = "this host does not run";
+    assert!(no_disk_err.contains(EXPECTED_NO_DISK), "{no_disk_err}");
+
+    let status = boxcraft().args(["--library", library.to_str().unwrap(), "status", &id]).output().unwrap();
+    assert!(status.status.success());
+    let parsed: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(parsed["state"], "off");
+    assert!(parsed.get("disposable").is_none());
+}
+
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
 
@@ -496,7 +546,7 @@ fn host_reports_the_selected_qemu_vnc_support_without_starting_a_guest() {
         std::fs::write(
             &qemu,
             format!(
-                "#!/bin/sh\ncase \"$1\" in\n --version) echo 'QEMU emulator version 11.1.3' ;;\n -help) {options} ;;\n *) : > \"$QEMU_LAUNCH_SENTINEL\"; exit 99 ;;\nesac\n"
+                "#!/bin/sh\ncase \"$1\" in\n --version) echo 'QEMU emulator version 11.1.3' ;;\n -help) {options} ;;\n -no-user-config) case \"$*\" in *\"-machine none\"*\"-sandbox \"*) cat >/dev/null; exit 0 ;; *) : > \"$QEMU_LAUNCH_SENTINEL\"; exit 99 ;; esac ;;\n *) : > \"$QEMU_LAUNCH_SENTINEL\"; exit 99 ;;\nesac\n"
             ),
         )
         .unwrap();
@@ -506,6 +556,7 @@ fn host_reports_the_selected_qemu_vnc_support_without_starting_a_guest() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let host: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(host["qemu"]["path"], qemu.to_str().unwrap());
+        assert_eq!(host["qemu"]["seccomp_sandbox"], Value::Bool(true));
         assert_eq!(host["qemu_vnc"], expected);
         assert!(!launch.exists(), "host started the fake guest");
     }

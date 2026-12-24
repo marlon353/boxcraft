@@ -199,6 +199,25 @@ In the desktop choose **Console → Suspend** while the guest is shown, or **Mac
 - The guest's clock stands still while suspended. After a resume BoxCraft sets it through qemu-guest-agent when the guest runs it. Otherwise the guest corrects it by its own time service, or you set it.
 - The saved state holds everything in the guest's memory, including keys and passwords. It stays in the private machine folder and is not part of an export or a clone. See [security](../SECURITY.md) before copying a machine folder.
 
+## Run a guest without keeping its changes
+
+A disposable run starts a QEMU disk guest whose writes go to temporary files instead of its disks. When the guest stops, those files are deleted and the machine is as it was before the start. Use it to try an update, a configuration change or a program you do not want to keep.
+
+```sh
+"$cli" start "$id" --disposable   # "boot" reads "disposable", and status reports "disposable": true
+"$cli" power "$id" off --confirm  # the temporary files are deleted
+```
+
+In the desktop choose **Machine → Start disposable** or the same item in the machine's row menu. MCP `start_machine` takes `"disposable": true`.
+
+- The system disk and every data disk get an empty QCOW2 overlay in the machine folder, read through to the disk it covers. The disks themselves are opened read-only. A UEFI guest runs on a copy of `vars.fd` and a guest with a TPM on a copy of `tpm/`, so boot entries, Secure Boot variables and TPM counters the guest changes are dropped as well.
+- **Shared folders are not covered.** A folder the guest may write to still changes on this computer, and the start says so. A floppy image is attached read-only for the run.
+- The temporary files are deleted when the run ends in the desktop or with a confirmed `power off`, and otherwise the next time BoxCraft looks at the machine: `status`, the next start, a snapshot or other disk operation, or removal. That also covers a QEMU that was killed or a host that lost power. The overlays grow with what the guest writes, and BoxCraft checks for 1 GiB of free space before the start.
+- While the run lasts, suspend, snapshots, clone, resize and export are refused, as for any running guest. No automatic snapshot is taken before a disposable start.
+- Refused, with the reason: an encrypted disk, a suspended machine (resume it or discard its state first), a start with an installer disc, a disk of Apple's Virtualization framework or Hyper-V, and a QEMU disk on Windows, where QEMU locks no image and this has not been checked.
+
+Checked on an Apple silicon Mac (macOS 27.4, QEMU 11.2): an x86-64 BIOS guest under software emulation overwrote a sector on its system disk and one on a data disk and read both back, and after a power-off, and again after QEMU was killed, both image files were byte for byte what they were before. The same guest started normally kept the writes. An Arm64 UEFI guest under the Apple hypervisor, with and without a TPM, changed its copy of the variables, and `disk.qcow2`, `vars.fd` and the files in `tpm/` were unchanged afterwards. `scripts/smoke-disposable.py` repeats the BIOS check in CI on Linux with KVM. A full operating system in a disposable run, and Linux with a TPM, were not checked.
+
 ## Make an independent copy
 
 ```sh
@@ -479,6 +498,7 @@ For an inventory called `lab.json`, storage lives under `lab.json.machines/<mach
 | `clone.pending.json` | Temporary definition for an independent clone awaiting inventory registration |
 | `runtime.json`, `qemu.pid` and local sockets | Session metadata and control channels for reconnecting to QEMU |
 | `launch.json` | The QEMU arguments and disc of the last start, which a [suspended guest](#suspend-a-guest-to-disk) is resumed with |
+| `disposable-system.qcow2`, `disposable-data-<n>.qcow2`, `disposable-vars.fd`, `disposable-tpm/` | What a guest wrote during a [disposable run](#run-a-guest-without-keeping-its-changes): overlays over the disks and copies of the UEFI variables and TPM state. Deleted when the run has ended |
 | `suspend.state`, `suspend.json` | A suspended guest's memory and devices, and the record that makes them count. Both are deleted on resume or discard |
 | `qemu.err` | On Windows, what QEMU printed in its last run. Elsewhere its startup messages go to the troubleshooting log |
 | `tpm/`, `tpm.sock` | State of the machine's [TPM](#add-a-tpm) and the socket swtpm serves it on while the guest runs |

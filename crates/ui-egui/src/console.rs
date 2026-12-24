@@ -1307,7 +1307,7 @@ impl Running {
             captured: self.captured,
             frame: self.frame.is_some(),
             fullscreen: self.fullscreen,
-            suspend: persistent && self.session.has_disk() && !self.session.installing(),
+            suspend: persistent && self.session.has_disk() && !self.session.installing() && !self.session.disposable(),
             blocked: self.confirm.is_some()
                 || self.closing
                 || self.stopping.is_some()

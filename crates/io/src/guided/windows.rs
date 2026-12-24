@@ -35,7 +35,8 @@ impl Target {
     fn uefi(self) -> bool {
         self != Self::Bios
     }
-    fn media(self) -> Media {
+    /// The architecture of the media and drivers it takes.
+    pub fn media(self) -> Media {
         if matches!(self, Self::Arm { .. }) { Media::Arm64 } else { Media::X64 }
     }
     /// The checks the answer file tells Setup to skip, by their LabConfig names.
@@ -105,10 +106,18 @@ fn add_drivers_command(media: Media, install: bool) -> String {
 /// x64, and runs on Windows on Arm through its x64 emulation.
 pub const GUEST_AGENT: &str = r"guest-agent\qemu-ga-x86_64.msi";
 
+/// What installs the QEMU guest agent on x64, and returns when its installer has ended.
+fn install_agent() -> String {
+    format!(
+        r#"(for %d in ({DISC_LETTERS}) do @if exist %d:\{GUEST_AGENT} start "" /wait msiexec /i %d:\{GUEST_AGENT} /qn /norestart)"#
+    )
+}
+
 /// Commands, each run elevated in the guest, that install the QEMU guest agent from the disc as
-/// a service starting at boot, without the VSS provider its installer fails to register on Arm.
+/// a service starting at boot, on Arm. The installer, which does that on x64, fails there to register its VSS
+/// provider, so its files are only extracted there and the service is made without the provider.
 /// For an answer file: `&` is written `&amp;`. Without the disc they do nothing.
-fn guest_agent_commands() -> Vec<String> {
+fn arm_agent_commands() -> Vec<String> {
     const STAGE: &str = r"C:\Windows\Temp\boxcraft-qga";
     const HOME: &str = r"C:\Program Files\Qemu-ga";
     vec![
@@ -133,21 +142,45 @@ pub fn add_drivers(media: Media) -> String {
 
 /// Said before guided setup attaches the driver disc. `bundled` says whether it is made from the
 /// drivers this package carries, or downloaded.
-pub fn drivers_notice(bundled: bool) -> String {
-    const AFTER: &str = "From the first start from disk the machine has VirtIO graphics, whose driver is among them, for screen sizes other than 800 × 600, unless its display was chosen in Settings. The first sign-in also installs the disc's QEMU guest agent as a service, so BoxCraft can set the guest's clock and ask for its address.";
+pub fn drivers_notice(media: Media, bundled: bool) -> String {
+    let (missing, after) = match media {
+        Media::Arm64 => (
+            "Windows has no driver for this machine's VirtIO network adapter.",
+            "From the first start from disk the machine has VirtIO graphics, whose driver is among them, for screen sizes other than 800 × 600, unless its display was chosen in Settings. The first sign-in",
+        ),
+        Media::X64 => (
+            "Windows has no driver for this machine's VirtIO devices: the memory balloon and the port to the guest agent.",
+            "The first sign-in",
+        ),
+    };
+    let after = format!(
+        "{after} also installs the disc's QEMU guest agent as a service, so BoxCraft can set the guest's clock and ask for its address."
+    );
     let disc = crate::catalog::virtio_win();
     if bundled {
         return format!(
-            "Windows has no driver for this machine's VirtIO network adapter. Guided setup attaches a disc of the Windows 10 and 11 drivers from {}, which the Fedora Project publishes and this BoxCraft package carries, checked against the list built into BoxCraft, and the answer file adds its drivers to Windows. {AFTER} Nothing is downloaded.",
+            "{missing} Guided setup attaches a disc of the Windows 10 and 11 drivers from {}, which the Fedora Project publishes and this BoxCraft package carries, checked against the list built into BoxCraft, and the answer file adds its drivers to Windows. {after} Nothing is downloaded.",
             disc.name
         );
     }
     format!(
-        "Windows has no driver for this machine's VirtIO network adapter. Guided setup attaches the {} disc ({} MiB, {}), which the Fedora Project publishes, and the answer file adds its drivers to Windows. {AFTER} This BoxCraft carries no copy of its drivers, so the disc is downloaded once into the library's Media folder and its SHA-256 is checked before it is used.",
+        "{missing} Guided setup attaches the {} disc ({} MiB, {}), which the Fedora Project publishes, and the answer file adds its drivers to Windows. {after} This BoxCraft carries no copy of its drivers, so the disc is downloaded once into the library's Media folder and its SHA-256 is checked before it is used.",
         disc.name,
         disc.iso_size.div_ceil(1 << 20),
         disc.url
     )
+}
+
+/// What Windows is left without when the user declines the driver disc.
+pub fn without_drivers(media: Media) -> &'static str {
+    match media {
+        Media::Arm64 => {
+            "The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added"
+        }
+        Media::X64 => {
+            "The VirtIO driver disc is left out, as asked. Windows has its network, and no QEMU guest agent or memory balloon until they are installed"
+        }
+    }
 }
 
 /// What guided Windows setup does that the user must read before it starts: which of Setup's checks
@@ -175,7 +208,7 @@ pub fn notice(target: Target, drivers: Option<bool>) -> String {
     };
     // A Mac has no memory-backed folder like /dev/shm.
     let held = if cfg!(target_os = "macos") { "in your account's private temporary folder" } else { "held in memory" };
-    let drivers = drivers.map(|bundled| format!(" {}", drivers_notice(bundled))).unwrap_or_default();
+    let drivers = drivers.map(|bundled| format!(" {}", drivers_notice(target.media(), bundled))).unwrap_or_default();
     format!(
         "{checks} Windows Setup accepts no password hash: the password is written as typed to an answer disc {held}, which is removed once the installer has opened it. Without a product key Windows is installed without one and is not activated. Setup runs offline and powers the machine off when the new account has signed in.{drivers}"
     )
@@ -270,7 +303,7 @@ pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<
     // Setup's specialize pass runs in the installed Windows, as the system, before any account
     // exists. Disc drive letters are not fixed, so the command tries each. The machine has no
     // network adapter and only a plain framebuffer during setup: the drivers wait in the driver
-    // store for the first start from disk, which has VirtIO graphics.
+    // store for the devices of the first start from disk.
     let drivers = if drivers {
         let command = add_drivers_command(target.media(), false);
         format!(
@@ -284,10 +317,10 @@ pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<
     };
     // The first sign-in runs elevated, so it installs the QEMU guest agent from the disc as a
     // service that starts with the next boot. Its installer is x64 and fails on Windows on Arm
-    // when it registers its VSS provider, so the files are only extracted (`/a`) and the service
-    // is made with the same command line the installer gives it. Snapshots of a running guest are
-    // never made through VSS, so nothing BoxCraft does needs the provider. The last command signs
-    // the end of setup and powers off.
+    // when it registers its VSS provider, so there the files are only extracted (`/a`) and the
+    // service is made with the same command line the installer gives it. Snapshots of a running
+    // guest are never made through VSS, so nothing BoxCraft does needs the provider. The last
+    // command signs the end of setup and powers off.
     let mut first_logon = vec![
         r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 0 /f"#
             .to_owned(),
@@ -295,13 +328,18 @@ pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<
     // Windows on Arm has no driver for the board's serial port, so with the disc's VirtIO serial
     // driver the line also goes to the port guided setup adds for it (`boxcraft.install`, named in
     // boxcraft-host). A port that is not there only fails its own write.
-    let port = if drivers.is_empty() {
-        String::new()
-    } else {
-        first_logon.extend(guest_agent_commands());
-        format!(r"(echo {MARKER}&gt;\\.\Global\boxcraft.install) &amp; ")
+    // On x64 the agent is installed by the last command itself, so that nothing powers the guest off
+    // while the installer runs, whether or not Windows waits for one command before the next.
+    // Without the agent Windows is installed all the same, so its installer failing is no failure.
+    let before = match target.media() {
+        _ if drivers.is_empty() => String::new(),
+        Media::X64 => format!("{} &amp; ", install_agent()),
+        Media::Arm64 => {
+            first_logon.extend(arm_agent_commands());
+            format!(r"(echo {MARKER}&gt;\\.\Global\boxcraft.install) &amp; ")
+        }
     };
-    first_logon.push(format!(r#"cmd /c "{port}echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0""#));
+    first_logon.push(format!(r#"cmd /c "{before}echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0""#));
     let first_logon: String = first_logon
         .iter()
         .enumerate()
@@ -570,7 +608,7 @@ mod tests {
         assert!(arm.contains("msiexec /a") && !arm.contains("msiexec /i"), "only extracted, never run");
         // `cmd /c "..."` drops its first and last quote, so a command whose own closing quote is missing
         // loses a path's: a copy to Program Files then fails on the space.
-        for command in guest_agent_commands().iter().chain([&add_drivers(Media::Arm64)]) {
+        for command in arm_agent_commands().iter().chain([&add_drivers(Media::Arm64)]) {
             assert!(command.starts_with(r#"cmd /c ""#) && command.ends_with('"'), "{command}");
             assert_eq!(command.matches('"').count() % 2, 0, "{command}");
         }
@@ -587,6 +625,37 @@ mod tests {
         // The command for an installed guest finds the disc the same way and installs on the devices.
         let typed = add_drivers(Media::Arm64);
         assert!(typed.contains(r"%f\w11\ARM64\*.inf /install") && !typed.contains("%%"));
+    }
+
+    #[test]
+    fn a_pc_runs_the_agents_own_installer_and_reports_on_its_serial_port_alone() {
+        for target in [Target::Bios, Target::Uefi] {
+            let text = autounattend(&answers(), target, true).unwrap();
+            assert!(parsed(&text).is("u:unattend"));
+            let (agent, last) = (text.find("msiexec /i").unwrap(), text.find("shutdown /s").unwrap());
+            assert!(text.find(r#"pass="oobeSystem""#).unwrap() < agent && agent < last, "{target:?}");
+            assert!(!text.contains("msiexec /a") && !text.contains("sc create"), "{target:?}: extracted as on Arm");
+            // One command waits for the installer, then reports and powers off: nothing else can power
+            // the machine off under it. Its loop is closed first, or it would do all that per drive.
+            let command = text.split("<CommandLine>").find(|command| command.contains("msiexec")).unwrap();
+            let command = command.split("</CommandLine>").next().unwrap();
+            let (loops, then) = command.split_once(" /norestart) &amp; ").unwrap();
+            assert!(
+                loops.starts_with(r#"cmd /c "(for %d in "#) && loops.contains(r#"start "" /wait msiexec /i"#),
+                "{command}"
+            );
+            assert_eq!(then, format!(r#"echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0""#));
+            assert_eq!(text.matches("shutdown /s").count(), 1, "{target:?}");
+            // A PC's Windows has COM1, so nothing waits for a port of the driver disc.
+            assert!(text.contains(&format!("{MARKER}&gt;COM1")) && !text.contains("boxcraft.install"), "{target:?}");
+            assert!(!autounattend(&answers(), target, false).unwrap().contains("msiexec"), "{target:?}");
+            // The review says what a PC gets the disc for, and promises nothing about its screen or network.
+            let told = notice(target, Some(true));
+            assert!(told.contains("memory balloon") && told.contains("guest agent"), "{told}");
+            assert!(!told.contains("network adapter") && !told.contains("800 × 600"), "{told}");
+        }
+        assert!(without_drivers(Media::X64).contains("has its network"));
+        assert!(without_drivers(Media::Arm64).contains("no network"));
     }
 
     #[test]

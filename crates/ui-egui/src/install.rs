@@ -64,12 +64,6 @@ pub(super) struct Review {
 
 /// What the answer file is rendered for: x86-64 with BIOS, or with UEFI, Secure Boot firmware and a
 /// TPM, or an Arm64 machine, which only an Apple silicon Mac installs.
-/// Whether guided Windows setup attaches the VirtIO driver disc: the machine's network adapter is
-/// VirtIO, which Windows brings no driver for. That is the Arm64 machine, as the engine decides.
-fn wants_drivers(config: &Definition) -> bool {
-    matches!(windows_target(config), windows::Target::Arm { .. })
-}
-
 fn windows_target(config: &Definition) -> windows::Target {
     if config.architecture.resolved() == Architecture::Aarch64 {
         windows::Target::Arm { tpm: config.tpm, secure_boot: !config.secure_boot.is_off() }
@@ -378,7 +372,7 @@ impl Review {
                 Zeroizing::new(windows::autounattend(
                     &answers.answers(account),
                     windows_target(&machine.config),
-                    wants_drivers(&machine.config),
+                    true,
                 )?);
                 self.repeat.zeroize();
                 return Ok(Request::InstallWindows {
@@ -485,10 +479,10 @@ impl Review {
                 .label("I accept the Microsoft Software License Terms")
                 .show(ui);
             caption(ui, "Left unticked, Setup shows the terms in the console and waits for you.");
-            // The driver disc is attached by itself to a machine whose adapter Windows has no driver for,
-            // and the review says where it comes from: this package, or a download.
-            let drivers = wants_drivers(cfg).then(|| boxcraft_engine::bundled_drivers().is_some());
-            Text::new(windows::notice(windows_target(cfg), drivers)).show(ui);
+            // The driver disc is attached by itself, and the review says where it comes from: this package,
+            // or a download.
+            let bundled = boxcraft_engine::bundled_drivers().is_some();
+            Text::new(windows::notice(windows_target(cfg), Some(bundled))).show(ui);
             section(ui, "Installer file");
             if answers.digest.is_none() {
                 match answers.pending.as_ref().map(std::sync::mpsc::Receiver::try_recv) {

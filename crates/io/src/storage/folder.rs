@@ -87,12 +87,17 @@ pub(super) fn ours(engine: Engine, name: &str, kind: Kind, efi: bool) -> bool {
                             | "restored-meta.json"
                             | "tx-system.qcow2"
                             | "tx-save-meta.json"
+                            | "disposable-system.qcow2"
+                            | "disposable-data-0.qcow2"
+                            | "disposable-data-1.qcow2"
+                            | "disposable-data-2.qcow2"
                     ) || with_id(name, "data-", ".qcow2")
                         || with_id(name, "tx-data-", ".qcow2")
                         || efi
                             && matches!(
                                 name,
                                 "vars.fd"
+                                    | "disposable-vars.fd"
                                     | "vars.fd.restoring"
                                     | "restore.json"
                                     | "tx-vars.fd"
@@ -102,7 +107,10 @@ pub(super) fn ours(engine: Engine, name: &str, kind: Kind, efi: bool) -> bool {
                                     | "vars.fd.with-keys"
                             )
                 }
-                Folder => matches!(name, "tpm" | "captures" | "snapshot-meta") || efi && name == "snapshot-vars",
+                Folder => {
+                    matches!(name, "tpm" | "disposable-tpm" | "disposable-staging" | "captures" | "snapshot-meta")
+                        || efi && name == "snapshot-vars"
+                }
                 Socket => {
                     matches!(name, "display" | "display2" | "monitor" | "commands" | "agent" | "tpm.sock" | "serial")
                 }

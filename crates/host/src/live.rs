@@ -180,6 +180,16 @@ impl LiveSession {
             Process::Managed(runtime) => runtime.live,
         }
     }
+    /// A disposable QEMU disk session whose disk, UEFI and TPM writes are discarded when it stops.
+    pub fn disposable(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(target_os = "windows")]
+            Process::HyperV(_) => false,
+            #[cfg(qemu_host)]
+            Process::Managed(runtime) => runtime.disposable,
+        }
+    }
     /// Software CPU emulation instead of the host's hypervisor.
     pub fn emulated(&self) -> bool {
         match &self.process {
