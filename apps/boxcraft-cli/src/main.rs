@@ -851,6 +851,9 @@ struct Options {
     /// (PulseAudio or PipeWire on Linux, CoreAudio on macOS). No microphone.
     #[arg(long)]
     sound: Option<bool>,
+    /// default or ac97. AC97 is a legacy card for an x86 or x86-64 QEMU disk guest when sound is on.
+    #[arg(long)]
+    sound_model: Option<boxcraft_engine::SoundModel>,
     /// true or false. Give a Linux disk guest a virtio memory balloon, so `memory` can lower its memory while it runs.
     /// A guest without the virtio balloon driver ignores it.
     #[arg(long)]
@@ -969,6 +972,7 @@ impl Options {
             },
             serial: self.serial.unwrap_or(current.serial),
             sound: self.sound.unwrap_or(current.sound),
+            sound_model: self.sound_model.unwrap_or(current.sound_model),
             balloon: self.balloon.unwrap_or(current.balloon),
             overcommit: self.overcommit.unwrap_or(current.overcommit),
             network_delay_ms: self.network_delay_ms.unwrap_or(current.network_delay_ms),
