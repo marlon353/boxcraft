@@ -51,17 +51,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lab.json");
         let mut manager = Manager::open(Some(path.clone())).unwrap();
-        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), memory_mib: 512, ..Default::default() }).unwrap();
         let config = manager.get(id).unwrap().config.clone();
         let disk = Disk { id, gib: 1, architecture: config.architecture, firmware: config.firmware };
-        manager.library.machines.iter_mut().find(|m| m.id == id).unwrap().disk = Some(disk);
+        manager.library.machines.iter_mut().find(|m| m.id == id).unwrap().disk = Some(disk.clone());
         let Ok(folder) = boxcraft_io::storage::directory(&path, id) else { return };
         for part in [folder.parent().unwrap(), &folder] {
             fs::create_dir(part).unwrap();
             #[cfg(unix)]
             fs::set_permissions(part, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         }
-        fs::write(folder.join("spec.json"), b"{}").unwrap();
+        // Use a regular QEMU identity. Disk features now distinguish it from a linked raw disk.
+        fs::write(
+            folder.join("spec.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "machine": id,
+                "disk": disk,
+                "code": null,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         // Linux x86-64 and an Apple silicon Mac give a QEMU disk guest a serial port, data disks, a kept disc and a
         // remote display.
         let host = cfg!(any(
