@@ -145,6 +145,7 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
 
     let mut check_id: Option<MachineId> = None;
     let mut control_req: Option<(MachineId, boxcraft_remote::RemoteControl)> = None;
+    let mut preview_req: Option<MachineId> = None;
 
     for machine in &host.machines {
         let id = machine.id;
@@ -184,12 +185,38 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                     if Button::new("Check status").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked() {
                         check_id = Some(id);
                     }
+                    if host.report.operations.preview
+                        && host
+                            .fresh_status(id, now_secs)
+                            .is_some_and(|status| matches!(status.state.as_deref(), Some("running" | "paused")))
+                        && Button::new("Guest preview").variant(Variant::SECONDARY).enabled(!busy).show(ui).clicked()
+                    {
+                        preview_req = Some(id);
+                    }
                     for &control in host.controls_for(id, now_secs) {
                         if Button::new(control.label()).variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked() {
                             control_req = Some((id, control));
                         }
                     }
                 });
+                if let Some(frame) = state.preview.as_mut().filter(|frame| frame.id == id && is_selected) {
+                    Text::new("Guest screen preview").role(TypeRole::Title).show(ui);
+                    Text::new("Still image; read-only. Choose Guest preview to refresh.")
+                        .role(TypeRole::Caption)
+                        .show(ui);
+                    let texture = frame.texture.get_or_insert_with(|| {
+                        ui.ctx().load_texture(
+                            "boxcraft-guest-preview",
+                            egui::ColorImage::from_rgb([frame.width, frame.height], &frame.rgb),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    let width = (frame.width as f32).min(ui.available_width());
+                    let height = width * frame.height as f32 / frame.width as f32;
+                    ui.add(
+                        egui::Image::new((texture.id(), egui::vec2(width, height))).alt_text("Guest screen preview"),
+                    );
+                }
             });
             Divider::horizontal().show(ui);
         });
@@ -202,6 +229,8 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
         *outgoing = state.request_status(id);
     } else if let Some((id, control)) = control_req {
         *outgoing = state.request_control(id, control, now_secs);
+    } else if let Some(id) = preview_req {
+        *outgoing = state.request_preview(id, now_secs);
     }
 }
 
@@ -216,7 +245,7 @@ fn host_summary(ui: &mut Ui, host: &ConnectedHost) {
     ui.horizontal_wrapped(|ui| {
         Badge::new(if ops.managed_state { "Managed state" } else { "Definitions only" }).show(ui);
         Badge::new(if ops.power { "Power enabled" } else { "Read-only" }).show(ui);
-        Badge::new("No browser console yet").show(ui);
+        Badge::new(if ops.preview { "Still preview enabled" } else { "Preview disabled" }).show(ui);
     });
 }
 
@@ -257,7 +286,7 @@ mod tests {
                 backend: "KVM".into(),
                 status: BackendStatus::Available,
             },
-            operations: Capabilities { managed_state, start_from_disk: power, power },
+            operations: Capabilities { managed_state, start_from_disk: power, power, preview: false },
         }
     }
 
@@ -295,6 +324,53 @@ mod tests {
         fixture.click(&cancel);
         fixture.settle();
         assert!(!state.borrow().busy);
+    }
+
+    #[test]
+    fn guest_preview_button_requests_and_displays_read_only_image() {
+        let machine = sample_machine("Preview VM", "Debian", true);
+        let id = machine.id;
+        let disk = machine.disk.clone();
+        let state = Rc::new(RefCell::new(AppState::new("https://vm-host.example.com".into())));
+        {
+            let mut s = state.borrow_mut();
+            let mut report = sample_report(true, false);
+            report.operations.preview = true;
+            s.connected = Some(ConnectedHost {
+                server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+                report,
+                machines: vec![machine],
+                selected: Some(id),
+                checked: Some(CheckedStatus {
+                    status: MachineStatus { id, state: Some("running".into()), disk },
+                    checked_at_secs: 100.0,
+                }),
+            });
+        }
+        let emitted = Rc::new(RefCell::new(None));
+        let state_ref = Rc::clone(&state);
+        let emitted_ref = Rc::clone(&emitted);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            if let Some(out) = show(ui, &mut state_ref.borrow_mut(), 101.0) {
+                *emitted_ref.borrow_mut() = Some(out);
+            }
+        });
+        fixture.window(egui::vec2(960., 760.));
+        fixture.settle();
+        let button = fixture.by_label("Guest preview").expect("Preview button");
+        fixture.click(&button);
+        fixture.settle();
+        let Some(Outgoing::Preview { generation, .. }) = emitted.borrow_mut().take() else {
+            panic!("expected preview")
+        };
+        state.borrow_mut().apply(crate::state::Incoming::Preview {
+            generation,
+            id,
+            result: Ok(boxcraft_remote::GuestPreview::from_rgba(id, 2, 2, &[255; 16]).unwrap()),
+        });
+        fixture.settle();
+        assert!(fixture.by_label("Still image; read-only. Choose Guest preview to refresh.").is_some());
+        assert!(state.borrow().preview.as_ref().unwrap().texture.is_some());
     }
 
     #[test]

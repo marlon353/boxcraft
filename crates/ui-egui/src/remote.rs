@@ -674,6 +674,7 @@ mod tests {
                     managed_state: true,
                     start_from_disk: false,
                     power: false,
+                    preview: false,
                 },
             },
             machines: vec![def(id), def(second)],

@@ -13,6 +13,7 @@ workspace = true
 boxcraft-engine.workspace = true
 boxcraft-provider.workspace = true
 craft-ui.workspace = true
+craft-i18n.workspace = true
 craft-png.workspace = true
 egui.workspace = true
 craft-behavior.workspace = true
@@ -24,10 +25,17 @@ craft-platform = { workspace = true, features = ["clipboard-system"] }
 eframe.workspace = true
 zeroize = "1.9"
 
+[build-dependencies]
+craft-fonts-build.workspace = true
+
 [dev-dependencies]
+craft-host.workspace = true
 craft-ui = { workspace = true, features = ["testing"] }
 egui_kittest = { version = "0.37", features = ["wgpu"] }
 tempfile.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-ui = { workspace = true, features = ["system_fonts"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 craft-menu.workspace = true

@@ -28,6 +28,7 @@ pub struct Config {
     pub token_file: PathBuf,
     pub library: Option<PathBuf>,
     pub allow_power: bool,
+    pub allow_preview: bool,
     pub allow_origins: Vec<String>,
     pub static_dir: Option<PathBuf>,
 }
@@ -72,6 +73,7 @@ impl Response {
 struct Server {
     library: Option<PathBuf>,
     allow_power: bool,
+    allow_preview: bool,
     token: Zeroizing<String>,
     loopback_only: bool,
     port: u16,
@@ -92,6 +94,7 @@ pub fn serve(config: Config) -> Result<(), Failure> {
             "rpc": format!("http://{addr}{RPC_PATH}"),
             "static_ui": server.static_dir.is_some(),
             "allow_power": server.allow_power,
+            "allow_preview": server.allow_preview,
         })
     );
     server.run(listener);
@@ -138,6 +141,7 @@ fn prepare(config: Config) -> Result<(Server, TcpListener), Failure> {
     let server = Server {
         library: config.library,
         allow_power: config.allow_power,
+        allow_preview: config.allow_preview,
         token,
         loopback_only: config.listen.ip().is_loopback(),
         port,
@@ -479,8 +483,14 @@ impl Server {
             return Err(Response::error(400, "Unsupported provider protocol version", cors_origin));
         }
         let _one = self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let result = boxcraft_provider::execute(req.command, self.library.clone(), self.allow_power)
-            .map_err(|error| error.to_string());
+        let result = boxcraft_provider::execute(
+            req.command,
+            self.library.clone(),
+            self.allow_power,
+            self.allow_preview,
+            boxcraft_provider::Lifetime::Persistent,
+        )
+        .map_err(|error| error.to_string());
         let mut reply = Reply { version: PROTOCOL_VERSION, result };
         let encoded = serde_json::to_vec(&reply)
             .map_err(|_| Response::error(503, "Failed to encode provider reply", cors_origin.clone()))?;
@@ -540,6 +550,15 @@ mod tests {
         allow_origins: Vec<String>,
         with_static: bool,
     ) -> (u16, TempDir, boxcraft_engine::MachineId) {
+        start_test_server_with_preview(allow_power, false, allow_origins, with_static)
+    }
+
+    fn start_test_server_with_preview(
+        allow_power: bool,
+        allow_preview: bool,
+        allow_origins: Vec<String>,
+        with_static: bool,
+    ) -> (u16, TempDir, boxcraft_engine::MachineId) {
         let dir = tempfile::tempdir().unwrap();
         let library = dir.path().join("library.json");
         let mut manager = Manager::open(Some(library.clone())).unwrap();
@@ -565,6 +584,7 @@ mod tests {
             token_file,
             library: Some(library),
             allow_power,
+            allow_preview,
             allow_origins,
             static_dir,
         })
@@ -593,6 +613,7 @@ mod tests {
             token_file: dir.path().join("token"),
             library: None,
             allow_power: false,
+            allow_preview: false,
             allow_origins: Vec::new(),
             static_dir: None,
         });
@@ -658,6 +679,68 @@ mod tests {
         assert_eq!(status, 200);
         let reply: Reply = serde_json::from_str(&resp).unwrap();
         assert!(reply.result.is_err());
+    }
+
+    #[test]
+    fn authenticated_persistent_server_reports_native_host_power_capability() {
+        let (port, _dir, id) = start_test_server(true, Vec::new(), false);
+        let body = serde_json::to_string(&Request::new(Operation::Host {})).unwrap();
+        let (status, _, resp) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(status, 200);
+        let reply: Reply = serde_json::from_str(&resp).unwrap();
+        let result = reply.result.unwrap();
+        let supported = matches!(
+            (std::env::consts::OS, std::env::consts::ARCH),
+            ("linux", "x86_64") | ("macos", "aarch64") | ("windows", "x86_64")
+        );
+        assert_eq!(result["operations"]["managed_state"], supported);
+        assert_eq!(result["operations"]["power"], supported);
+        let body = serde_json::to_string(&Request::new(Operation::Status { id })).unwrap();
+        let (status, _, resp) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(status, 200);
+        let reply: Reply = serde_json::from_str(&resp).unwrap();
+        let result = reply.result.unwrap();
+        if supported {
+            assert_eq!(result["state"], "off");
+        } else {
+            assert!(result["state"].is_null());
+        }
+    }
+
+    #[test]
+    fn guest_preview_has_an_independent_grant_and_rejects_unknown_machines() {
+        let request = |port, op| {
+            let body = serde_json::to_string(&Request::new(op)).unwrap();
+            let (status, _, response) = exchange(
+                port,
+                &format!(
+                    "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(status, 200);
+            serde_json::from_str::<Reply>(&response).unwrap().result
+        };
+        let (port, _dir, id) = start_test_server(true, Vec::new(), false);
+        assert_eq!(request(port, Operation::Host {}).unwrap()["operations"]["preview"], false);
+        assert!(request(port, Operation::Preview { id }).unwrap_err().contains("not enabled"));
+        let (port, _dir, _) = start_test_server_with_preview(false, true, Vec::new(), false);
+        let host = request(port, Operation::Host {}).unwrap();
+        assert_eq!(host["operations"]["preview"], host["operations"]["managed_state"]);
+        assert_eq!(host["operations"]["power"], false);
+        assert!(request(port, Operation::Preview { id }).is_err());
     }
 
     #[test]
@@ -819,6 +902,7 @@ mod tests {
             token_file: token_path.clone(),
             library: None,
             allow_power: false,
+            allow_preview: false,
             allow_origins: vec!["https://web.example.com/with-path".into()],
             static_dir: None,
         });
@@ -832,6 +916,7 @@ mod tests {
             token_file: token_path.clone(),
             library: None,
             allow_power: false,
+            allow_preview: false,
             allow_origins: Vec::new(),
             static_dir: Some(empty_dir),
         });
@@ -843,6 +928,7 @@ mod tests {
             token_file: token_path,
             library: None,
             allow_power: false,
+            allow_preview: false,
             allow_origins: Vec::new(),
             static_dir: Some(short_path),
         });
@@ -859,6 +945,7 @@ mod tests {
             token_file: token_inside_static.clone(),
             library: None,
             allow_power: false,
+            allow_preview: false,
             allow_origins: Vec::new(),
             static_dir: Some(web_dir),
         });

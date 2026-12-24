@@ -4,6 +4,7 @@
 //! browser-only WebAssembly client (`boxcraft-web`). Performs no network, process, or filesystem
 //! I/O so it compiles cleanly for `wasm32-unknown-unknown`.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use boxcraft_model::{Disk, MachineId};
 use craft_http_url::Url;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub enum Operation {
     List {},
     /// Read persistent state for a saved machine.
     Status { id: MachineId },
+    /// Read a bounded still image from a running guest. Requires a separate server grant.
+    Preview { id: MachineId },
     /// Start from an existing server-side disk. Requires server approval.
     Start { id: MachineId },
     /// Send power control. Off and reset require confirmation.
@@ -89,6 +92,64 @@ pub struct MachineStatus {
     pub id: MachineId,
     pub state: Option<String>,
     pub disk: Option<Disk>,
+}
+
+/// A read-only still preview fits within one existing bounded RPC reply,
+/// even for an incompressible framebuffer. No input coordinates or guest data
+/// other than the requested visible pixels are part of this operation.
+pub const PREVIEW_WIDTH: usize = 640;
+pub const PREVIEW_HEIGHT: usize = 360;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestPreview {
+    pub id: MachineId,
+    pub width: usize,
+    pub height: usize,
+    pub rgb_base64: String,
+}
+
+impl GuestPreview {
+    pub fn from_rgba(id: MachineId, width: usize, height: usize, rgba: &[u8]) -> Result<Self, String> {
+        if width == 0
+            || height == 0
+            || width > 16384
+            || height > 16384
+            || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
+        {
+            return Err("Invalid guest framebuffer dimensions or sample length.".into());
+        }
+        let (w, h) = if width <= PREVIEW_WIDTH && height <= PREVIEW_HEIGHT {
+            (width, height)
+        } else if width * PREVIEW_HEIGHT >= height * PREVIEW_WIDTH {
+            (PREVIEW_WIDTH, (height * PREVIEW_WIDTH / width).max(1))
+        } else {
+            ((width * PREVIEW_HEIGHT / height).max(1), PREVIEW_HEIGHT)
+        };
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let start = ((y * height / h) * width + x * width / w) * 4;
+                rgb.extend_from_slice(&rgba[start..start + 3]);
+            }
+        }
+        Ok(Self { id, width: w, height: h, rgb_base64: STANDARD.encode(rgb) })
+    }
+
+    pub fn rgb(&self) -> Result<Vec<u8>, String> {
+        if !(1..=PREVIEW_WIDTH).contains(&self.width) || !(1..=PREVIEW_HEIGHT).contains(&self.height) {
+            return Err("Guest preview dimensions exceed the bound.".into());
+        }
+        let len = self.width * self.height * 3;
+        if self.rgb_base64.len() != len.div_ceil(3) * 4 {
+            return Err("Invalid guest preview encoded length.".into());
+        }
+        let rgb = STANDARD.decode(&self.rgb_base64).map_err(|_| "Invalid guest preview encoding.".to_owned())?;
+        if rgb.len() != len {
+            return Err("Invalid guest preview sample length.".into());
+        }
+        Ok(rgb)
+    }
 }
 
 /// Bounded control surface for interactive clients. Force-off and reset remain CLI-only unless
@@ -151,6 +212,8 @@ pub struct Capabilities {
     pub managed_state: bool,
     pub start_from_disk: bool,
     pub power: bool,
+    #[serde(default)]
+    pub preview: bool,
 }
 
 /// Validated `http://` or `https://` base URL for a `boxcraft-server web` endpoint or browser origin.
@@ -179,14 +242,9 @@ impl ServerUrl {
             return Err("Server URL must not include a query string.".into());
         }
         let parsed = Url::parse(trimmed).map_err(|error| format!("Invalid server URL: {error}"))?;
-        let prefix = parsed.path.trim_end_matches('/').to_owned();
-        let prefix = if prefix == RPC_PATH {
-            String::new()
-        } else if let Some(base) = prefix.strip_suffix(RPC_PATH) {
-            base.to_owned()
-        } else {
-            prefix
-        };
+        // Trim again after removing the RPC path, so `//api/v1/rpc` leaves no trailing slash either.
+        let path = parsed.path.trim_end_matches('/');
+        let prefix = path.strip_suffix(RPC_PATH).unwrap_or(path).trim_end_matches('/').to_owned();
         let raw_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
         let host =
             raw_host.parse::<std::net::IpAddr>().map_or_else(|_| parsed.host.to_ascii_lowercase(), |ip| ip.to_string());
@@ -196,7 +254,10 @@ impl ServerUrl {
     /// Parse a strict browser `Origin` (`scheme://host[:port]` with no path, query, or fragment).
     pub fn parse_origin(input: &str) -> Result<String, String> {
         let url = Self::parse(input)?;
-        if !url.prefix.is_empty() {
+        // Check the path as written: parsing removes the RPC path and extra slashes, which would let
+        // a value such as `https://a//api/v1/rpc` pass as an origin.
+        let written = Url::parse(input.trim()).map_err(|error| format!("Invalid server URL: {error}"))?;
+        if !url.prefix.is_empty() || !written.path.trim_matches('/').is_empty() {
             return Err("Origin must contain only scheme, host and optional port (no path).".into());
         }
         Ok(url.origin())
@@ -277,6 +338,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_encodes_exact_small_pixels_and_bounds_large_or_malformed_frames() {
+        let id = MachineId::new_v4();
+        let good = GuestPreview::from_rgba(id, 2, 1, &[1, 2, 3, 255, 7, 8, 9, 255]).unwrap();
+        assert_eq!(good.rgb().unwrap(), [1, 2, 3, 7, 8, 9]);
+        let larger = GuestPreview::from_rgba(id, 1920, 1080, &vec![9; 1920 * 1080 * 4]).unwrap();
+        assert_eq!((larger.width, larger.height), (640, 360));
+        let reply = Reply { version: PROTOCOL_VERSION, result: Ok(serde_json::to_value(&larger).unwrap()) };
+        assert!(serde_json::to_vec(&reply).unwrap().len() < MAX_REPLY);
+        assert!(GuestPreview::from_rgba(id, usize::MAX, 2, &[0; 4]).is_err());
+        let mut bad = good;
+        bad.width = PREVIEW_WIDTH + 1;
+        assert!(bad.rgb().is_err());
+        bad.width = 2;
+        bad.rgb_base64.push('A');
+        assert!(bad.rgb().is_err());
+    }
+
+    #[test]
     fn request_and_reply_round_trip() {
         let id = MachineId::new_v4();
         let req = Request::new(Operation::Power { id, action: Power::Shutdown, confirm: false });
@@ -328,6 +407,20 @@ mod tests {
 
         assert_eq!(ServerUrl::parse_origin("https://app.example.com:443/").unwrap(), "https://app.example.com");
         assert!(ServerUrl::parse_origin("https://app.example.com/subpath").is_err());
+        // A path that parsing would remove is still a path.
+        assert!(ServerUrl::parse_origin("https://app.example.com/api/v1/rpc").is_err());
+        assert!(ServerUrl::parse_origin("https://app.example.com//api/v1/rpc").is_err());
+        assert_eq!(ServerUrl::parse_origin("https://app.example.com//").unwrap(), "https://app.example.com");
+    }
+
+    #[test]
+    fn server_url_with_a_doubled_slash_before_the_rpc_path_has_no_trailing_slash() {
+        let doubled = ServerUrl::parse("http://a//api/v1/rpc").unwrap();
+        assert_eq!(doubled.base_url(), "http://a");
+        assert_eq!(doubled, ServerUrl::parse("http://a/").unwrap());
+        assert_eq!(ServerUrl::parse(&doubled.base_url()).unwrap(), doubled);
+        let proxied = ServerUrl::parse("https://vm.example.com/boxcraft///api/v1/rpc/").unwrap();
+        assert_eq!(proxied.base_url(), "https://vm.example.com/boxcraft");
     }
 
     #[test]
@@ -346,10 +439,10 @@ mod tests {
 
     #[test]
     fn controls_respect_capabilities_and_state() {
-        let ro = Capabilities { managed_state: true, start_from_disk: false, power: false };
+        let ro = Capabilities { managed_state: true, start_from_disk: false, power: false, preview: false };
         assert!(available_controls(&ro, Some("running"), true).is_empty());
 
-        let rw = Capabilities { managed_state: true, start_from_disk: true, power: true };
+        let rw = Capabilities { managed_state: true, start_from_disk: true, power: true, preview: false };
         assert_eq!(available_controls(&rw, Some("off"), true), &[RemoteControl::Start]);
         assert_eq!(available_controls(&rw, Some("suspended"), true), &[RemoteControl::Start]);
         assert!(available_controls(&rw, Some("off"), false).is_empty());

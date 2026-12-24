@@ -50,7 +50,7 @@ BoxCraft provider that answers `pvesh` is shown as a **Remote node**,
 [described below](#a-host-without-boxcraft-that-answers-pvesh). For a provider, the separate
 view shows the provider’s platform, virtualization availability and its
 machine inventory. Select **Check status** for a machine when the provider supports managed
-state. An opted-in Linux x86-64 provider can offer **Start from disk**,
+state. An opted-in Linux x86-64 or Apple silicon Mac provider can offer **Start from disk**,
 **Pause**, **Resume**, or **Shut down**, based on its capabilities and the
 selected machine’s last status. Status expires for controls after 15 seconds.
 Check again after a command or connection error: the desktop never assumes a
@@ -74,17 +74,52 @@ boxcraft-cli remote boxcraft-lab status 00000000-0000-0000-0000-000000000000
 
 Host, inventory and definition status use the same protocol on supported builds
 regardless of operating system. When the engine has no managed-session backend,
-the status response reports `state: null`, not a guess that the guest is off. Disk-start availability also checks the
-server account’s KVM probe; per-machine and QEMU preflight still apply.
-Apple silicon can report its engine’s disk-lease-based running state, but it
-does not start its guests from SSH. Windows currently reports
-definitions only, without Hyper-V managed start or power control. On Linux x86-64, the administrator can opt in with server
-`--allow-power` (desktop counterpart: `--allow-provider-power`); normal guest,
-disk and device checks still apply. Use `remote boxcraft-lab start ID` for
-an existing server-side disk or `remote boxcraft-lab power ID shutdown` for a
-graceful shutdown request. Off and reset require explicit confirmation. A
-connection loss or 45-second client deadline during a power request has an uncertain outcome; check status
-before trying again.
+the status response reports `state: null`, not a guess that the guest is off.
+The Linux x86-64, Apple silicon and Windows x64 backends report managed status.
+On Linux x86-64 and Apple silicon the administrator can opt in to disk start
+and power via SSH with server `--allow-power` (desktop counterpart:
+`--allow-provider-power`). The server's virtualization probe and per-machine
+preflight still apply. Use `remote boxcraft-lab start ID` for an existing
+server-side disk or `remote boxcraft-lab power ID shutdown` for a graceful shutdown.
+Cutting power or resetting requires `--confirm`. A connection loss or 45-second
+client deadline during a power request has an uncertain outcome: check status
+rather than automatically retrying.
+
+## Browser client and persistent provider
+
+The WebAssembly client uses the same authenticated RPC instead of running a
+hypervisor in the browser. On the machine that owns the VMs, run the native
+BoxCraft server:
+
+```sh
+boxcraft-server web --library /path/to/lab.json --token-file /private/path/token \
+  --static-dir /path/to/built-boxcraft-web --allow-power --allow-preview
+```
+
+Open the returned loopback URL, or use an HTTPS endpoint with the explicitly
+configured browser origin and a TLS reverse proxy. Read the token from the
+private file; it is not printed by the server. Omit `--allow-power` for
+read-only inventory and status. The separate `--allow-preview` grant enables still guest screen images; omit it to keep guest pixels private even if power control is enabled. Guest preview requires a recent running or paused status and returns a bounded, read-only still (at most 640 × 360), never keyboard input or clipboard. The browser keeps the current image in memory and clears it when changing status, connection or guest power. Nothing is recorded or sent to another service.
+
+The persistent HTTP server can also start and control supported Windows x64
+guests. Unlike an independent SSH request, it stays alive while a Windows
+QEMU guest and its disk lease belong to it. Keep that server running until
+its guests have shut down; terminating it can interrupt its QEMU guests.
+The web client can connect to a supported host independent of the client
+operating system or architecture, and displays only the capabilities the
+server reports. Interactive console streaming and guest input remain separate,
+not yet offered. On Apple silicon, a real QEMU guest returned a nonuniform
+576 × 360 RGB preview through the authenticated HTTP grant; the wire reply
+was 829,556 bytes and its lifecycle remained running until cleanup. Other host architectures report the limitations of their
+native engine rather than pretending to start machines.
+
+On Apple silicon the authenticated HTTP endpoint was exercised with an installed
+Debian Arm64 QEMU guest: start, independent provider status, pause, resume and
+confirmed power-off worked. A graceful shutdown request was accepted but the
+guest had not shut down within the test deadline; it was powered off for cleanup.
+Unauthenticated requests and unconfirmed force-off were refused. The Windows
+lifetime and capability rules have automated coverage; real Windows HTTP guest
+lifecycle and the packaged browser UI have not yet been exercised.
 
 ### When a host cannot be used
 

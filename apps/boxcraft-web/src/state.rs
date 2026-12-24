@@ -5,8 +5,8 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 use boxcraft_model::{Machine, MachineId};
 use boxcraft_remote::{
-    BackendStatus, HostReport, MachineStatus, Operation, PROTOCOL_VERSION, RemoteControl, Reply, Request, ServerUrl,
-    available_controls,
+    BackendStatus, GuestPreview, HostReport, MachineStatus, Operation, PROTOCOL_VERSION, RemoteControl, Reply, Request,
+    ServerUrl, available_controls,
 };
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -50,6 +50,14 @@ impl ConnectedHost {
     }
 }
 
+pub struct PreviewFrame {
+    pub id: MachineId,
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+    pub texture: Option<egui::TextureHandle>,
+}
+
 pub enum Outgoing {
     Connect {
         generation: u64,
@@ -57,6 +65,12 @@ pub enum Outgoing {
         token: Zeroizing<String>,
     },
     CheckStatus {
+        generation: u64,
+        server: ServerUrl,
+        token: Zeroizing<String>,
+        id: MachineId,
+    },
+    Preview {
         generation: u64,
         server: ServerUrl,
         token: Zeroizing<String>,
@@ -75,6 +89,7 @@ pub enum Outgoing {
 pub enum Incoming {
     Connected { generation: u64, server: ServerUrl, result: Result<(HostReport, Vec<Machine>), String> },
     Status { generation: u64, id: MachineId, now_secs: f64, result: Result<MachineStatus, String> },
+    Preview { generation: u64, id: MachineId, result: Result<GuestPreview, String> },
     Controlled { generation: u64, label: &'static str, target_name: String, result: Result<(), String> },
 }
 
@@ -82,6 +97,7 @@ pub struct AppState {
     pub server_input: String,
     pub token_input: Zeroizing<String>,
     pub connected: Option<ConnectedHost>,
+    pub preview: Option<PreviewFrame>,
     pub busy: bool,
     pub generation: u64,
     pub error: Option<String>,
@@ -94,6 +110,7 @@ impl AppState {
             server_input: initial_server,
             token_input: Zeroizing::new(String::new()),
             connected: None,
+            preview: None,
             busy: false,
             generation: 0,
             error: None,
@@ -104,6 +121,7 @@ impl AppState {
     pub fn disconnect(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.connected = None;
+        self.preview = None;
         self.token_input = Zeroizing::new(String::new());
         self.busy = false;
         self.error = None;
@@ -141,6 +159,7 @@ impl AppState {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
+        self.preview = None;
         self.busy = true;
         Some(Outgoing::Connect { generation: self.generation, server, token: Zeroizing::new(token.to_owned()) })
     }
@@ -151,10 +170,36 @@ impl AppState {
         }
         let host = self.connected.as_mut()?;
         host.checked = None;
+        self.preview = None;
         self.error = None;
         self.notice = None;
         self.busy = true;
         Some(Outgoing::CheckStatus {
+            generation: self.generation,
+            server: host.server.clone(),
+            token: Zeroizing::new(self.token_input.trim().to_owned()),
+            id,
+        })
+    }
+
+    pub fn request_preview(&mut self, id: MachineId, now_secs: f64) -> Option<Outgoing> {
+        if self.busy {
+            return None;
+        }
+        let host = self.connected.as_ref()?;
+        if !host.report.operations.preview
+            || !host
+                .fresh_status(id, now_secs)
+                .is_some_and(|status| matches!(status.state.as_deref(), Some("running" | "paused")))
+        {
+            self.error = Some("Check current machine status and enable remote previews on the server first.".into());
+            return None;
+        }
+        self.error = None;
+        self.notice = None;
+        self.preview = None;
+        self.busy = true;
+        Some(Outgoing::Preview {
             generation: self.generation,
             server: host.server.clone(),
             token: Zeroizing::new(self.token_input.trim().to_owned()),
@@ -175,6 +220,7 @@ impl AppState {
             host.machines.iter().find(|m| m.id == id).map_or_else(|| id.to_string(), |m| m.config.name.clone());
         // Invalidate cached status immediately so a lost reply can never enable a duplicate mutation.
         host.checked = None;
+        self.preview = None;
         self.error = None;
         self.notice = None;
         self.busy = true;
@@ -192,6 +238,7 @@ impl AppState {
         let event_gen = match &event {
             Incoming::Connected { generation, .. }
             | Incoming::Status { generation, .. }
+            | Incoming::Preview { generation, .. }
             | Incoming::Controlled { generation, .. } => *generation,
         };
         if event_gen != self.generation {
@@ -220,6 +267,28 @@ impl AppState {
                     }
                 }
                 Err(error) => self.error = Some(format!("Status check failed: {error}")),
+            },
+            Incoming::Preview { id, result, .. } => match result.and_then(|frame| {
+                if frame.id != id {
+                    return Err("Server returned a preview for a different machine.".into());
+                }
+                let rgb = frame.rgb()?;
+                Ok(PreviewFrame { id, width: frame.width, height: frame.height, rgb, texture: None })
+            }) {
+                Ok(frame)
+                    if self
+                        .connected
+                        .as_ref()
+                        .is_some_and(|host| host.selected == Some(id) && host.report.operations.preview) =>
+                {
+                    self.preview = Some(frame);
+                    self.notice = Some("Guest preview received.".into());
+                }
+                Ok(_) => self.preview = None,
+                Err(error) => {
+                    self.preview = None;
+                    self.error = Some(format!("Guest preview failed: {error}"));
+                }
             },
             Incoming::Controlled { label, target_name, result, .. } => match result {
                 Ok(()) => {
@@ -259,6 +328,9 @@ impl AppState {
 }
 
 pub fn decode_reply(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() >= boxcraft_remote::MAX_REPLY {
+        return Err("Server reply exceeds the protocol size limit.".into());
+    }
     let reply: Reply = serde_json::from_slice(bytes).map_err(|error| format!("Invalid server JSON reply: {error}"))?;
     if reply.version != PROTOCOL_VERSION {
         return Err(format!("Unsupported server protocol version {}", reply.version));
@@ -295,7 +367,7 @@ mod tests {
                 backend: "KVM".into(),
                 status: BackendStatus::Available,
             },
-            operations: Capabilities { managed_state: true, start_from_disk: power, power },
+            operations: Capabilities { managed_state: true, start_from_disk: power, power, preview: false },
         };
         let machine = Machine {
             id,
@@ -358,6 +430,74 @@ mod tests {
         let outgoing = state.request_control(id, RemoteControl::Shutdown, 105.0);
         assert!(outgoing.is_some());
         assert!(state.connected.as_ref().unwrap().checked.is_none());
+    }
+
+    #[test]
+    fn browser_uses_server_capabilities_regardless_of_its_host_platform() {
+        for (os, arch, backend) in [
+            ("linux", "x86_64", BackendStatus::Available),
+            ("macos", "aarch64", BackendStatus::NativeReady),
+            ("windows", "x86_64", BackendStatus::NativeReady),
+        ] {
+            let (mut report, machines, id) = sample_host(true);
+            report.host.os = os.into();
+            report.host.arch = arch.into();
+            report.host.status = backend;
+            let disk = machines[0].disk.clone();
+            let mut host = ConnectedHost {
+                server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+                report,
+                machines,
+                selected: Some(id),
+                checked: Some(CheckedStatus {
+                    status: MachineStatus { id, state: Some("off".into()), disk },
+                    checked_at_secs: 100.0,
+                }),
+            };
+            assert_eq!(host.controls_for(id, 101.0), &[RemoteControl::Start]);
+            host.checked.as_mut().unwrap().status.state = Some("running".into());
+            assert!(host.controls_for(id, 101.0).contains(&RemoteControl::Shutdown));
+            host.report.operations.power = false;
+            assert!(host.controls_for(id, 101.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn preview_is_grant_scoped_and_cleared_on_disconnect_or_wrong_machine() {
+        let mut state = AppState::new("https://vm-host.example.com".into());
+        let (mut report, machines, id) = sample_host(false);
+        let disk = machines[0].disk.clone();
+        state.connected = Some(ConnectedHost {
+            server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+            report: report.clone(),
+            machines,
+            selected: Some(id),
+            checked: Some(CheckedStatus {
+                status: MachineStatus { id, state: Some("running".into()), disk },
+                checked_at_secs: 100.0,
+            }),
+        });
+        assert!(state.request_preview(id, 101.0).is_none());
+        report.operations.preview = true;
+        state.connected.as_mut().unwrap().report = report;
+        assert!(state.request_preview(id, 116.0).is_none());
+        let Some(Outgoing::Preview { generation, .. }) = state.request_preview(id, 101.0) else {
+            panic!("expected preview");
+        };
+        let wrong = GuestPreview::from_rgba(MachineId::new_v4(), 1, 1, &[1, 2, 3, 255]).unwrap();
+        state.apply(Incoming::Preview { generation, id, result: Ok(wrong) });
+        assert!(state.preview.is_none());
+        let Some(Outgoing::Preview { generation, .. }) = state.request_preview(id, 102.0) else {
+            panic!("expected preview");
+        };
+        let frame = GuestPreview::from_rgba(id, 1, 1, &[1, 2, 3, 255]).unwrap();
+        state.apply(Incoming::Preview { generation, id, result: Ok(frame.clone()) });
+        assert_eq!(state.preview.as_ref().unwrap().rgb, [1, 2, 3]);
+        assert!(!state.public_status_json().to_string().contains(&frame.rgb_base64));
+        state.disconnect();
+        assert!(state.preview.is_none());
+        state.apply(Incoming::Preview { generation, id, result: Ok(frame) });
+        assert!(state.preview.is_none());
     }
 
     #[test]

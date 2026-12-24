@@ -134,6 +134,15 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 .await;
                 Incoming::Status { generation, id, now_secs, result }
             }
+            Outgoing::Preview { generation, server, token, id } => {
+                let result = async {
+                    let value = rpc_call(&server, &token, Operation::Preview { id }).await?;
+                    serde_json::from_value::<boxcraft_remote::GuestPreview>(value)
+                        .map_err(|error| format!("Invalid guest preview: {error}"))
+                }
+                .await;
+                Incoming::Preview { generation, id, result }
+            }
             Outgoing::Control { generation, server, token, id, target_name, control } => {
                 let label = control.label();
                 let result = async {

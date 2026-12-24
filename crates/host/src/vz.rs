@@ -37,9 +37,18 @@ pub(crate) fn spawn_with(
     let (notices, events) = mpsc::channel();
     let frame = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&frame);
+    let refused = notices.clone();
     std::thread::spawn(move || read(input, &slot, &notices));
+    // Apple's framework shares the clipboard itself, so paste and file
+    // commands have no line here. One queued anyway is refused out
+    // loud, with its payload dropped, rather than dropped in silence
+    // after the console said it was on its way.
     std::thread::spawn(move || {
         for control in rx {
+            if let Some(reason) = payload_refusal(&control) {
+                let _ = refused.send(Notice::Error(reason.into()));
+                continue;
+            }
             if let Some(line) = line(control)
                 && writeln!(ours, "{line}").is_err()
             {
@@ -50,7 +59,7 @@ pub(crate) fn spawn_with(
         // guest off, remove its temporary files and exit.
         let _ = ours.shutdown(std::net::Shutdown::Write);
     });
-    Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame, paste: Default::default() })))
+    Ok(super::LiveSession::local(child, Some(super::Console { tx, events, frame })))
 }
 
 /// A disk guest that another process started runs detached, with no window and no console of its
@@ -156,6 +165,28 @@ fn key_lines(key: &crate::GuestKey) -> String {
     down.chain(codes.rev().map(|code| format!("key {code} 0\n"))).collect()
 }
 
+/// Why a command carrying a payload has no line here, when it has
+/// none: the framework shares the clipboard itself and files reach
+/// this guest another way, so neither payload crosses this channel.
+/// Commands without a payload that this helper cannot take stay
+/// silent, as the console never offers them for this guest.
+fn payload_refusal(control: &Control) -> Option<&'static str> {
+    match control {
+        Control::Paste(_) => Some("This guest has no clipboard channel here, so the text was not sent"),
+        Control::SendFile { .. } => Some("Files cannot be sent to this guest through its console"),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_payload_with_no_line_here_is_refused_with_its_reason() {
+    assert!(payload_refusal(&Control::Paste(crate::Paste::manual("text".into()))).is_some());
+    let send = Control::SendFile { source: "/tmp/file".into(), folder: "/tmp".into() };
+    assert!(payload_refusal(&send).is_some());
+    assert!(payload_refusal(&Control::Pause).is_none());
+    assert!(payload_refusal(&Control::Motion(1, 1, 0)).is_none());
+}
+
 fn line(control: Control) -> Option<String> {
     Some(match control {
         Control::Key(sym, down) => format!("key {} {}", crate::keys::mac_key(sym)?, u8::from(down)),
@@ -170,9 +201,9 @@ fn line(control: Control) -> Option<String> {
         Control::Motion(..)
         | Control::Eject
         | Control::Link(_)
-        | Control::Paste
+        | Control::Paste(_)
         | Control::Monitor(_)
-        | Control::SendFile => return None,
+        | Control::SendFile { .. } => return None,
     })
 }
 
@@ -206,14 +237,18 @@ fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<No
                 }
             }
             Some("N") => {
-                let notice = if parts.next() == Some("paused") { Notice::Paused } else { Notice::Running };
+                let notice = if parts.next() == Some("paused") {
+                    Notice::Paused
+                } else {
+                    Notice::Running { at: std::time::Instant::now() }
+                };
                 let _ = notices.send(notice);
             }
             Some("E") => {
                 let _ = notices.send(Notice::Error(line[1..].trim().to_owned()));
             }
             Some("M") => {
-                let _ = notices.send(Notice::Message(line[1..].trim().to_owned()));
+                let _ = notices.send(Notice::message(line[1..].trim().to_owned()));
             }
             _ => {}
         }
@@ -231,10 +266,10 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     let frame = slot.lock().unwrap().take().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
     assert_eq!(frame.pixels, [3, 2, 1, 255, 6, 5, 4, 255]);
-    assert!(matches!(events.try_recv(), Ok(Notice::Running)));
+    assert!(matches!(events.try_recv(), Ok(Notice::Running { .. })));
     assert!(matches!(events.try_recv(), Ok(Notice::Paused)));
     assert!(matches!(events.try_recv(), Ok(Notice::Error(text)) if text == "No  display"));
-    assert!(matches!(events.try_recv(), Ok(Notice::Message(text)) if text == "Needs macOS 14"));
+    assert!(matches!(events.try_recv(), Ok(Notice::Message { text, .. }) if text == "Needs macOS 14"));
     assert!(events.try_recv().is_err());
     read(&b"F 2 2 8\n12345678"[..], &slot, &notices);
     assert!(slot.lock().unwrap().is_none());
@@ -321,7 +356,10 @@ fn apple_console_roundtrip() {
     for (action, expected) in [(Control::Pause, "paused"), (Control::Resume, "running")] {
         console.send(action).unwrap();
         let notice = console.events.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!((&notice, expected), (Notice::Paused, "paused") | (Notice::Running, "running")), "{notice:?}");
+        assert!(
+            matches!((&notice, expected), (Notice::Paused, "paused") | (Notice::Running { .. }, "running")),
+            "{notice:?}"
+        );
     }
     // A Linux text console follows a display smaller than the one it booted with. Needs macOS 14.
     console.send(Control::Resize(800, 600)).unwrap();
@@ -369,7 +407,7 @@ fn apple_shared_folder_roundtrip() {
     };
     let shares = [share("docs", &docs, true), share("work", &work, false)];
     let shared = std::env::var_os("BOXCRAFT_TEST_CLIPBOARD").is_some_and(|value| value == "1");
-    let clipboard = boxcraft_model::Clipboard { to_guest: true, to_host: shared };
+    let clipboard = boxcraft_model::Clipboard { to_guest: true, to_host: shared, automatic: false };
     let config =
         boxcraft_model::Definition { name: "Shares".into(), memory_mib: 1024, clipboard, ..Default::default() };
     let iso = std::path::Path::new(&iso);

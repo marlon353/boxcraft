@@ -370,6 +370,10 @@ pub fn failed(dir: &Path, disk: &[String], change: &Change) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::{btree_map, vec};
+    use proptest::option;
+    use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
+    use proptest::sample::{select, subsequence};
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -577,6 +581,84 @@ mod tests {
             list(f.path(), &[]),
             SnapshotTree { current: CurrentState { parent: None, parent_known: true }, ..Default::default() }
         );
+    }
+
+    const NAMES: [&str; 6] = ["A", "B", "C", "D", "E", "F"];
+
+    fn name() -> impl Strategy<Value = String> {
+        select(&NAMES[..]).prop_map(str::to_owned)
+    }
+
+    fn origin() -> impl Strategy<Value = Origin> {
+        prop_oneof![Just(Origin::Unknown), Just(Origin::Root), name().prop_map(Origin::Snapshot)]
+    }
+
+    /// Any record a crash, an older build or a damaged file could leave: parents, the current state,
+    /// renames and restores may name anything, including loops and snapshots that are not on disk.
+    fn record() -> impl Strategy<Value = Record> {
+        let entry = (option::of(0_u64..10), origin(), option::of(name()))
+            .prop_map(|(taken, parent, renamed_from)| Entry { taken, parent, renamed_from });
+        (origin(), option::of(name()), btree_map(name(), entry, 0..=NAMES.len()))
+            .prop_map(|(current, restoring, snapshots)| Record { version: 1, current, restoring, snapshots })
+    }
+
+    fn disk() -> impl Strategy<Value = Vec<OnDisk>> {
+        let snapshot = (option::of(0_u64..10), any::<bool>());
+        (subsequence(&NAMES[..], 0..=NAMES.len()).prop_shuffle(), vec(snapshot, NAMES.len())).prop_map(
+            |(names, details)| {
+                names
+                    .into_iter()
+                    .zip(details)
+                    .map(|(name, (taken, memory))| OnDisk { name: name.to_owned(), taken, memory })
+                    .collect()
+            },
+        )
+    }
+
+    proptest! {
+        // Each shrinking step that loops costs the whole deadline, so shrinking is cut short.
+        #![proptest_config(proptest::test_runner::Config { max_shrink_time: 20_000, ..craft_testkit::prop::config(256) })]
+
+        #[test]
+        fn any_record_lists_each_snapshot_once_below_its_parent_and_reconciles_idempotently(
+            record in record(),
+            disk in disk(),
+        ) {
+            // A loop the reconcile misses would spin forever, so it runs against a deadline.
+            let (send, receive) = std::sync::mpsc::channel();
+            let names = disk.clone();
+            std::thread::spawn(move || {
+                let mut once = record;
+                once.reconcile(&names.iter().map(|d| d.name.as_str()).collect());
+                let mut twice = once.clone();
+                twice.reconcile(&names.iter().map(|d| d.name.as_str()).collect());
+                let tree = once.tree(&names, None);
+                let _ = send.send((once, twice, tree));
+            });
+            // Six snapshots take microseconds; a second means a loop.
+            let outcome = receive.recv_timeout(std::time::Duration::from_secs(1));
+            prop_assert!(outcome.is_ok(), "reconciling or building the tree did not finish: {:?}", outcome.err());
+            let (once, twice, tree) = outcome.unwrap();
+            prop_assert_eq!(&once, &twice);
+            let mut listed: Vec<&str> = tree.nodes.iter().map(|n| n.name.as_str()).collect();
+            let mut expected: Vec<&str> = disk.iter().map(|d| d.name.as_str()).collect();
+            listed.sort_unstable();
+            expected.sort_unstable();
+            prop_assert_eq!(listed, expected);
+            for (at, node) in tree.nodes.iter().enumerate() {
+                match &node.parent {
+                    None => prop_assert_eq!(node.depth, 0),
+                    Some(parent) => {
+                        let above = tree.nodes[..at].iter().rposition(|n| &n.name == parent);
+                        prop_assert!(above.is_some(), "{} is not listed below {}", node.name, parent);
+                        let above = above.unwrap();
+                        prop_assert_eq!(node.depth, tree.nodes[above].depth + 1);
+                        // Everything between the parent and this node belongs to the parent's subtree.
+                        prop_assert!(tree.nodes[above + 1..at].iter().all(|n| n.depth > tree.nodes[above].depth));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

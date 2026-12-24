@@ -21,6 +21,9 @@ boxcraft-mcp = { path = "crates/mcp" }
 boxcraft-ui-egui = { path = "crates/ui-egui" }
 
 craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["app"] }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
+craft-host = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["ui"] }
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
@@ -43,6 +46,8 @@ craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "a982bf
 craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd" }
+# Property tests only (dev-dependencies): a fixed seed, PROPTEST_CASES and no regression files.
+craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "a982bf798916cd96264b76322b7cc937878b04bd", features = ["prop"] }
 
 # Calendar dates and time zones (AGENTS.md rule 12). Crates that read the clock add "now" or "clock".
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
@@ -51,6 +56,7 @@ directories = "6"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
 egui = "0.37"
 kvm-ioctls = "0.25"
+proptest = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

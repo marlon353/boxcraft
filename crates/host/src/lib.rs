@@ -16,7 +16,9 @@ mod keys;
 mod live;
 mod macos;
 pub mod pointer;
-pub use console::{Console, Control, Frame, Notice};
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) use console::check_send_file;
+pub use console::{Console, Control, Frame, Notice, Paste, clipboard_text_limit, clipboard_text_too_large};
 pub use devices::{
     Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, SetupStep, devices,
     gpu_readiness,
@@ -254,8 +256,12 @@ pub fn memory() -> Memory {
     #[cfg(not(target_os = "linux"))]
     {
         use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-        let system =
-            System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+        // A system the library cannot open reports no figures, as when the OS reports none.
+        let Ok(system) =
+            System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()))
+        else {
+            return Memory::default();
+        };
         let mib = |bytes: u64| Some(bytes / (1024 * 1024)).filter(|&mib| mib > 0);
         Memory { total_mib: mib(system.total_memory()), available_mib: mib(system.available_memory()) }
     }
