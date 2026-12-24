@@ -566,6 +566,12 @@ impl Manager {
         if floppy.is_some() {
             self.floppy_drive(id)?;
         }
+        if floppy.is_some_and(|(_, writable)| writable) && self.is_disposable(id) {
+            return Err(
+                "A disposable session attaches floppy images read-only. Clear the writable option or shut the guest down first."
+                    .into(),
+            );
+        }
         // Another client may have added machines since this one loaded the library.
         let current = boxcraft_io::load(&self.path).map_err(|e| e.to_string())?;
         media::set_floppy(&self.path, id, floppy, |known| current.machines.iter().any(|m| m.id == known))

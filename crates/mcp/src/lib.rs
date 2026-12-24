@@ -284,7 +284,13 @@ impl LibraryTools {
                 let manager = open()?;
                 let id = id()?;
                 let machine = manager.get(id)?;
-                json!({"id":id, "state":manager.machine_state(id)?, "install":manager.install_state(id), "disk":machine.disk})
+                let state = manager.machine_state(id)?;
+                let mut status =
+                    json!({"id":id, "state":state, "install":manager.install_state(id), "disk":machine.disk});
+                if manager.is_disposable(id) {
+                    status["disposable"] = json!(true);
+                }
+                status
             }
             "list_snapshots" => {
                 let manager = open()?;
@@ -648,15 +654,31 @@ impl LibraryTools {
                     Value::Null => None,
                     _ => Some(file("installer", Access::Read)?),
                 };
+                let disposable = match &args["disposable"] {
+                    Value::Null => false,
+                    Value::Bool(flag) => *flag,
+                    _ => return Err("disposable must be a boolean".into()),
+                };
+                if disposable && installer.is_some() {
+                    return Err("disposable cannot be combined with installer".into());
+                }
                 let manager = open()?;
                 // A suspended machine does not boot: its saved memory is loaded, as the CLI reports it.
-                let boot = match (manager.is_suspended(id), &installer) {
-                    (true, _) => "saved state",
-                    (false, Some(_)) => "installer",
-                    (false, None) => "disk",
+                let boot = match (disposable, manager.is_suspended(id), &installer) {
+                    (true, ..) => "disposable",
+                    (false, true, _) => "saved state",
+                    (false, false, Some(_)) => "installer",
+                    (false, false, None) => "disk",
                 };
-                let session = manager.start(id, installer.as_deref(), &Default::default())?;
+                let session = if disposable {
+                    manager.start_disposable(id, &Default::default())?
+                } else {
+                    manager.start(id, installer.as_deref(), &Default::default())?
+                };
                 let mut result = json!({"id":id, "requested":"start", "boot":boot});
+                if disposable {
+                    result["disposable"] = json!(true);
+                }
                 if let Some(notice) = session.notice() {
                     result["notice"] = json!(notice);
                 }

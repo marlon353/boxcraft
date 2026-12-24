@@ -43,6 +43,10 @@ pub(super) enum Request {
         /// The engine of the disk this start creates first, for a machine that has none.
         engine: boxcraft_engine::EngineChoice,
     },
+    /// Start a QEMU disk guest against temporary overlays that are discarded when it stops.
+    StartDisposable {
+        devices: Passthrough,
+    },
     /// Start from disk as `boxcraft-cli start` does. The guest runs with no console in this window.
     StartBackground {
         devices: Passthrough,
@@ -146,6 +150,7 @@ impl Job {
             Request::Recover => "Checking the disk before recovery…",
             Request::Clone(_) => "Copying the virtual disk. Large disks may take a few minutes.",
             Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
+            Request::StartDisposable { .. } => "Starting a disposable session…",
             Request::StartBackground { .. } => "Starting the machine in the background…",
             Request::Install { .. } | Request::InstallWindows { .. } => "Preparing guided setup…",
             Request::InstallMacos { .. } => "Preparing the macOS install…",
@@ -166,7 +171,7 @@ impl Job {
             matches!(request, Request::Install { .. } | Request::InstallWindows { .. } | Request::InstallMacos { .. })
                 .then(|| Arc::new(AtomicBool::new(false)));
         let macos = matches!(request, Request::InstallMacos { .. });
-        let start = matches!(request, Request::Start { .. });
+        let start = matches!(request, Request::Start { .. } | Request::StartDisposable { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
         let stop = cancel.clone();
@@ -273,6 +278,7 @@ fn run(
             }
             manager.start_desktop(id, installer.as_deref(), &devices).map(Outcome::Console)
         }
+        Request::StartDisposable { devices } => manager.start_desktop_disposable(id, &devices).map(Outcome::Console),
         Request::Install { iso, account, online } => {
             let account = boxcraft_engine::guided::Account {
                 user: &account.user,

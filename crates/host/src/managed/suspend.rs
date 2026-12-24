@@ -268,6 +268,11 @@ impl Instance {
         if self.guided {
             return Err("Guided setup cannot be suspended to disk. Wait for it to finish.".into());
         }
+        if self.disposable {
+            return Err(
+                "A disposable session discards its changes when it stops, so it cannot be suspended to disk.".into()
+            );
+        }
         let launch = read::<Launch>(&self.dir, LAUNCH)?.filter(|launch| launch.token == self.token).ok_or(
             "This guest was started by a BoxCraft without suspend to disk. Shut it down and start it again to be able to suspend it.",
         )?;
@@ -439,7 +444,7 @@ fn a_session_without_its_own_launch_record_or_with_a_blocker_is_not_suspended() 
     let error = run.suspend().unwrap_err();
     assert!(error.contains("because its floppy disk was changed while it ran"), "{error}");
     assert!(!saved(dir.path()));
-    for refused in [Instance { live: true, ..run }, {
+    for refused in [Instance { live: true, ..run.clone() }, Instance { disposable: true, ..run }, {
         let guided: Instance =
             serde_json::from_value(json!({"id":id,"token":id,"guided":true,"optical":false})).unwrap();
         Instance { dir: dir.path().into(), ..guided }

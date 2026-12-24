@@ -368,6 +368,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             json!({
                 "id":id(),
                 "installer":read_path("Installer ISO to boot once with the writable disk attached"),
+                "disposable":{"type":"boolean","description":"Boot a QEMU disk guest against temporary disk, UEFI variable and TPM overlays that are discarded when the guest stops. Incompatible with installer, suspended and encrypted machines. Writable shared folders still write to the host"},
             }),
             &["id"],
         );

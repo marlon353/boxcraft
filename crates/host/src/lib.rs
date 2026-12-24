@@ -60,6 +60,12 @@ use std::env::consts::{ARCH, OS};
 pub struct Activity {
     pub state: String,
     pub cpus: usize,
+    /// Elapsed host CPU time of the guest's vCPU threads, in nanoseconds. Linux only, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcpu_time_ns: Option<u64>,
+    /// Compare samples within one QEMU session only. The session token is not public activity data.
+    #[serde(skip)]
+    pub vcpu_session: Option<boxcraft_model::MachineId>,
     pub memory_bytes: u64,
     /// What the balloon currently leaves the guest of `memory_bytes`. Absent in a session without a balloon.
     #[serde(skip_serializing_if = "Option::is_none")]
