@@ -134,7 +134,7 @@ impl Here {
                 Some(format!("On this computer this machine gets {given}, whatever is saved here."))
             }
             Self::Refused => Some(
-                "This computer cannot give a QEMU guest this yet, and the machine does not start from its disk while it is on."
+                "This computer cannot give the guest this setting, and the machine does not start from its disk while it is on."
                     .into(),
             ),
         }
@@ -153,6 +153,16 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
+        "config.sound_model" => {
+            if !c.sound {
+                return Here::Unused;
+            }
+            return if !(linux || cfg!(target_os = "macos")) || boxcraft_host::managed::ac97_supported(c).is_err() {
+                Here::Refused
+            } else {
+                Here::Used
+            };
+        }
         _ if linux => return Here::Used,
         _ => {}
     }
@@ -189,6 +199,9 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     #[cfg(qemu_host)]
     if runner != Runner::Native {
         return qemu_reads(machine, runner == Runner::Linux, key);
+    }
+    if key == "config.sound_model" && runner == Runner::Native {
+        return if machine.config.wants_ac97() { Here::Refused } else { Here::Unused };
     }
     // A macOS guest on Apple Virtualization attaches a playback-only VirtIO sound device when sound is on.
     if key == "config.sound"
@@ -533,7 +546,15 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "config.sound",
             "Sound",
             on(c.sound),
-            "Plays the guest's sound on this computer. The guest never gets a microphone.",
+            "Plays the guest's sound on this computer. No host microphone is connected.",
+            Sound,
+            true,
+        ),
+        row(
+            "config.sound_model",
+            "Sound model",
+            c.sound_model.label().into(),
+            "Default keeps the engine's usual sound card. AC97 is an optional legacy card for x86 or x86-64 QEMU disk guests. Used only while Sound is on.",
             Sound,
             true,
         ),
@@ -731,7 +752,7 @@ mod tests {
         let full = machine(json!({
             "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
             "firmware": "uefi", "architecture": "x86_64", "secure_boot": "capable", "auto_snapshots": 3,
-            "processor": {"sockets": 2, "nested": true, "model": "baseline"}, "sound": true, "balloon": true,
+            "processor": {"sockets": 2, "nested": true, "model": "baseline"}, "sound": true, "sound_model": "ac97", "balloon": true,
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
             "notes": "n", "group": "g", "favorite": true, "autostart": true, "clock": "local",
             "keep_running_on_close": true, "network_card": "pcnet", "guest_agent": false, "network": "nat",
