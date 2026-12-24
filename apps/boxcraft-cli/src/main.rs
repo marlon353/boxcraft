@@ -147,6 +147,10 @@ enum Command {
         /// Guest architecture: use aarch64 for an Arm platform, or choose x86 or x86_64 for x86.
         #[arg(long)]
         architecture: Architecture,
+        /// Accept fresh QEMU UEFI variables for every imported disk checkpoint; boot repair or a
+        /// recovery key may be needed because source boot entries, keys and TPM state are not kept.
+        #[arg(long)]
+        fresh_snapshot_firmware: bool,
         /// Confirm the source VM is shut down and its settings and disk are trusted.
         #[arg(long, required = true)]
         trust_source: bool,
@@ -1164,9 +1168,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             imported(&manager, id, false)?
         }
 
-        Command::ImportVirtualbox { path, name, architecture, trust_source: true } => {
+        Command::ImportVirtualbox { path, name, architecture, fresh_snapshot_firmware, trust_source: true } => {
             let mut manager = open()?;
-            let id = manager.import_virtualbox(&path, name, architecture)?;
+            let id =
+                manager.import_virtualbox_with_fresh_firmware(&path, name, architecture, fresh_snapshot_firmware)?;
             json!({ "id": id, "machine": manager.get(id)? })
         }
         Command::ImportVirtualbox { trust_source: false, .. } => {

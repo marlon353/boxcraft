@@ -24,6 +24,8 @@ struct Form {
     /// The guest label of a standalone disk, which records none. Empty leaves the engine's own.
     guest: String,
     trusted: bool,
+    needs_fresh_snapshot_firmware: bool,
+    fresh_snapshot_firmware: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -32,12 +34,19 @@ struct Request {
     architecture: Architecture,
     firmware: Firmware,
     guest: Option<String>,
+    fresh_snapshot_firmware: bool,
 }
 
 impl Form {
     /// A machine file brings its firmware. A disk records none, so it starts unchosen.
     fn new(found: &Existing) -> Self {
-        Self { name: found.name.clone(), architecture: found.architecture, firmware: found.firmware, ..Self::default() }
+        Self {
+            name: found.name.clone(),
+            architecture: found.architecture,
+            firmware: found.firmware,
+            needs_fresh_snapshot_firmware: found.fresh_snapshot_firmware_required,
+            ..Self::default()
+        }
     }
 
     /// What Import would ask of the engine. None until every choice the source cannot answer is made
@@ -48,12 +57,18 @@ impl Form {
         let label = |text: &str| text.chars().count() <= 80 && !text.chars().any(char::is_control);
         let named = !name.is_empty() && label(name);
         let guest = self.guest.trim();
-        (enabled && self.trusted && named && label(guest)).then(|| Request {
-            name: name.to_owned(),
-            architecture,
-            firmware,
-            guest: (!guest.is_empty()).then(|| guest.to_owned()),
-        })
+        (enabled
+            && self.trusted
+            && named
+            && label(guest)
+            && (!self.needs_fresh_snapshot_firmware || self.fresh_snapshot_firmware))
+            .then(|| Request {
+                name: name.to_owned(),
+                architecture,
+                firmware,
+                guest: (!guest.is_empty()).then(|| guest.to_owned()),
+                fresh_snapshot_firmware: self.fresh_snapshot_firmware,
+            })
     }
 }
 
@@ -138,6 +153,13 @@ impl Review {
                 Text::new(activity::bytes(*bytes)).show(ui);
             });
         }
+        if !self.found.snapshot_names.is_empty() {
+            caption(ui, "Disk snapshots to preserve");
+            for name in &self.found.snapshot_names {
+                Text::new(name.clone()).show(ui);
+            }
+            Text::new("Snapshot disk contents and branch relationships are kept. Saved RAM and past hardware settings are not imported.").show(ui);
+        }
         ui.add_space(8.);
         section(ui, "What an import does");
         Text::new(if self.found.kind == ExistingKind::VirtualBox {
@@ -208,6 +230,12 @@ impl Review {
             }
             ui.add_space(6.);
         }
+        if self.form.needs_fresh_snapshot_firmware {
+            Text::new("UEFI boot entries, enrolled firmware keys and TPM state are not imported. Every imported snapshot will start with fresh QEMU firmware variables. You may need to repair the boot loader or provide a recovery key.").show(ui);
+            Checkbox::new(Bind::bound(&mut self.form.fresh_snapshot_firmware))
+                .label("Import disk checkpoints with fresh firmware variables")
+                .show(ui);
+        }
         Checkbox::new(Bind::bound(&mut self.form.trusted))
             .label(if machine {
                 "The source machine is shut down, and I trust its settings and disk"
@@ -251,6 +279,14 @@ impl Review {
         self.error.clear();
         std::thread::spawn(move || {
             let result = Manager::open(Some(library)).map_err(|error| error.to_string()).and_then(|mut manager| {
+                if request.fresh_snapshot_firmware {
+                    return manager.import_virtualbox_with_fresh_firmware(
+                        &path,
+                        Some(request.name),
+                        request.architecture,
+                        true,
+                    );
+                }
                 manager.import_existing(
                     &path,
                     Some(request.name),
@@ -324,6 +360,8 @@ mod tests {
             name: "Legacy VM".into(),
             disk_bytes: 1 << 30,
             data_disk_bytes: Vec::new(),
+            snapshot_names: Vec::new(),
+            fresh_snapshot_firmware_required: false,
             architecture: None,
             guest: None,
             firmware,
@@ -351,6 +389,16 @@ mod tests {
         let mut arm = Form::new(&arm);
         arm.trusted = true;
         assert_eq!(arm.request(true).unwrap().architecture, Architecture::Aarch64);
+
+        let mut snapshot = found(ExistingKind::VirtualBox, Some(Firmware::Uefi));
+        snapshot.snapshot_names.push("Root".into());
+        snapshot.fresh_snapshot_firmware_required = true;
+        let mut form = Form::new(&snapshot);
+        form.architecture = Some(Architecture::X86_64);
+        form.trusted = true;
+        assert!(form.request(true).is_none());
+        form.fresh_snapshot_firmware = true;
+        assert!(form.request(true).unwrap().fresh_snapshot_firmware);
 
         // A disk records no firmware, and none is guessed for it.
         let mut disk = Form::new(&found(ExistingKind::Disk, None));

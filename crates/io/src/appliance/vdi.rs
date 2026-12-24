@@ -2,6 +2,7 @@
 //! Oracle VirtualBox's VDICore.h. No path, parent lookup or guest execution.
 use super::Error;
 use super::raw::MAX_DISK;
+use boxcraft_model::MachineId;
 use std::io::{self, Read, Seek, SeekFrom};
 
 const HEADER: usize = 456;
@@ -18,10 +19,25 @@ pub(crate) struct Decoder<R> {
     start: u64,
     capacity: u64,
     position: u64,
+    id: MachineId,
+    modification: [u8; 16],
+    parent: Option<Box<Self>>,
 }
 
 impl<R: Read + Seek> Decoder<R> {
-    pub(crate) fn open(mut file: R, length: u64) -> Result<Self, Error> {
+    pub(crate) fn open(file: R, length: u64) -> Result<Self, Error> {
+        Self::layer(file, length, None)
+    }
+
+    pub(crate) fn open_chain(file: R, length: u64, id: MachineId, parent: Option<Self>) -> Result<Self, Error> {
+        let decoder = Self::layer(file, length, parent.map(Box::new))?;
+        if decoder.id != id || decoder.modification == [0; 16] {
+            return Err(Error::Appliance("VDI UUID or modification UUID does not match the media registry"));
+        }
+        Ok(decoder)
+    }
+
+    fn layer(mut file: R, length: u64, parent: Option<Box<Self>>) -> Result<Self, Error> {
         let mut h = [0; HEADER];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut h)?;
@@ -30,12 +46,20 @@ impl<R: Read + Seek> Decoder<R> {
         if n(64) != 0xbeda_107f || n(68) != 0x0001_0001 || w(72) < (HEADER - 72) as u64 {
             return Err(BAD);
         }
-        let fixed = match n(76) {
-            1 => false,
-            2 => true,
+        let fixed = match (n(76), parent.as_ref()) {
+            (1, None) => false,
+            (2, None) => true,
+            (4, Some(parent)) => {
+                if MachineId::from_bytes_le(h[424..440].try_into().unwrap()) != parent.id
+                    || h[440..456] != parent.modification
+                {
+                    return Err(Error::Appliance("VDI parent UUID or modification UUID does not match"));
+                }
+                false
+            }
             _ => return Err(LINKED),
         };
-        if h[424..456].iter().any(|&v| v != 0) {
+        if parent.is_none() && h[424..456].iter().any(|&v| v != 0) {
             return Err(LINKED);
         }
         let (table, start, block, count, allocated) = (w(340), w(344), w(376), w(384), w(388));
@@ -58,6 +82,9 @@ impl<R: Read + Seek> Decoder<R> {
         {
             return Err(BAD);
         }
+        if parent.as_ref().is_some_and(|p| p.block != block || p.capacity != capacity) {
+            return Err(Error::Appliance("VDI differencing disk geometry does not match its parent"));
+        }
         let mut map = Vec::with_capacity(count as usize);
         let mut used = vec![false; allocated as usize];
         file.seek(SeekFrom::Start(table))?;
@@ -78,7 +105,21 @@ impl<R: Read + Seek> Decoder<R> {
         if used.contains(&false) {
             return Err(BAD);
         }
-        Ok(Self { file, map, block, start, capacity, position: 0 })
+        Ok(Self {
+            file,
+            map,
+            block,
+            start,
+            capacity,
+            position: 0,
+            id: MachineId::from_bytes_le(h[392..408].try_into().unwrap()),
+            modification: h[408..424].try_into().unwrap(),
+            parent,
+        })
+    }
+
+    pub(crate) fn map_bytes(&self) -> usize {
+        self.map.len() * 4 + self.parent.as_ref().map_or(0, |p| p.map_bytes())
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
@@ -94,7 +135,14 @@ impl<R: Read + Seek> Read for Decoder<R> {
             return Ok(0);
         }
         let index = self.map[(self.position / self.block) as usize];
-        if matches!(index, FREE | ZERO) {
+        if index == FREE {
+            if let Some(parent) = &mut self.parent {
+                parent.position = self.position;
+                parent.read_exact(&mut dst[..count])?;
+            } else {
+                dst[..count].fill(0);
+            }
+        } else if index == ZERO {
             dst[..count].fill(0);
         } else {
             self.file.seek(SeekFrom::Start(self.start + u64::from(index) * self.block + offset))?;
@@ -249,6 +297,30 @@ mod tests {
             }
             prop_assert_eq!(contents, expected);
         }
+    }
+
+    #[test]
+    fn differencing_layers_distinguish_parent_blocks_and_explicit_zero() {
+        let root = MachineId::new_v4();
+        let child = MachineId::new_v4();
+        let revision = MachineId::new_v4();
+        let mut base = fixture(1, [0, 1, 2], 3);
+        base[392..408].copy_from_slice(&root.to_bytes_le());
+        base[408..424].copy_from_slice(&revision.to_bytes_le());
+        let mut difference = fixture(4, [FREE, ZERO, 0], 1);
+        difference[392..408].copy_from_slice(&child.to_bytes_le());
+        difference[408..424].copy_from_slice(&MachineId::new_v4().to_bytes_le());
+        difference[424..440].copy_from_slice(&root.to_bytes_le());
+        difference[440..456].copy_from_slice(&revision.to_bytes_le());
+        let parent = || Decoder::open_chain(Cursor::new(&base), base.len() as u64, root, None).unwrap();
+        let mut decoder =
+            Decoder::open_chain(Cursor::new(&difference), difference.len() as u64, child, Some(parent())).unwrap();
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        assert_eq!(out, [1, 0, 1].into_iter().flat_map(|v| [v; 512]).collect::<Vec<_>>());
+        difference[440] ^= 1;
+        assert!(Decoder::open_chain(Cursor::new(&difference), difference.len() as u64, child, Some(parent())).is_err());
+        assert!(Decoder::open(Cursor::new(&difference), difference.len() as u64).is_err());
     }
 
     #[test]
