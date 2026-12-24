@@ -622,7 +622,8 @@ impl Editor {
     /// Take what a macOS restore image needs, keeping what the user changed, as [`Self::suggest`] does.
     fn suggest_macos(&mut self, plan: crate::macos::MacosPlan) {
         let old = self.suggested.clone();
-        let next = boxcraft_engine::suggest_macos(&plan.image, old.clone());
+        let base = Definition { network: self.network, ..old.clone() };
+        let next = boxcraft_engine::suggest_macos(&plan.image, base);
         if self.name.is_empty() || self.name == old.name {
             self.name.clone_from(&next.name);
         }
@@ -2319,6 +2320,28 @@ mod tests {
             boot: None,
             architecture: None,
             guidance: "",
+        }
+    }
+
+    #[test]
+    fn choosing_a_macos_image_keeps_the_explicit_network_choice() {
+        for (preferred, selected) in [(Network::Nat, Network::Disconnected), (Network::Disconnected, Network::Nat)] {
+            let mut editor =
+                Editor::new(None, Definition { name: "Test Mac".into(), network: preferred, ..Default::default() });
+            editor.network = selected;
+            editor.suggest_macos(crate::macos::MacosPlan {
+                image: boxcraft_engine::RestoreImage {
+                    url: String::new(),
+                    version: "Test".into(),
+                    build: "Synthetic".into(),
+                    supported: true,
+                    cpus: 2,
+                    memory: 4 << 30,
+                },
+                size: None,
+                ipsw: None,
+            });
+            assert_eq!(editor.definition().unwrap().network, selected);
         }
     }
 
