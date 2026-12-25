@@ -51,6 +51,7 @@ pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
         Invalid::NetworkDelay => "config.network_delay_ms",
         Invalid::Bridge => "config.bridge",
         Invalid::SecureBoot => "config.secure_boot",
+        Invalid::WatchdogArchitecture | Invalid::WatchdogReset => "config.watchdog",
         Invalid::Monitors(_) => "config.monitors",
         Invalid::Display(_) => "config.display",
         Invalid::RenderNode => "config.render_node",
