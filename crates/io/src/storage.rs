@@ -3875,6 +3875,42 @@ mod tests {
         assert_eq!(shape(), "B<- C<- Auto 2026-12-21 08.31.55<C Manual<? current<Auto 2026-12-21 08.31.55");
     }
 
+    #[cfg(qcow_store)]
+    #[test]
+    fn rotating_an_automatic_snapshot_at_the_cap_keeps_the_tree() {
+        use super::{MAX_SNAPSHOTS, SnapshotAction, allocate, lease};
+
+        if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+            eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, after, id) = fixture(&path);
+        allocate(&path, &before, &after, id).unwrap();
+        let open = || lease(&path, &after.machines[0]).unwrap();
+        const OLD: &str = "Auto 2026-12-20 08.31.55";
+        const NEW: &str = "Auto 2026-12-21 08.31.55";
+        for index in 0..MAX_SNAPSHOTS - 1 {
+            open().snapshot(&format!("Manual {index:03}"), SnapshotAction::Create).unwrap();
+        }
+        open().describe_snapshot("Manual 010", "Keep these notes").unwrap();
+        open().auto_snapshot(OLD, 1).unwrap();
+        assert_eq!(open().snapshot_tree().unwrap().nodes.len(), MAX_SNAPSHOTS);
+        assert_eq!(open().auto_snapshot(NEW, 1).unwrap(), [OLD]);
+
+        let tree = open().snapshot_tree().unwrap();
+        assert_eq!(tree.nodes.len(), MAX_SNAPSHOTS);
+        assert!(tree.note.is_none());
+        assert!(tree.node(OLD).is_none());
+        let manual = tree.node("Manual 010").unwrap();
+        assert_eq!(manual.description, "Keep these notes");
+        assert_eq!(manual.parent.as_deref(), Some("Manual 009"));
+        let last_manual = format!("Manual {:03}", MAX_SNAPSHOTS - 2);
+        assert_eq!(tree.node(NEW).unwrap().parent.as_deref(), Some(last_manual.as_str()));
+        assert_eq!(tree.current.parent.as_deref(), Some(NEW));
+    }
+
     /// A UEFI disk's snapshots keep its variables file, over the real qemu-img and this computer's
     /// UEFI firmware: a restore brings back the variables of the snapshot's moment, after a rename too.
     #[cfg(qcow_store)]
