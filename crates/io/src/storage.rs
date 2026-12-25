@@ -686,6 +686,8 @@ mod platform {
     pub(super) const IMAGE: &str = "disk.qcow2";
     pub(super) const SPEC: &str = "spec.json";
     pub(super) const PENDING_CLONE: &str = "clone.pending.json";
+    // A pending clone holds a complete machine, including up to 2,000 Unicode notes characters.
+    pub(super) const MAX_PENDING_CLONE_BYTES: u64 = 64 * 1024;
     pub(super) const VARS: &str = "vars.fd";
     /// The variables file a Secure Boot change replaced, named for the setting it belongs to.
     /// One at most is kept, until the next successful start.
@@ -2156,11 +2158,12 @@ mod platform {
         let dir = directory(path, id)?;
         let marker = dir.join(PENDING_CLONE);
         let read = || -> Result<(Machine, bool), Error> {
-            let file = private_file(&marker)?;
-            if file.metadata()?.len() > 4096 {
+            let mut bytes = Vec::new();
+            private_file(&marker)?.take(MAX_PENDING_CLONE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_PENDING_CLONE_BYTES {
                 return Err(Error::Disk("Oversized clone metadata".into()));
             }
-            Ok(serde_json::from_reader::<_, PendingMarker>(file)?.into_parts())
+            Ok(serde_json::from_slice::<PendingMarker>(&bytes)?.into_parts())
         };
         let (machine, allow_unknown_parents) = read()?;
         if machine.id != id || machine.disk.is_none() || !machine.forwards.is_empty() || !machine.shares.is_empty() {
@@ -4202,6 +4205,44 @@ mod tests {
         }
         assert!(validate_name("Before update 2.0-final_2").is_ok());
         assert!(validate_name(&"a".repeat(64)).is_ok());
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn pending_clone_recovers_long_notes_in_both_marker_formats() {
+        use super::{allocate, directory, os, pending_clone, platform::MAX_PENDING_CLONE_BYTES};
+        use std::io::Write;
+
+        if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+            eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, mut after, id) = fixture(&path);
+        after.machines[0].config.notes = "機".repeat(2000);
+        allocate(&path, &before, &after, id).unwrap();
+        let marker = directory(&path, id).unwrap().join("clone.pending.json");
+        let machine = &after.machines[0];
+        for payload in [
+            serde_json::to_vec(machine).unwrap(),
+            serde_json::to_vec(&serde_json::json!({ "machine": machine, "allow_unknown_parents": true })).unwrap(),
+        ] {
+            assert!(payload.len() > 4096);
+            os::create_new(&marker).unwrap().write_all(&payload).unwrap();
+            let (recovered, lease) = pending_clone(&path, id).unwrap();
+            assert_eq!(&recovered, machine);
+            drop(lease);
+            std::fs::remove_file(&marker).unwrap();
+        }
+
+        // A file over the limit is refused even when its JSON would otherwise be valid.
+        let mut over_limit = serde_json::to_vec(machine).unwrap();
+        over_limit.resize(MAX_PENDING_CLONE_BYTES as usize + 1, b' ');
+        os::create_new(&marker).unwrap().write_all(&over_limit).unwrap();
+        assert!(
+            matches!(pending_clone(&path, id), Err(super::Error::Disk(reason)) if reason == "Oversized clone metadata")
+        );
     }
 
     #[cfg(qcow_store)]
