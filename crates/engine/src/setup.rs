@@ -1,6 +1,7 @@
 //! Hints only. Never use a media label as a path, a command or permission to boot.
 use crate::{Definition, Error, Firmware};
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::path::Path;
 
 #[derive(Debug, Serialize)]
@@ -11,6 +12,32 @@ pub struct SetupPlan {
     pub boot: Option<crate::guided::BootModes>,
     pub architecture: Option<&'static str>,
     pub guidance: &'static str,
+}
+
+/// Report an installer plan with guided setup hints for CLI and MCP callers. A size match is
+/// only a hint; this does not prepare media, create a machine, or change the caller's defaults.
+#[must_use]
+pub fn installer_plan_report(iso: &Path, plan: SetupPlan) -> Value {
+    use crate::{catalog::IMAGES, guided::recipe_for};
+    let recipe = (plan.config.guest != "Windows 11").then(|| recipe_for(iso)).flatten();
+    let refusal = recipe.and_then(|recipe| recipe.host_refusal());
+    let mut result = json!(plan);
+    result["guided_recipe"] = json!(recipe.is_some());
+    result["guided_here"] = json!(recipe.is_some() && refusal.is_none());
+    if let Some(reason) = refusal {
+        result["guidance"] = json!(format!("{reason} Use manual install for this image on this computer."));
+    } else if recipe.is_some() {
+        result["guidance"] = json!(format!(
+            "{} Image size matches a guided setup recipe for this computer. Install still checks the full digest before creating a disk.",
+            plan.guidance
+        ));
+    } else if plan.config.guest != "Windows 11"
+        && iso.metadata().is_ok_and(|info| IMAGES.iter().any(|image| image.iso_size == info.len()))
+    {
+        result["guidance"] =
+            json!(format!("{} No guided setup recipe matches this image size. Use manual install.", plan.guidance));
+    }
+    result
 }
 
 fn profile(hint: &str) -> Option<(&'static str, u16, u32, u32)> {

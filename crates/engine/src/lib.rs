@@ -88,7 +88,7 @@ impl DriverDisc {
         }
     }
 }
-pub use setup::{SetupPlan, plan_install, plan_install_with};
+pub use setup::{SetupPlan, installer_plan_report, plan_install, plan_install_with};
 use std::path::{Path, PathBuf};
 pub use storage::{
     DiskRemoval, EngineChoice, EngineOffer, KeptDisk, RestoredDisk, disk_engines, keep_hyperv_disks, name_taken,
