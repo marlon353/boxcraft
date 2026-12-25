@@ -424,6 +424,37 @@ fn firmware_boot_menu_can_be_saved_and_reset_without_baking_in_the_default() {
     assert!(json(&["edit", id, "--boot-menu", "default"])["config"].get("boot_menu").is_none());
 }
 
+#[test]
+fn optical_first_can_be_saved_and_reset_to_an_omitted_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.json");
+    let json = |args: &[&str]| -> Value {
+        let output = boxcraft().arg("--library").arg(&path).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let saved = json(&[
+        "create",
+        "Optical first test",
+        "--memory-mib",
+        "512",
+        "--architecture",
+        "x86-64",
+        "--boot-order",
+        "optical",
+    ]);
+    let id = saved["id"].as_str().unwrap();
+    assert_eq!(saved["config"]["boot_order"], "optical");
+    assert!(
+        json(&["config", id, "--explain"])["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["setting"] == "config.boot_order" && row["value"] == "Optical first")
+    );
+    assert!(json(&["edit", id, "--boot-order", "default"])["config"].get("boot_order").is_none());
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn an_edit_refused_for_secure_boot_saves_none_of_its_other_changes() {
