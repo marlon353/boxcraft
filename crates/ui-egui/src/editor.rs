@@ -1,8 +1,8 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
-    Architecture, BootMenu, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController, DisplayAdapter, Firmware,
-    GuestReset, Machine, MachineId, Network, NetworkCard, Place, Processor, SecureBoot, Serial, Setting, SetupPlan,
-    Status, agent_by_default, describe, live_compatibility,
+    Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, DataDisk, Definition, DiskController,
+    DisplayAdapter, Firmware, GuestReset, Machine, MachineId, Network, NetworkCard, Place, Processor, SecureBoot,
+    Serial, Setting, SetupPlan, Status, agent_by_default, describe, live_compatibility,
 };
 use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
@@ -351,6 +351,7 @@ pub struct Editor {
     guest_reset: GuestReset,
     watchdog: bool,
     boot_menu: BootMenu,
+    boot_order: BootOrder,
     network_card: NetworkCard,
     disk_controller: DiskController,
     /// None follows the guest label, as the saved definition does.
@@ -484,6 +485,7 @@ impl Editor {
             guest_reset: config.guest_reset,
             watchdog: config.watchdog,
             boot_menu: config.boot_menu,
+            boot_order: config.boot_order,
         }
     }
 
@@ -550,6 +552,7 @@ impl Editor {
         self.guest_reset = config.guest_reset;
         self.watchdog = config.watchdog;
         self.boot_menu = config.boot_menu;
+        self.boot_order = config.boot_order;
         self.network_card = config.network_card;
         self.disk_controller = config.disk_controller;
         self.guest_agent = config.guest_agent;
@@ -713,6 +716,7 @@ impl Editor {
             guest_reset: self.guest_reset,
             watchdog: self.watchdog,
             boot_menu: self.boot_menu,
+            boot_order: self.boot_order,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
             // A choice that matches the label's default is not saved, so it follows a later change of label.
@@ -1118,6 +1122,8 @@ impl Editor {
                 if self.runs_on_qemu && self.architecture.resolved() != Architecture::Aarch64 {
                     choices(ui, "Firmware boot menu", &mut self.boot_menu, BootMenu::ALL, BootMenu::label);
                     caption(ui, "Default keeps the menu available. This does not change the boot device order.");
+                    choices(ui, "Boot order", &mut self.boot_order, BootOrder::ALL, BootOrder::label);
+                    caption(ui, "Optical first tries the attached ISO before the system disk. With no ISO, the disk starts as usual. Floppy and installer starts are unchanged.");
                 }
             });
         }
