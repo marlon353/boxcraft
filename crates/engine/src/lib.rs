@@ -16,6 +16,8 @@ pub use guest_tools::{
     DEFAULT_DRIVER_CHECKPOINT_NOTE, DRIVER_CHECKPOINT_POLICY, DriverCheckpoint, DriverRollbackGuidance, GuestTools,
     NetworkDriver, PACKAGES as GUEST_PACKAGES, SCOPE as GUEST_TOOLS_SCOPE, guest_tools, network_driver,
 };
+mod activity_history;
+pub use activity_history::{DiskHistory, DiskRate};
 mod autosnap;
 pub mod credits;
 mod describe;
