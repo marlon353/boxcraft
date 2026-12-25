@@ -3307,7 +3307,11 @@ fn format_send_dir_result(
     result: Result<boxcraft_engine::DirectoryTransfer, String>,
 ) -> String {
     match result {
-        Ok(summary) => format!("Sent folder {name} ({}) to {guest_path}.", format_dir_counts(&summary)),
+        Ok(mut summary) => {
+            // The host counts the destination itself. The status line calls only its children subfolders.
+            summary.directories = summary.directories.saturating_sub(1);
+            format!("Sent folder {name} ({}) to {guest_path}.", format_dir_counts(&summary))
+        }
         Err(err) => err,
     }
 }
@@ -3492,7 +3496,7 @@ fn desktop_file_transfer_helpers_validate_drops_paths_progress_and_cancellation(
         format_send_dir_result(
             "proj",
             "/tmp/proj",
-            Ok(boxcraft_engine::DirectoryTransfer { files: 1, directories: 0, bytes: 512 })
+            Ok(boxcraft_engine::DirectoryTransfer { files: 1, directories: 1, bytes: 512 })
         ),
         "Sent folder proj (1 file, 512 B) to /tmp/proj."
     );
@@ -3500,7 +3504,7 @@ fn desktop_file_transfer_helpers_validate_drops_paths_progress_and_cancellation(
         format_send_dir_result(
             "proj",
             "/tmp/proj",
-            Ok(boxcraft_engine::DirectoryTransfer { files: 3, directories: 1, bytes: 4096 })
+            Ok(boxcraft_engine::DirectoryTransfer { files: 3, directories: 2, bytes: 4096 })
         ),
         "Sent folder proj (3 files, 1 subfolder, 4.0 KiB) to /tmp/proj."
     );
@@ -3508,7 +3512,7 @@ fn desktop_file_transfer_helpers_validate_drops_paths_progress_and_cancellation(
         format_send_dir_result(
             "proj",
             "/tmp/proj",
-            Ok(boxcraft_engine::DirectoryTransfer { files: 2, directories: 2, bytes: 2048 })
+            Ok(boxcraft_engine::DirectoryTransfer { files: 2, directories: 3, bytes: 2048 })
         ),
         "Sent folder proj (2 files, 2 subfolders, 2.0 KiB) to /tmp/proj."
     );
