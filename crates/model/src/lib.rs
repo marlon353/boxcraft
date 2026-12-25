@@ -447,6 +447,9 @@ pub struct Definition {
     /// What a QEMU disk guest does when it requests a reboot. Omitted for the default restart.
     #[serde(default, skip_serializing_if = "is_default")]
     pub guest_reset: GuestReset,
+    /// Give an x86 QEMU disk guest a hardware watchdog. Absent while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watchdog: bool,
     /// Firmware menu on QEMU PC disk boots. Default leaves the current start behavior alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub boot_menu: BootMenu,
@@ -528,6 +531,7 @@ impl Default for Definition {
             clock: Clock::default(),
             keep_running_on_close: false,
             guest_reset: GuestReset::Restart,
+            watchdog: false,
             boot_menu: BootMenu::Default,
             network_card: NetworkCard::default(),
             disk_controller: DiskController::default(),
@@ -579,6 +583,10 @@ pub enum Invalid {
         "Secure Boot needs UEFI firmware and a 64-bit machine on a disk controller other than IDE. Choose UEFI, or turn Secure Boot off."
     )]
     SecureBoot,
+    #[error("The guest watchdog needs an x86 QEMU disk guest. Turn off the watchdog for an Arm64 guest.")]
+    WatchdogArchitecture,
+    #[error("The guest watchdog needs On guest reset set to Restart. Choose Restart or turn off the watchdog.")]
+    WatchdogReset,
     #[error("{0}")]
     Monitors(&'static str),
     #[error("{0}")]
@@ -666,6 +674,12 @@ impl Definition {
         {
             return Err(Invalid::SecureBoot);
         }
+        if self.watchdog && self.architecture == Architecture::Aarch64 {
+            return Err(Invalid::WatchdogArchitecture);
+        }
+        if self.watchdog && self.guest_reset != GuestReset::Restart {
+            return Err(Invalid::WatchdogReset);
+        }
         if self.display.is_3d() && self.guest.to_lowercase().contains("windows") {
             return Err(Invalid::Display(
                 "Windows has no 3D driver for VirtIO graphics, so a Windows guest gets no 3D display. Choose VirtIO or Automatic under Display.",
@@ -729,6 +743,9 @@ pub struct SnapshotHardware {
     pub clock: Clock,
     #[serde(default, skip_serializing_if = "is_default")]
     pub guest_reset: GuestReset,
+    /// Give an x86 QEMU disk guest a hardware watchdog. Absent while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watchdog: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub boot_menu: BootMenu,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -739,6 +756,21 @@ pub struct SnapshotHardware {
     pub guest_agent: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rng: bool,
+}
+
+#[test]
+fn offline_snapshot_restores_the_guest_watchdog_without_changing_older_records() {
+    let default = Definition::default();
+    let old = serde_json::to_value(SnapshotHardware::from_definition(&default)).unwrap();
+    assert!(old.get("watchdog").is_none());
+    let on = Definition { watchdog: true, ..default.clone() };
+    let saved = SnapshotHardware::from_definition(&on);
+    let mut restored = default;
+    saved.apply_to(&mut restored);
+    assert!(restored.watchdog);
+    let old: SnapshotHardware = serde_json::from_value(old).unwrap();
+    old.apply_to(&mut restored);
+    assert!(!restored.watchdog);
 }
 
 impl SnapshotHardware {
@@ -757,6 +789,7 @@ impl SnapshotHardware {
             network_delay_ms: config.network_delay_ms,
             clock: config.clock,
             guest_reset: config.guest_reset,
+            watchdog: config.watchdog,
             boot_menu: config.boot_menu,
             network_card: config.network_card,
             disk_controller: config.disk_controller,
@@ -779,6 +812,7 @@ impl SnapshotHardware {
         config.network_delay_ms = self.network_delay_ms;
         config.clock = self.clock;
         config.guest_reset = self.guest_reset;
+        config.watchdog = self.watchdog;
         config.boot_menu = self.boot_menu;
         config.network_card = self.network_card;
         config.disk_controller = self.disk_controller;
