@@ -871,6 +871,10 @@ struct Options {
     /// On a QEMU disk guest reset: restart (default) or power-off. Does not change installer restarts.
     #[arg(long)]
     guest_reset: Option<boxcraft_engine::GuestReset>,
+    /// true or false. Add a hardware watchdog to ordinary x86 QEMU disk boots (default false).
+    /// Requires Restart on guest reset and a watchdog driver and service inside the guest.
+    #[arg(long)]
+    watchdog: Option<bool>,
     /// Firmware boot menu on QEMU PC disk boots: default, show or hide. The boot order stays the same.
     #[arg(long)]
     boot_menu: Option<boxcraft_engine::BootMenu>,
@@ -988,6 +992,7 @@ impl Options {
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
             guest_reset: self.guest_reset.unwrap_or(current.guest_reset),
+            watchdog: self.watchdog.unwrap_or(current.watchdog),
             boot_menu: self.boot_menu.unwrap_or(current.boot_menu),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
