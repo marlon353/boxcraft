@@ -215,7 +215,7 @@ pub fn copy_disk(_: &Path, _: &Library, _: &Library, _: MachineId, _: &DiskLease
     unsupported()
 }
 
-pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction) -> Result<(), Error> {
+pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction, _: Option<&str>) -> Result<(), Error> {
     super::validate_name(name)?;
     unsupported()
 }

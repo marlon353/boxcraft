@@ -325,7 +325,12 @@ pub fn copy_disk(
     result
 }
 
-pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) -> Result<(), Error> {
+pub(super) fn snapshot(
+    lease: &DiskLease,
+    name: &str,
+    action: SnapshotAction,
+    description: Option<&str>,
+) -> Result<(), Error> {
     super::validate_name(name)?;
     let file = snapshot_file(&lease.dir, name);
     let stage = lease.dir.join(STAGE);
@@ -341,7 +346,7 @@ pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) ->
         }
         SnapshotAction::Create => {
             copy_verified(&lease.image, &stage)?;
-            let change = Change { create: Some(name), ..Default::default() };
+            let change = Change { create: Some(name), create_description: description, ..Default::default() };
             recorded(lease, &change, || publish(&stage, &file))
         }
         _ if !lease.snapshots.iter().any(|n| n == name) => Err(disk_error("Snapshot not found")),
@@ -360,7 +365,7 @@ pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) ->
 /// Make one rename or removal that changes the snapshots, with the snapshot tree's record written
 /// around it as `tree` explains. A failed step has left the files as they were.
 fn recorded(lease: &DiskLease, change: &Change, step: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
-    let plan = tree::before(&lease.dir, &lease.snapshots, change);
+    let plan = tree::prepare_offline(&lease.dir, &lease.snapshots, change)?;
     if let Err(error) = step() {
         tree::failed(&lease.dir, &lease.snapshots, change);
         return Err(error);

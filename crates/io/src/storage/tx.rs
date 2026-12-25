@@ -116,6 +116,7 @@ impl Journal {
     fn change(&self) -> Change<'_> {
         Change {
             create: self.tree_create.as_deref(),
+            create_description: None, // The description is already stored in `plan` for replay.
             restore: self.tree_restore.as_deref(),
             delete: &self.tree_delete,
             rename: self.tree_rename.as_ref().map(|(from, to)| (from.as_str(), to.as_str())),
