@@ -1189,13 +1189,14 @@ impl Desktop {
         } else {
             self.session.as_mut().filter(|s| s.id == id && s.session.persistent() && !s.visible).map(|s| &mut s.meter)
         };
-        let (sample, agent, cpu, disk) = meter
+        let (sample, agent, cpu, disk, memory) = meter
             .map(|meter| {
                 (
                     meter.sample(ui.ctx(), &self.manager, id).cloned(),
                     meter.guest().cloned(),
                     meter.cpu().clone(),
                     meter.disk().clone(),
+                    meter.memory().clone(),
                 )
             })
             .unwrap_or_default();
@@ -1919,7 +1920,7 @@ impl Desktop {
                     ui.add_space(10.);
                     if attached && (APPLE_MANAGED_HOST || running.is_none_or(|r| r.session.has_disk())) {
                         if let Some(sample) = &sample {
-                            activity::show(ui, sample, &cpu, &disk);
+                            activity::show(ui, sample, &cpu, &disk, &memory);
                         } else {
                             section(ui, "Persistent storage");
                             if background && BACKGROUND_HOST {
@@ -1960,7 +1961,7 @@ impl Desktop {
             if width < 570.
                 && let Some(sample) = &sample
             {
-                activity::show(ui, sample, &cpu, &disk);
+                activity::show(ui, sample, &cpu, &disk, &memory);
             }
             return;
         }
