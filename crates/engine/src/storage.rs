@@ -57,6 +57,9 @@ pub struct EngineOffer {
     pub firmware: Result<super::Firmware, String>,
 }
 
+pub(super) const WATCHDOG_QEMU: &str =
+    "The guest watchdog needs an x86 QEMU disk guest. Turn it off to use this disk engine.";
+
 /// The engines of this host for a new disk of this machine, QEMU first. [`EngineChoice::Automatic`]
 /// takes the first that can run it. Each answer comes from the probe that creating the disk uses:
 /// the programs and firmware found now, never the operating system alone.
@@ -65,9 +68,12 @@ pub fn disk_engines(cfg: &super::Definition) -> Vec<EngineOffer> {
     #[cfg(qemu_host)]
     offers.push(EngineOffer {
         engine: storage::Engine::Qemu,
-        firmware: match hyperv_desktop() {
-            true => Err(HYPERV_DESKTOP_REASON.into()),
-            false => boxcraft_host::qemu_disk(cfg),
+        firmware: if cfg.watchdog && cfg.architecture.resolved() == super::Architecture::Aarch64 {
+            Err(boxcraft_model::Invalid::WatchdogArchitecture.to_string())
+        } else if hyperv_desktop() {
+            Err(HYPERV_DESKTOP_REASON.into())
+        } else {
+            boxcraft_host::qemu_disk(cfg)
         },
     });
     let native = if cfg!(target_os = "macos") {
@@ -77,7 +83,10 @@ pub fn disk_engines(cfg: &super::Definition) -> Vec<EngineOffer> {
     } else {
         None
     };
-    offers.extend(native.map(|engine| EngineOffer { engine, firmware: compatibility(cfg) }));
+    offers.extend(native.map(|engine| EngineOffer {
+        engine,
+        firmware: if cfg.watchdog { Err(WATCHDOG_QEMU.into()) } else { compatibility(cfg) },
+    }));
     // Only Apple's framework runs macOS, and only on a Mac with Apple silicon.
     if crate::is_macos(cfg) {
         for offer in &mut offers {

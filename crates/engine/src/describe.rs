@@ -148,6 +148,9 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
     let c = &machine.config;
     let given = |board: &'static str, saved: &str| if board == saved { Here::Used } else { Here::Instead(board) };
     match key {
+        "config.watchdog" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
+            return if c.watchdog { Here::Refused } else { Here::Unused };
+        }
         "config.boot_menu" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
             return Here::Unused;
         }
@@ -201,6 +204,9 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     // another computer does nothing. Apple's framework reads the directions.
     if key.starts_with("config.clipboard") && runner == Runner::Native && !cfg!(target_os = "macos") {
         return Here::Unused;
+    }
+    if key == "config.watchdog" && runner == Runner::Native {
+        return if machine.config.watchdog { Here::Refused } else { Here::Unused };
     }
     if matches!(key, "config.guest_reset" | "config.boot_menu") && runner == Runner::Native {
         return Here::Unused;
@@ -356,6 +362,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "A VirtIO device that gives the guest random numbers from this computer, so it need not wait for its own at start. A guest without its driver ignores it.",
             Devices,
             true,
+        ),
+        row(
+            "config.watchdog",
+            "Guest watchdog",
+            on(c.watchdog),
+            "Restarts an x86 QEMU disk guest if its armed watchdog stops receiving a heartbeat. Needs a driver and service inside the guest. Off by default. No watchdog during an installer boot or a live ISO session.",
+            Devices,
+            false,
         ),
         row(
             "config.gpu_partition",

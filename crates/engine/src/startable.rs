@@ -12,6 +12,12 @@ impl Manager {
         saved: Option<&Definition>,
         next: &Definition,
     ) -> Option<(&'static str, String)> {
+        if next.watchdog
+            && !saved.is_some_and(|config| config.watchdog)
+            && id.and_then(|id| self.disk_engine(id)).is_some_and(|engine| engine != crate::DiskEngine::Qemu)
+        {
+            return Some(("watchdog", super::storage::WATCHDOG_QEMU.into()));
+        }
         let before = saved.map(unsupported).unwrap_or_default();
         let added = unsupported(next).into_iter().find(|refusal| !before.contains(refusal))?;
         self.qemu_runs(id, next).then_some(added)
