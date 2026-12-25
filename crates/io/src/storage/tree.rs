@@ -13,9 +13,23 @@
 //!   an unfinished rename is undone on the next read.
 //! - **Restore** cannot be told from the names. It is marked as pending first, and while the mark
 //!   stands the current state's parent is reported as unknown.
+use boxcraft_model::MachineId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// A bounded screenshot of the guest immediately before a live checkpoint.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SnapshotPreview {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl SnapshotPreview {
+    pub const MAX_WIDTH: u32 = 320;
+    pub const MAX_HEIGHT: u32 = 200;
+}
 
 pub(super) const FILE: &str = "snapshots.json";
 /// Far more than 128 entries with 64-byte names need.
@@ -47,6 +61,9 @@ struct Entry {
     renamed_from: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     description: String,
+    /// Local sidecar identifier, not the snapshot name. Renames keep the same file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<MachineId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +104,25 @@ pub struct SnapshotNode {
     /// Optional text kept in the local snapshot record, not in the disk image.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
+    #[serde(skip)]
+    preview: Option<MachineId>,
     /// Nesting below a root, which has 0.
     pub depth: usize,
+}
+
+impl SnapshotNode {
+    /// A preview may be absent, unreadable, or removed by a later edit. These do not affect the snapshot.
+    pub fn preview(&self, dir: &Path) -> Option<SnapshotPreview> {
+        #[cfg(qcow_store)]
+        {
+            super::snapshot_preview::read(dir, self.preview?).ok()
+        }
+        #[cfg(not(qcow_store))]
+        {
+            let _ = (dir, self.preview);
+            None
+        }
+    }
 }
 
 /// Where the machine's present disk state comes from.
@@ -267,6 +301,7 @@ impl Record {
                     .snapshots
                     .get(&disk[at].name)
                     .map_or_else(String::new, |entry| entry.description.clone()),
+                preview: self.snapshots.get(&disk[at].name).and_then(|entry| entry.preview),
                 depth,
             });
             stack.extend(
@@ -369,6 +404,9 @@ pub(super) fn copy_for_clone(source_dir: &Path, stage_dir: &Path, disk: &[String
     record.reconcile(&disk.iter().map(String::as_str).collect());
     record.version = 1;
     record.restoring = None;
+    for entry in record.snapshots.values_mut() {
+        entry.preview = None;
+    }
     let mut file = super::os::create_new(&stage_dir.join(FILE))?;
     file.write_all(&serde_json::to_vec_pretty(&record)?)?;
     file.sync_all()?;
@@ -412,10 +450,23 @@ pub(super) fn describe(dir: &Path, disk: &[String], name: &str, text: &str) -> R
 
 /// Call just before the disk changes, with the names on disk now.
 pub fn before(dir: &Path, disk: &[String], change: &Change) -> Plan {
+    before_with_preview(dir, disk, change, None)
+}
+
+/// Stage a preview only for a live create. A capture or thumbnail write failure leaves the checkpoint usable.
+/// The record is reconciled against the disk before any reader can show a staged preview.
+pub fn before_with_preview(dir: &Path, disk: &[String], change: &Change, picture: Option<&SnapshotPreview>) -> Plan {
+    #[cfg(qcow_store)]
+    let preview = change.create.and(picture).and_then(|picture| super::snapshot_preview::write(dir, picture).ok());
+    #[cfg(not(qcow_store))]
+    let preview = {
+        let _ = picture;
+        None
+    };
     let mut plan = Plan::default();
     edit(dir, disk, |record| {
         if let Some(name) = change.create {
-            let entry = Entry { taken: now(), parent: record.current.clone(), ..Default::default() };
+            let entry = Entry { taken: now(), parent: record.current.clone(), preview, ..Default::default() };
             record.snapshots.insert(name.to_owned(), entry.clone());
             record.current = Origin::Snapshot(name.to_owned());
             record.restoring = None;
@@ -444,6 +495,7 @@ pub fn after(dir: &Path, disk: &[String], change: &Change, plan: &Plan) {
         }
         // Deleted names are no longer on disk, so reconciling has already moved their children up.
     });
+    prune_previews(dir);
 }
 
 /// Call when the edit failed with the disk unchanged, with the names on disk.
@@ -453,6 +505,21 @@ pub fn failed(dir: &Path, disk: &[String], change: &Change) {
             record.restoring = None;
         }
     });
+    prune_previews(dir);
+}
+
+fn prune_previews(dir: &Path) {
+    #[cfg(qcow_store)]
+    {
+        let (record, note) = load(dir);
+        if note.is_none() && record.version == 1 {
+            // Use only the durable record, not a speculative edit that may have failed to save.
+            let keep = record.snapshots.values().filter_map(|entry| entry.preview).collect();
+            super::snapshot_preview::prune(dir, &keep);
+        }
+    }
+    #[cfg(not(qcow_store))]
+    let _ = dir;
 }
 
 #[cfg(test)]
@@ -462,6 +529,58 @@ mod tests {
     use proptest::option;
     use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
     use proptest::sample::{select, subsequence};
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn preview_follows_rename_is_not_cloned_and_is_removed_with_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let picture = SnapshotPreview { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 0, 255, 255] };
+        let create = Change { create: Some("Before"), ..Default::default() };
+        let plan = before_with_preview(dir.path(), &[], &create, Some(&picture));
+        assert!(list(dir.path(), &[]).nodes.is_empty());
+        after(dir.path(), &["Before".into()], &create, &plan);
+        let visible = |name: &str| [OnDisk { name: name.into(), memory: true, taken: None }];
+        let tree = list(dir.path(), &visible("Before"));
+        let node = tree.node("Before").unwrap();
+        assert_eq!(node.preview(dir.path()), Some(picture));
+        assert_eq!(serde_json::to_value(node).unwrap().get("preview"), None);
+        let folder = dir.path().join(super::super::tx::SNAPSHOT_META);
+        let path = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let rename = Change { rename: Some(("Before", "Renamed")), ..Default::default() };
+        let plan = before(dir.path(), &["Before".into()], &rename);
+        assert!(list(dir.path(), &visible("Before")).node("Before").unwrap().preview(dir.path()).is_some());
+        after(dir.path(), &["Renamed".into()], &rename, &plan);
+        let renamed = list(dir.path(), &visible("Renamed"));
+        assert!(renamed.node("Renamed").unwrap().preview(dir.path()).is_some());
+        copy_for_clone(dir.path(), copy.path(), &["Renamed".into()]).unwrap();
+        let copied = list(copy.path(), &visible("Renamed"));
+        assert!(copied.node("Renamed").unwrap().preview.is_none());
+        assert!(!copy.path().join(super::super::tx::SNAPSHOT_META).exists());
+        std::fs::write(folder.join("other.png"), b"not ours").unwrap();
+        let gone = ["Renamed".into()];
+        let delete = Change { delete: &gone, ..Default::default() };
+        let plan = before(dir.path(), &gone, &delete);
+        after(dir.path(), &[], &delete, &plan);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(folder.join("other.png")).unwrap(), b"not ours");
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn a_failed_create_leaves_no_preview_and_an_offline_create_does_not_make_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = SnapshotPreview { width: 1, height: 1, rgba: vec![255; 4] };
+        let create = Change { create: Some("Base"), ..Default::default() };
+        before_with_preview(dir.path(), &[], &create, Some(&picture));
+        failed(dir.path(), &[], &create);
+        let folder = dir.path().join(super::super::tx::SNAPSHOT_META);
+        assert!(std::fs::read_dir(folder).unwrap().next().is_none());
+        let plan = before(dir.path(), &[], &create);
+        after(dir.path(), &["Base".into()], &create, &plan);
+        let disk = [OnDisk { name: "Base".into(), ..Default::default() }];
+        assert!(list(dir.path(), &disk).node("Base").unwrap().preview(dir.path()).is_none());
+    }
 
     #[test]
     fn description_is_metadata_and_follows_a_snapshot_through_rename() {

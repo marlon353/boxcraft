@@ -95,6 +95,7 @@ pub(super) fn ours(engine: Engine, name: &str, kind: Kind, efi: bool) -> bool {
                             | "serial.log"
                             | "serial.log.1"
                             | "snapshot-tx.json"
+                            | "snapshot.lock"
                             | "restored-meta.json"
                             | "tx-system.qcow2"
                             | "tx-stage-system.qcow2"
