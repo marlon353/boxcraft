@@ -94,6 +94,25 @@ impl ConsoleScaling {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsoleReleaseShortcut {
+    #[default]
+    CtrlAlt,
+    CtrlAltShift,
+}
+
+impl ConsoleReleaseShortcut {
+    pub const ALL: [Self; 2] = [Self::CtrlAlt, Self::CtrlAltShift];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAlt => "Ctrl+Alt",
+            Self::CtrlAltShift => "Ctrl+Alt+Shift",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConsoleInput {
@@ -101,11 +120,16 @@ pub struct ConsoleInput {
     pub capture_on_click: bool,
     /// When to fit the image by default, unless the user picks a view for this console.
     pub scaling: ConsoleScaling,
+    pub release_shortcut: ConsoleReleaseShortcut,
 }
 
 impl Default for ConsoleInput {
     fn default() -> Self {
-        Self { capture_on_click: true, scaling: ConsoleScaling::default() }
+        Self {
+            capture_on_click: true,
+            scaling: ConsoleScaling::default(),
+            release_shortcut: ConsoleReleaseShortcut::default(),
+        }
     }
 }
 
@@ -461,6 +485,22 @@ mod tests {
     /// A virtual CPU count other than the default that this computer can run, when it has more than one CPU.
     fn cpus_here() -> u16 {
         boxcraft_host::cpu_count().and_then(|n| u16::try_from(n).ok()).unwrap_or(2).clamp(1, 2)
+    }
+
+    #[test]
+    fn console_release_shortcut_keeps_old_preferences_and_round_trips() {
+        let mut old: Preferences =
+            serde_json::from_value(serde_json::json!({"console":{"capture_on_click":false}})).unwrap();
+        old.new_machines.memory_mib = 512;
+        assert_eq!(old.json()["console"]["release_shortcut"], "ctrl-alt");
+        let mut store = PreferenceStore::in_memory();
+        store.replace(old.with_text("console.release_shortcut", "ctrl-alt-shift").unwrap()).unwrap();
+        assert_eq!(store.get().json()["console"]["release_shortcut"], "ctrl-alt-shift");
+        assert_eq!(
+            store.get().reset(Some("console.release_shortcut")).unwrap().json()["console"]["release_shortcut"],
+            "ctrl-alt"
+        );
+        assert!(store.get().with_text("console.release_shortcut", "not-a-choice").is_err());
     }
 
     #[test]
