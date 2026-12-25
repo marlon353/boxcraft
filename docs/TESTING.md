@@ -30,3 +30,18 @@ report by itself. If a plausible change breaks behavior users rely on, write a
 behavior test that fails with that change and passes without it. If the mutation
 does not change observable behavior, record why instead of adding an assertion
 about the implementation. Do not weaken a test to improve the score.
+
+## Interrupted offline snapshot restore on Linux
+
+The offline snapshot journal has a Linux process-death test for development and CI.
+It uses `strace` with signal injection (5.16 or newer) to kill only a child test
+process working on synthetic files in a temporary directory. Run it with:
+
+```sh
+BOXCRAFT_STRACE_REQUIRED=1 cargo test --locked -p boxcraft-io --lib killed_restore_and_recovery_never_publish_mixed_snapshot_files -- --nocapture
+```
+
+Install `strace` and run where it can trace its own child processes. Without the
+flag, a normal test run skips this test when `strace` is not installed. This
+checks retrying after process death around journal sync, rename and cleanup calls.
+It does not simulate loss of power or test a real guest image.
