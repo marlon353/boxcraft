@@ -811,6 +811,12 @@ impl Instance {
         let actual = request(&mut stream, "query-balloon").map_err(channel)?["actual"].as_u64();
         Ok(actual.ok_or("QEMU did not report the balloon size")? >> 20)
     }
+    /// Hold one live snapshot edit across the disk job and its separate metadata updates.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn lock_live_snapshots(&self) -> Result<File, String> {
+        lock(&self.dir, "snapshot.lock")
+    }
+
     /// Snapshots on the running guest's system disk, and whether each also holds memory.
     pub fn snapshots(&self) -> Result<Vec<(String, bool)>, String> {
         let _lock = lock(&self.dir, "command.lock")?;
