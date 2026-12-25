@@ -1320,6 +1320,20 @@ impl Manager {
     /// device state. Powered-off QEMU checkpoints cover the system disk, all attached data disks,
     /// UEFI variables and portable machine hardware settings atomically.
     pub fn snapshot(&mut self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
+        self.snapshot_inner(id, name, action, None)
+    }
+
+    pub fn snapshot_with_description(&mut self, id: MachineId, name: &str, text: &str) -> Result<(), String> {
+        self.snapshot_inner(id, name, SnapshotAction::Create, Some(text))
+    }
+
+    fn snapshot_inner(
+        &mut self,
+        id: MachineId,
+        name: &str,
+        action: SnapshotAction,
+        description: Option<&str>,
+    ) -> Result<(), String> {
         self.without_tpm(id, "Snapshots")?;
         self.without_encryption(id, "A snapshot")?;
         if action == SnapshotAction::Create {
@@ -1328,6 +1342,9 @@ impl Manager {
         self.not_suspended(id)?;
         if matches!(action, SnapshotAction::Create | SnapshotAction::Restore) {
             self.without_writable_floppy(id)?;
+        }
+        if description.is_some() && self.is_running(id) {
+            return Err("Power off the guest to create a snapshot with a description.".into());
         }
         if self.is_running(id) && self.get(id).is_ok_and(|m| !m.data_disks.is_empty()) {
             return Err(
@@ -1351,7 +1368,12 @@ impl Manager {
                 return Ok(());
             }
         }
-        self.lease(id)?.snapshot(name, action).map_err(|e| e.to_string())?;
+        let lease = self.lease(id)?;
+        match description {
+            Some(text) => lease.snapshot_with_description(name, text),
+            None => lease.snapshot(name, action),
+        }
+        .map_err(|e| e.to_string())?;
         if action == SnapshotAction::Restore {
             storage::apply_restored_hardware(&self.path, &mut self.library, id, None).map_err(|e| e.to_string())?;
         }
