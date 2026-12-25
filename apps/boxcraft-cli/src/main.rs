@@ -953,6 +953,9 @@ struct Options {
     /// Firmware boot menu on QEMU PC disk boots: default, show or hide. The boot order stays the same.
     #[arg(long)]
     boot_menu: Option<boxcraft_engine::BootMenu>,
+    /// Boot order on x86 QEMU disk starts: default or optical (try the attached ISO first).
+    #[arg(long)]
+    boot_order: Option<boxcraft_engine::BootOrder>,
     /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
     /// systems with no e1000 driver).
     #[arg(long)]
@@ -1073,6 +1076,7 @@ impl Options {
             guest_reset: self.guest_reset.unwrap_or(current.guest_reset),
             watchdog: self.watchdog.unwrap_or(current.watchdog),
             boot_menu: self.boot_menu.unwrap_or(current.boot_menu),
+            boot_order: self.boot_order.unwrap_or(current.boot_order),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
             guest_agent: self.guest_agent.or(current.guest_agent),
