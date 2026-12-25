@@ -41,7 +41,7 @@ The parent process chooses the library and grants when it starts the server. By 
 | `capture_summaries` | `id` | The traffic captures of a Linux disk guest by file name, size and whether one is recording, each finished one with `summary` (`frames`, `bytes`, `first_frame`, `last_frame`, `protocols`, and `incomplete` when the counts stop early) or `summary_unavailable` with the reason, as `capture-traffic list` prints without the folder. No frame contents, addresses or paths. Captures cannot be started, read or deleted over MCP |
 | `explain_settings` | `id` | Every setting with its label, value, a short explanation, where a person changes it and whether only a Linux host reads it, as `config --explain` prints |
 | `guest_tools` | `id` | The guest packages BoxCraft's features rely on and the install commands for the machine's guest label, as `guest-tools` prints. Nothing is installed |
-| `plan_installer` | `iso`, a path inside a read root | Suggested guest label, CPUs, memory, disk size, firmware and architecture for a local ISO, with where the suggestion came from and guidance, as `boxcraft-cli plan` prints. Nothing is created, mounted or started |
+| `plan_installer` | `iso`, a path inside a read root | Suggested guest label, CPUs, memory, disk size, firmware and architecture for a local ISO, with the source of the suggestion and the same guided setup flags (`guided_recipe`, `guided_here`) and guidance as `boxcraft-cli plan`. The flags are based on image size and host support; nothing is created, mounted or started |
 
 ## Host files and the automation roots
 
