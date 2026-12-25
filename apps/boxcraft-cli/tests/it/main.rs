@@ -1105,7 +1105,20 @@ fn cli_exports_and_imports_archive_when_data_disk_was_added_after_earlier_snapsh
     // Case 1 (`snapshot-disk`): snapshot s1 before adding a data disk, then export and import.
     let c1 = json(
         &src_lib,
-        &["create", "SnapThenDisk", "--architecture", "x86_64", "--firmware", "bios", "--disk-gib", "1"],
+        &[
+            "create",
+            "SnapThenDisk",
+            "--architecture",
+            "x86_64",
+            "--firmware",
+            "bios",
+            "--disk-gib",
+            "1",
+            "--memory-mib",
+            "512",
+            "--cpus",
+            "1",
+        ],
     );
     let id1 = c1["id"].as_str().unwrap().to_owned();
     let _ = json(&src_lib, &["disk", &id1, "--engine", "qemu"]);
@@ -1114,7 +1127,15 @@ fn cli_exports_and_imports_archive_when_data_disk_was_added_after_earlier_snapsh
 
     let archive1 = dir.path().join("snap-disk.boxcraft");
     let _ = json(&src_lib, &["export-archive", &id1, archive1.to_str().unwrap()]);
+    let unix_now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let before = unix_now();
     let imp1 = json(&dst_lib, &["import-archive", archive1.to_str().unwrap(), "--trust-source"]);
+    let after = unix_now();
+    let created = imp1["machine"]["created"].as_u64().expect("imported machine has a creation time");
+    assert!((before..=after).contains(&created));
+    let inventory = json(&dst_lib, &["list"]);
+    let reloaded = inventory.as_array().unwrap().iter().find(|machine| machine["id"] == imp1["id"]).unwrap();
+    assert_eq!(reloaded["created"], created);
     let dst_id1 = imp1["id"].as_str().unwrap().to_owned();
     assert_eq!(imp1["machine"]["data_disks"].as_array().unwrap().len(), 1);
     let list1 = json(&dst_lib, &["snapshot", &dst_id1, "list"]);
