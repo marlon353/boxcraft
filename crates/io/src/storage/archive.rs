@@ -674,7 +674,7 @@ pub(super) fn import_archive(
         data_disks: new_data_disks.clone(),
         forwards: Vec::new(),
         shares: Vec::new(),
-        created: None,
+        created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
     };
     let mut next = previous.clone();
     next.machines.push(machine.clone());
