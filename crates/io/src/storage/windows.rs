@@ -505,7 +505,7 @@ mod tests {
         let dir = directory(&path, machine.id).unwrap();
         let image = dir.join(IMAGE);
         let open = || lease(&path, &machine).unwrap();
-        let edit = |name: &str, action| snapshot(&open(), name, action);
+        let edit = |name: &str, action| snapshot(&open(), name, action, None);
         let one = fs::read(&image).unwrap();
 
         edit("Base", SnapshotAction::Create).unwrap();
@@ -552,7 +552,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("library.json");
         let (library, machine) = fixture(&path, b"source");
-        snapshot(&lease(&path, &machine).unwrap(), "Base", SnapshotAction::Create).unwrap();
+        snapshot(&lease(&path, &machine).unwrap(), "Base", SnapshotAction::Create, None).unwrap();
         let mut copy = machine.clone();
         copy.id = MachineId::new_v4();
         copy.config.name = "copy".into();
