@@ -47,7 +47,7 @@ mod setup;
 mod shares;
 pub use shares::shares_host;
 mod snaptree;
-pub use snaptree::{CurrentState, SnapshotNode, SnapshotRow, SnapshotTree, snapshot_listing};
+pub use snaptree::{CurrentState, SnapshotNode, SnapshotPreview, SnapshotRow, SnapshotTree, snapshot_listing};
 mod startable;
 mod storage;
 mod support;

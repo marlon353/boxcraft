@@ -689,6 +689,8 @@ mod qemu {
             if self.get(id).map_err(|e| e.to_string())?.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
                 return Err("Power off this UEFI guest to take, restore or delete a snapshot. A running UEFI guest's snapshots cannot keep its UEFI variables yet.".into());
             }
+            let run = self.instance(id)?;
+            let _lease = run.lock_live_snapshots()?;
             let existing = self.live_snapshots(id)?;
             let command = match (action, existing.iter().find(|(n, _)| n == name)) {
                 (Create, Some(_)) => return Err("A snapshot with this name already exists".into()),
@@ -703,10 +705,12 @@ mod qemu {
                 (Restore, _) => "snapshot-load",
                 (Delete, _) => "snapshot-delete",
             };
-            let run = self.instance(id)?;
             let names = existing.into_iter().map(|(name, _)| name).collect();
             let dir = self.disk_dir(id)?;
-            let result = crate::snaptree::recorded(&dir, names, name, action, || run.snapshot_job(command, name));
+            let picture = if action == Create { run.capture().ok().and_then(crate::snaptree::thumbnail) } else { None };
+            let result = crate::snaptree::recorded(&dir, names, name, action, picture.as_ref(), || {
+                run.snapshot_job(command, name)
+            });
             if result.is_ok() && matches!(action, Create | Delete) {
                 let _ = storage::purge_snapshot_meta(&dir, name);
             }
