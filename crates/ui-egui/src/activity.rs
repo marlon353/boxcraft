@@ -3,7 +3,6 @@ use super::*;
 use boxcraft_engine::{Activity, DiskHistory, DiskRate, GuestInfo};
 use std::{collections::VecDeque, sync::mpsc, time::Instant};
 
-const INTERVAL: Duration = Duration::from_secs(3);
 const CPU_INTERVALS: usize = 10;
 const MEMORY_SAMPLES: usize = 10;
 
@@ -15,10 +14,14 @@ enum Sample {
     Guest(Guest),
 }
 
+fn next_sample_in(last_started: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    last_started.map_or(Duration::ZERO, |last| interval.saturating_sub(now.saturating_duration_since(last)))
+}
+
 #[derive(Default)]
 pub(super) struct Meter {
     pending: Option<mpsc::Receiver<Sample>>,
-    next: Option<Instant>,
+    last_started: Option<Instant>,
     last: Option<Activity>,
     guest: Option<Guest>,
     cpu: CpuHistory,
@@ -27,15 +30,15 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    pub fn sample(&mut self, ctx: &Context, manager: &Manager, id: MachineId) -> Option<&Activity> {
+    pub fn sample(&mut self, ctx: &Context, manager: &Manager, id: MachineId, interval: Duration) -> Option<&Activity> {
         self.receive();
         let now = Instant::now();
-        if self.pending.is_none() && self.next.is_none_or(|t| t <= now) {
+        if self.pending.is_none() && next_sample_in(self.last_started, now, interval).is_zero() {
             let path = manager.path().to_owned();
             let wake = ctx.clone();
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
-            self.next = Some(now + INTERVAL);
+            self.last_started = Some(now);
             std::thread::spawn(move || {
                 let manager = Manager::open(Some(path)).ok();
                 let result = manager.as_ref().and_then(|m| m.activity(id).ok());
@@ -51,7 +54,8 @@ impl Meter {
                 }
             });
         }
-        ctx.request_repaint_after(INTERVAL);
+        let left = next_sample_in(self.last_started, now, interval);
+        ctx.request_repaint_after(if left.is_zero() { interval } else { left });
         self.last.as_ref()
     }
 
@@ -363,6 +367,18 @@ mod tests {
             guest_memory(&sample).as_deref(),
             Some("1024 of 2048 MiB in the guest   ·   700 MiB available inside")
         );
+    }
+
+    #[test]
+    fn a_slower_interval_delays_the_next_sample_without_restarting_history() {
+        let last = Instant::now();
+        let now = last + Duration::from_secs(3);
+        let default = boxcraft_engine::ActivityInterval::ThreeSeconds.duration();
+        let slower = boxcraft_engine::ActivityInterval::TenSeconds.duration();
+        assert_eq!(next_sample_in(None, now, slower), Duration::ZERO);
+        assert_eq!(next_sample_in(Some(last), now, default), Duration::ZERO);
+        assert_eq!(next_sample_in(Some(last), now, slower), slower - default);
+        assert_eq!(next_sample_in(Some(last), last + slower, slower), Duration::ZERO);
     }
 
     #[test]

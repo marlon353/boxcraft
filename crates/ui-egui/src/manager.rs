@@ -1257,10 +1257,11 @@ impl Desktop {
         } else {
             self.session.as_mut().filter(|s| s.id == id && s.session.persistent() && !s.visible).map(|s| &mut s.meter)
         };
+        let interval = self.preferences.get().activity.interval.duration();
         let (sample, agent, cpu, disk, memory) = meter
             .map(|meter| {
                 (
-                    meter.sample(ui.ctx(), &self.manager, id).cloned(),
+                    meter.sample(ui.ctx(), &self.manager, id, interval).cloned(),
                     meter.guest().cloned(),
                     meter.cpu().clone(),
                     meter.disk().clone(),

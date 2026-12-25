@@ -1366,7 +1366,9 @@ impl Desktop {
         {
             if should_sample_console_exposure(PERSISTENT_HOST, APPLE_MANAGED_HOST, running.session.persistent()) {
                 // Keep sampling while the console shows, so its status line can say when the guest is exposed.
-                let sample = running.meter.sample(ui.ctx(), &self.manager, running.id);
+                // The overview preference must not slow down the remote display exposure warning.
+                let interval = boxcraft_engine::ActivityInterval::default().duration();
+                let sample = running.meter.sample(ui.ctx(), &self.manager, running.id, interval);
                 running.exposed = sample.and_then(|sample| sample.remote_display.clone());
             } else {
                 running.meter = Default::default();
