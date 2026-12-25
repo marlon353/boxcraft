@@ -22,6 +22,7 @@ pub(super) const EDITABLE: &[&str] = &[
     "disk_controller",
     "rng",
     "watchdog",
+    "boot_order",
 ];
 
 pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: bool, allow_agent: bool) -> Vec<Value> {
@@ -318,6 +319,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "serial":{"type":"string","enum":["off","log","socket"],"description":"Guest serial port of a QEMU disk guest, where the host offers one. log keeps the end of what the guest writes for serial_log"},
                 "disk_controller":{"type":"string","enum":["sata","ide","virtio","nvme"],"description":"Where a 64-bit x86 QEMU disk guest finds its disks, from the next start: sata (the default), ide (the legacy PC, 1 data disk), virtio (VirtIO block) or nvme. VirtIO and NVMe need the guest's driver and keep the CD on SATA. 32-bit and Arm64 guests ignore it"},
                 "watchdog":{"type":"boolean","description":"Add a hardware watchdog at the next ordinary x86 QEMU disk boot. Off by default. Requires Restart on guest reset and a driver and service in the guest"},
+                "boot_order":{"type":"string","enum":["default","optical"],"description":"Optical tries the attached ISO before the system disk at an ordinary x86 QEMU disk start. With no ISO, or with a floppy or installer taking priority, the usual order applies"},
                 "rng":{"type":"boolean","description":"A VirtIO random number generator fed from the host, at PCI slot 4 of a QEMU disk guest, from the next start. On for a new machine"},
             })
         };
