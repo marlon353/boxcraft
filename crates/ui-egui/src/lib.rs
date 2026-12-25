@@ -1314,7 +1314,7 @@ impl Desktop {
                 let socket = self.manager.get(running.id).is_ok_and(|m| m.config.serial == Serial::Socket);
                 running.serial_socket = Some(socket && self.manager.serial_port(running.id).is_ok());
             }
-            running.show(ui, self.manager.path(), view);
+            running.show(ui, self.manager.path(), view, self.preferences.get().console.scaling);
             return;
         }
         let mut toolbar_frame = egui::Frame::side_top_panel(ui.style());

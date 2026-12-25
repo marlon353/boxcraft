@@ -2013,7 +2013,11 @@ impl Desktop {
         let options = running.options();
         let menus = match self.views.get(&running.id) {
             Some(view) => view.entries(options),
-            None => crate::viewer::View::default().entries(options),
+            None => {
+                let mut view = crate::viewer::View::default();
+                view.apply_scaling(self.preferences.get().console.scaling, options.fullscreen);
+                view.entries(options)
+            }
         };
         let leave = !blocked && crate::commands::Command::Manager.enabled(options);
         (ToolbarState { nightly: self.nightly.is_some(), available: leave, ..Default::default() }, Some(menus))

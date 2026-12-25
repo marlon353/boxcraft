@@ -1147,7 +1147,8 @@ impl Running {
             }
             Choice::Host(cmd) => *command = Some(cmd),
             Choice::Fit => view.set_size(false),
-            Choice::Actual | Choice::Center => view.set_size(true),
+            Choice::Actual => view.set_size(true),
+            Choice::Center => view.center(),
             Choice::Follow => view.set_follow(),
             Choice::Monitor(head) => self.show_monitor(head),
             Choice::HoldPointer => {
@@ -1239,7 +1240,12 @@ impl Running {
     pub fn start_error(&self) -> Option<&str> {
         (self.frame.is_none() && !self.info.is_empty()).then_some(&self.info)
     }
-    pub fn show(&mut self, ui: &mut Ui, library: &Path, view: &mut View) {
+    pub fn show(&mut self, ui: &mut Ui, library: &Path, view: &mut View, scaling: boxcraft_engine::ConsoleScaling) {
+        // Prefer the actual viewport state when the window system exposes it, including native toggles.
+        if let Some(fullscreen) = ui.input(|i| i.viewport().fullscreen) {
+            self.fullscreen = fullscreen;
+        }
+        view.apply_scaling(scaling, self.fullscreen);
         let dir = library.with_file_name("Screenshots");
         let paused = self.status == "Paused";
         let ready = self.status == "Running";
@@ -1464,6 +1470,7 @@ impl Running {
         });
         if let Some(cmd) = command {
             self.run_command(cmd, ui.ctx(), dir);
+            view.apply_scaling(scaling, self.fullscreen);
             block_input = true;
         }
         Panel::bottom("capture").resizable(false).show(ui, |ui| {

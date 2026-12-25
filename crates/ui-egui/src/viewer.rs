@@ -1,6 +1,7 @@
 //! Console menus and display geometry. Retain the view while switching VMs or reconnecting.
 use super::*;
 use crate::commands::{self, Command, Options};
+use boxcraft_engine::ConsoleScaling;
 use craft_ui::contract::TooltipSpec;
 use craft_ui::menu::{MenuBar, MenuItem, MenuTitle};
 use egui::{Rect, Vec2};
@@ -11,6 +12,8 @@ pub(super) struct View {
     actual: bool,
     follow: bool,
     pan: Vec2,
+    scaling: ConsoleScaling,
+    manual: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -259,13 +262,44 @@ impl View {
         (menu.open || menu.opened, pick.get())
     }
 
+    /// The preference drives the default view even as the console enters or leaves full screen.
+    /// Menu choices survive those transitions until the user changes the preference.
+    pub fn apply_scaling(&mut self, scaling: ConsoleScaling, full_screen: bool) {
+        if self.scaling != scaling {
+            self.scaling = scaling;
+            self.manual = false;
+            self.follow = false;
+            self.pan = Vec2::ZERO;
+        }
+        if self.manual {
+            return;
+        }
+        let actual = match scaling {
+            ConsoleScaling::Always => false,
+            ConsoleScaling::FullScreenOnly => !full_screen,
+            ConsoleScaling::Never => true,
+        };
+        if self.actual != actual {
+            self.actual = actual;
+            self.pan = Vec2::ZERO;
+        }
+    }
+
     pub fn set_size(&mut self, actual: bool) {
-        *self = Self { actual, ..Default::default() };
+        self.actual = actual;
+        self.follow = false;
+        self.manual = true;
+        self.pan = Vec2::ZERO;
+    }
+
+    pub fn center(&mut self) {
+        self.pan = Vec2::ZERO;
     }
 
     /// Draw fitted, and ask the guest for the size of the console area.
     pub fn set_follow(&mut self) {
-        *self = Self { follow: true, ..Default::default() };
+        self.set_size(false);
+        self.follow = true;
     }
 
     pub fn follow(&self) -> bool {
@@ -365,6 +399,29 @@ mod tests {
                 [(CTRL, true), (ALT, true), (0xff08, true), (0xff08, false), (ALT, false), (CTRL, false),]
             );
         }
+    }
+
+    #[test]
+    fn console_scaling_follows_full_screen_and_keeps_explicit_view_choices() {
+        let area = Rect::from_min_size(egui::pos2(8., 12.), egui::vec2(600., 450.));
+        let pixels = egui::vec2(1024., 768.);
+        let mut view = View::default();
+        let draw = |view: &mut View, mode, full_screen| {
+            view.apply_scaling(mode, full_screen);
+            view.rect(area, pixels, 1., Vec2::ZERO)
+        };
+        assert_eq!(draw(&mut view, ConsoleScaling::Always, false).size(), area.size());
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, false).size(), pixels);
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, true).size(), area.size());
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, false).size(), pixels);
+        assert_eq!(draw(&mut view, ConsoleScaling::Never, true).size(), pixels);
+        view.set_size(false);
+        assert_eq!(draw(&mut view, ConsoleScaling::Never, false).size(), area.size());
+        view.set_follow();
+        draw(&mut view, ConsoleScaling::Never, true);
+        assert!(view.follow());
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, false).size(), pixels);
+        assert!(!view.follow());
     }
 
     #[test]
