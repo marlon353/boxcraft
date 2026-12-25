@@ -87,6 +87,25 @@ fn grants_are_independent_and_checked_again_at_execution() {
 }
 
 #[test]
+fn qemu_guest_watchdog_can_be_enabled_and_cleared_through_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let created = data(&call(
+        &mut server,
+        "create_machine",
+        json!({
+            "name":"Watchdog", "architecture":"x86_64", "memory_mib":512, "watchdog":true
+        }),
+    ));
+    assert_eq!(created["config"]["watchdog"], true);
+    let id = created["id"].clone();
+    let edited = data(&call(&mut server, "edit_machine", json!({"id":id,"watchdog":false})));
+    assert!(edited["config"].get("watchdog").is_none());
+    let reloaded = data(&call(&mut server, "get_machine", json!({"id":id})));
+    assert!(reloaded["config"].get("watchdog").is_none());
+}
+
+#[test]
 fn one_library_is_shared_with_the_engine_and_read_resources_refresh() {
     let dir = tempfile::tempdir().unwrap();
     let mut reader = Server::new(INFO, library(&dir, false, false));
