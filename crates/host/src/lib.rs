@@ -78,6 +78,9 @@ pub struct Activity {
     pub optical_media: bool,
     pub read_bytes: u64,
     pub written_bytes: u64,
+    /// Compare disk counters only while this same QEMU process has a system disk.
+    #[serde(skip)]
+    pub disk_session: Option<boxcraft_model::MachineId>,
     /// The address and port where other VNC clients can reach this guest. Absent while the remote display is closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_display: Option<String>,

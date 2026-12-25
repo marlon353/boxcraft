@@ -781,7 +781,8 @@ impl Instance {
         } else {
             None
         };
-        let mut activity = sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
+        let mut activity =
+            sample((self.network, self.token), &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
         activity.remote_display = remote.map(|address| address.to_string());
         #[cfg(target_os = "linux")]
         if activity.state == "running" {
@@ -3845,7 +3846,7 @@ fn vcpu_time_counts_only_complete_distinct_guest_threads() {
 }
 
 fn sample(
-    nat: bool,
+    (nat, token): (bool, boxcraft_model::MachineId),
     status: &Value,
     cpus: &Value,
     memory: &Value,
@@ -3874,15 +3875,17 @@ fn sample(
         optical_media,
         read_bytes: bytes("rd_bytes")?,
         written_bytes: bytes("wr_bytes")?,
+        disk_session: disk.map(|_| token),
         remote_display: None,
     })
 }
 
 #[test]
 fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
+    let token = boxcraft_model::MachineId::new_v4();
     let probe = |counters: &Value| {
         sample(
-            true,
+            (true, token),
             &json!({"status":"paused"}),
             &json!([{}, {}]),
             &json!({"base-memory": 536870912}),
@@ -3898,9 +3901,12 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
     .unwrap();
     assert!(data.optical_media && data.nat);
     assert_eq!((data.cpus, data.read_bytes, data.written_bytes), (2, 5, 17));
+    assert_eq!(data.disk_session, Some(token));
     assert!(!serde_json::to_string(&data).unwrap().contains("private"));
+    assert!(!serde_json::to_string(&data).unwrap().contains("disk_session"));
     let live = probe(&json!([{"node-name":"cdrom","stats":{"rd_bytes":99,"wr_bytes":99}}])).unwrap();
     assert_eq!((live.read_bytes, live.written_bytes), (0, 0));
+    assert!(live.disk_session.is_none());
     assert!(probe(&json!([{"node-name":"system","stats":{"rd_bytes":1}}])).is_err());
     // No balloon, no balloon fields: the sample of an untouched guest is unchanged.
     assert!(!serde_json::to_string(&data).unwrap().contains("balloon"));
@@ -3910,7 +3916,7 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
 fn activity_reports_the_balloon_and_guest_memory_only_once_the_driver_answers() {
     let probe = |balloon: &(Value, Value)| {
         sample(
-            false,
+            (false, boxcraft_model::MachineId::new_v4()),
             &json!({"status":"running"}),
             &json!([{}]),
             &json!({"base-memory": 2u64 << 30}),
