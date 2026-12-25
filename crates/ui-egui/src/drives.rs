@@ -147,6 +147,8 @@ pub(super) struct Job {
     start: bool,
     /// A macOS install, which can be cancelled while it downloads and installs.
     macos: bool,
+    /// A description save returns to the existing snapshot page, also after a failed write.
+    describe: bool,
 }
 
 impl Job {
@@ -183,6 +185,7 @@ impl Job {
             matches!(request, Request::Install { .. } | Request::InstallWindows { .. } | Request::InstallMacos { .. })
                 .then(|| Arc::new(AtomicBool::new(false)));
         let macos = matches!(request, Request::InstallMacos { .. });
+        let describe = matches!(request, Request::Describe(..));
         let start = matches!(request, Request::Start { .. } | Request::StartDisposable { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
@@ -198,7 +201,7 @@ impl Job {
             let result = run(&expected, &library, request, update);
             let _ = sender.send(result);
         });
-        Self { machine, phase, cancel, result, start, macos }
+        Self { machine, phase, cancel, result, start, macos, describe }
     }
 
     pub fn show(&self, ui: &mut Ui) {
@@ -726,10 +729,13 @@ impl Desktop {
             let id = job.machine.id;
             let name = job.machine.config.name.clone();
             let started = job.start;
+            let describe = job.describe;
             self.job = None;
             let reload = self.manager.reload();
             self.next_probe = None;
-            self.page = None;
+            if !describe {
+                self.page = None;
+            }
             self.devices = None;
             self.selected_devices = Passthrough::default();
             let mut restored_hardware = false;
@@ -797,23 +803,18 @@ impl Desktop {
                     self.page = Some(Page::Snapshots(Snapshots { tree, ..Default::default() }));
                     String::new()
                 }
-                Ok(Outcome::Described(tree)) => {
-                    let page = if let Some(Page::Snapshots(view)) = &mut self.page {
-                        view.description = None;
-                        Some(view)
-                    } else {
-                        None
-                    };
-                    match tree {
-                        Ok(tree) => {
-                            if let Some(view) = page {
-                                view.tree = tree;
-                            }
-                            "Snapshot description saved.".into()
+                Ok(Outcome::Described(tree)) => match tree {
+                    Ok(tree) => {
+                        if self.selection == Some(id)
+                            && let Some(Page::Snapshots(view)) = &mut self.page
+                        {
+                            view.tree = tree;
+                            view.description = None;
                         }
-                        Err(error) => format!("Description saved, but reading the snapshot list failed: {error}"),
+                        "Snapshot description saved.".into()
                     }
-                }
+                    Err(error) => format!("Description saved, but reading the snapshot list failed: {error}"),
+                },
                 Ok(Outcome::RestoreCommittedListFailed(message)) => {
                     restored_hardware = true;
                     message
@@ -861,7 +862,7 @@ impl Desktop {
             self.refresh_settings(id);
             if let Err(error) = reload {
                 self.message = format!("{}  Reload failed. {error}", self.message);
-            } else if self.manager.get(id).is_err() {
+            } else if self.manager.get(id).is_err() && (!describe || self.selection == Some(id)) {
                 self.page = None;
                 self.selection = self.manager.machines().first().map(|m| m.id);
             }
@@ -1741,4 +1742,78 @@ fn snapshot_description_editor_can_clear_but_cannot_change_a_running_guest() {
         &*result.borrow(),
         Response::Run(Request::Describe(name, text)) if name == "Before updates" && text.is_empty()
     ));
+}
+
+#[test]
+fn snapshot_description_completion_keeps_the_view_and_only_updates_the_selected_machine() {
+    use boxcraft_engine::Definition;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("library.json"))).unwrap();
+    let mut machine = |name: &str| {
+        let id =
+            manager.create(Definition { name: name.into(), cpus: 1, memory_mib: 512, ..Default::default() }).unwrap();
+        manager.get(id).unwrap().clone()
+    };
+    let original = machine("Original");
+    let other = machine("Other");
+    let ctx = Context::default();
+    let mut desktop = Desktop::new(&ctx, manager, None);
+    let report = |desktop: &mut Desktop, outcome: ResultOfJob| {
+        let (tx, result) = mpsc::channel();
+        tx.send(outcome).unwrap();
+        desktop.job = Some(Job {
+            machine: original.clone(),
+            phase: Default::default(),
+            cancel: None,
+            result,
+            start: false,
+            macos: false,
+            describe: true,
+        });
+        let _ = ctx.run_ui(Default::default(), |ui| desktop.poll_storage(ui.ctx()));
+    };
+    let open = |desktop: &mut Desktop, id, draft: &str| {
+        desktop.select(Some(id));
+        desktop.page = Some(Page::Snapshots(Snapshots {
+            description: Some(Description {
+                name: "Before updates".into(),
+                original: String::new(),
+                draft: draft.into(),
+            }),
+            ..Default::default()
+        }));
+    };
+    let tree = SnapshotTree { note: Some("Refreshed tree".into()), ..Default::default() };
+    open(&mut desktop, original.id, "Keep this draft");
+    report(&mut desktop, Err("Could not write the description".into()));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.description.as_ref().is_some_and(|d| d.draft == "Keep this draft")
+        ),
+        "a failed save must keep the page and draft"
+    );
+    assert_eq!(desktop.message, "Could not write the description");
+
+    report(&mut desktop, Ok(Outcome::Described(Ok(tree.clone()))));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.description.is_none() && view.tree == tree
+        ),
+        "a successful save must update the tree and keep the page open"
+    );
+
+    open(&mut desktop, other.id, "Other machine draft");
+    report(&mut desktop, Ok(Outcome::Described(Ok(tree))));
+    assert_eq!(desktop.selection, Some(other.id));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.tree == SnapshotTree::default()
+                && view.description.as_ref().is_some_and(|d| d.draft == "Other machine draft")
+        ),
+        "a late completion must not change a different machine's page"
+    );
 }
