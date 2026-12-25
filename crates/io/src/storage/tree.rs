@@ -466,10 +466,21 @@ pub fn before_with_preview(dir: &Path, disk: &[String], change: &Change, picture
     let mut plan = Plan::default();
     edit(dir, disk, |record| {
         if let Some(name) = change.create {
-            let entry = Entry { taken: now(), parent: record.current.clone(), preview, ..Default::default() };
-            record.snapshots.insert(name.to_owned(), entry.clone());
-            record.current = Origin::Snapshot(name.to_owned());
-            record.restoring = None;
+            let mut entry = Entry { taken: now(), parent: record.current.clone(), preview, ..Default::default() };
+            if change.delete.is_empty() {
+                record.snapshots.insert(name.to_owned(), entry.clone());
+                record.current = Origin::Snapshot(name.to_owned());
+                record.restoring = None;
+            } else {
+                // A create-and-prune is replayed from the journal. Do not write a transient extra
+                // entry to the tree: at the cap, the next load would reject the entire record.
+                while let Origin::Snapshot(parent) = &entry.parent {
+                    if !change.delete.iter().any(|name| name == parent) {
+                        break;
+                    }
+                    entry.parent = record.origin(parent);
+                }
+            }
             plan.created = Some(entry);
         }
         if let Some((from, to)) = change.rename {
@@ -814,10 +825,19 @@ mod tests {
         f.create("Auto 2026-12-20 08.31.55");
         let pruned = ["Auto 2026-12-20 08.31.55".to_owned()];
         let change = Change { create: Some("Auto 2026-12-21 08.31.55"), delete: &pruned, ..Default::default() };
+        let before_shape = f.shape();
+        before(f.path(), &f.disk, &change);
+        assert_eq!(f.shape(), before_shape);
+        failed(f.path(), &f.disk, &change);
+        assert_eq!(f.shape(), before_shape);
+
         let plan = before(f.path(), &f.disk, &change);
         f.disk = vec!["Auto 2026-12-21 08.31.55".into()];
         after(f.path(), &f.disk, &change, &plan);
-        assert_eq!(f.shape(), "Auto 2026-12-21 08.31.55<- current<Auto 2026-12-21 08.31.55");
+        let after_shape = "Auto 2026-12-21 08.31.55<- current<Auto 2026-12-21 08.31.55";
+        assert_eq!(f.shape(), after_shape);
+        after(f.path(), &f.disk, &change, &plan);
+        assert_eq!(f.shape(), after_shape);
     }
 
     #[test]
