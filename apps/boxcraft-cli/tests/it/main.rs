@@ -150,6 +150,67 @@ fn installer_suggestions_respect_overrides_and_do_not_store_paths() {
 }
 
 #[test]
+fn mcp_installer_plan_reports_the_same_guided_availability_as_cli() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    // Planning matches catalog sizes only. Sparse files exercise that hint without downloading media.
+    let alpine = boxcraft_engine::catalog::IMAGES.iter().find(|image| image.id == "alpine-arm").unwrap();
+    let extended = boxcraft_engine::catalog::IMAGES.iter().find(|image| image.id == "alpine-extended").unwrap();
+    for (name, size, has_recipe) in [
+        (alpine.filename, alpine.iso_size, false),
+        (extended.filename, extended.iso_size, true),
+        ("unknown.iso", 4096, false),
+    ] {
+        let iso = dir.path().join(name);
+        std::fs::File::create(&iso).unwrap().set_len(size).unwrap();
+        let cli = boxcraft().arg("plan").arg(&iso).output().unwrap();
+        assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+        let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(cli["guided_recipe"], has_recipe, "{name}");
+        assert_eq!(cli["guided_here"], has_recipe && cfg!(all(target_os = "linux", target_arch = "x86_64")), "{name}");
+        if !has_recipe && size > 4096 {
+            assert!(cli["guidance"].as_str().unwrap().contains("No guided setup recipe matches this image size"));
+        }
+
+        let mut server = boxcraft()
+            .arg("mcp")
+            .arg("--automation-read-root")
+            .arg(dir.path())
+            .arg("--automation-write-root")
+            .arg(&out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = server.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"plan_installer","arguments":{"iso":iso}},"id":2}),
+        ] {
+            writeln!(input, "{message}").unwrap();
+        }
+        drop(input);
+        let response = server.wait_with_output().unwrap();
+        assert!(response.status.success());
+        let reply = std::str::from_utf8(&response.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == 2)
+            .unwrap();
+        let mcp: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        for key in ["guided_recipe", "guided_here", "guidance"] {
+            assert_eq!(mcp[key], cli[key], "{name}: {key}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+}
+
+#[test]
 fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
     use serde_json::json;
 
