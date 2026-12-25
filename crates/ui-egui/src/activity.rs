@@ -1,6 +1,6 @@
 //! The sampler belongs to a single attached console. Discard its inbox when the view changes.
 use super::*;
-use boxcraft_engine::{Activity, GuestInfo};
+use boxcraft_engine::{Activity, DiskHistory, DiskRate, GuestInfo};
 use std::{collections::VecDeque, sync::mpsc, time::Instant};
 
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -21,6 +21,7 @@ pub(super) struct Meter {
     last: Option<Activity>,
     guest: Option<Guest>,
     cpu: CpuHistory,
+    disk: DiskHistory,
 }
 
 impl Meter {
@@ -65,6 +66,10 @@ impl Meter {
         &self.cpu.percent
     }
 
+    pub fn disk(&self) -> &VecDeque<DiskRate> {
+        self.disk.rates()
+    }
+
     fn receive(&mut self) {
         while let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -80,6 +85,7 @@ impl Meter {
                             cpus: sample.cpus,
                         })
                     }));
+                    self.disk.sample(time, running);
                     if sample.as_ref().is_none_or(|sample| sample.state != "running") {
                         self.guest = None;
                     }
@@ -139,7 +145,7 @@ pub(super) fn bytes(value: u64) -> String {
     format!("{:.1} TiB", amount / 1024.)
 }
 
-pub(super) fn show(ui: &mut Ui, sample: &Activity, cpu: &VecDeque<u8>) {
+pub(super) fn show(ui: &mut Ui, sample: &Activity, cpu: &VecDeque<u8>, disk: &VecDeque<DiskRate>) {
     if let Some(current) = cpu.back() {
         section(ui, "Guest CPU activity");
         Text::new(format!("{current}% of virtual CPU capacity")).show(ui);
@@ -151,14 +157,43 @@ pub(super) fn show(ui: &mut Ui, sample: &Activity, cpu: &VecDeque<u8>) {
     }
     section(ui, "Disk activity");
     Text::new(format!("{} read   ·   {} written", bytes(sample.read_bytes), bytes(sample.written_bytes))).show(ui);
+    if !disk.is_empty() {
+        let peak = disk.iter().map(|sample| sample.read.max(sample.write)).max().unwrap_or(0).max(1);
+        if disk.len() > 1 {
+            caption(ui, &format!("Shared scale: 0 to {}/s", bytes(peak)));
+        }
+        disk_series(ui, "Read", disk.iter().map(|sample| sample.read), peak);
+        disk_series(ui, "Write", disk.iter().map(|sample| sample.write), peak);
+    }
     if let Some(memory) = memory(sample) {
         section(ui, "Guest memory");
         Text::new(memory).show(ui);
     }
 }
 
+fn disk_series(ui: &mut Ui, direction: &str, samples: impl Iterator<Item = u64>, peak: u64) {
+    let samples: Vec<_> = samples.collect();
+    let Some(current) = samples.last() else { return };
+    Text::new(format!("{direction}: {}/s", bytes(*current))).show(ui);
+    if samples.len() > 1 {
+        graph(
+            ui,
+            samples.iter().map(|&rate| rate as f32 / peak as f32),
+            samples.len(),
+            &format!("Disk {direction} history, from 0 to {}/s", bytes(peak)),
+        );
+        let values = samples.iter().map(|&rate| format!("{}/s", bytes(rate))).collect::<Vec<_>>().join(" · ");
+        caption(ui, &format!("{direction} samples, oldest first: {values}"));
+    }
+}
+
 /// Plot this overview's own vCPU samples. The adjacent text also gives every value and its order.
 fn cpu_graph(ui: &mut Ui, samples: &VecDeque<u8>) {
+    graph(ui, samples.iter().map(|&p| f32::from(p) / 100.), samples.len(), "CPU history from 0 to 100 percent");
+}
+
+// The caller names the scale and supplies matching text rather than encoding meaning in colour.
+fn graph(ui: &mut Ui, samples: impl Iterator<Item = f32>, count: usize, label: &str) {
     let (height, inset, width, ink) = {
         let env = craft_ui::runtime::env::Env::of(ui);
         let t = &env.tokens;
@@ -175,15 +210,14 @@ fn cpu_graph(ui: &mut Ui, samples: &VecDeque<u8>) {
         return;
     }
     let points = samples
-        .iter()
         .enumerate()
-        .map(|(i, p)| {
-            let x = i as f32 / (samples.len() - 1) as f32;
-            egui::pos2(rect.left() + rect.width() * x, rect.bottom() - rect.height() * (f32::from(*p) / 100.))
+        .map(|(i, fraction)| {
+            let x = i as f32 / (count - 1) as f32;
+            egui::pos2(rect.left() + rect.width() * x, rect.bottom() - rect.height() * fraction)
         })
         .collect();
     ui.painter().add(egui::Shape::line(points, egui::Stroke::new(width, ink)));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "CPU history from 0 to 100 percent"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
 }
 
 /// Configured against balloon-adjusted memory, for a session that has a balloon.
