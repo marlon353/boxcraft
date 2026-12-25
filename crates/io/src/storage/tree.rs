@@ -178,6 +178,7 @@ impl SnapshotTree {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Change<'a> {
     pub create: Option<&'a str>,
+    pub create_description: Option<&'a str>,
     pub restore: Option<&'a str>,
     pub delete: &'a [String],
     pub rename: Option<(&'a str, &'a str)>,
@@ -427,10 +428,7 @@ pub(super) fn describe(dir: &Path, disk: &[String], name: &str, text: &str) -> R
     if !disk.iter().any(|known| known == name) {
         return Err(super::Error::Disk(format!("No snapshot named {name:?}")));
     }
-    let description = text.trim();
-    if description.chars().count() > 256 || text.chars().any(char::is_control) {
-        return Err(super::Error::Disk("Use up to 256 characters on one line for a snapshot description".into()));
-    }
+    let description = clean_description(text)?;
     let (mut record, unreadable) = load(dir);
     if let Some(note) = unreadable {
         return Err(super::Error::Disk(note));
@@ -440,12 +438,45 @@ pub(super) fn describe(dir: &Path, disk: &[String], name: &str, text: &str) -> R
         return Ok(());
     }
     record.snapshots.entry(name.into()).or_default().description = description.into();
-    let bytes = serde_json::to_vec_pretty(&record)?;
+    save_description_record(dir, &record)
+}
+
+pub(super) fn clean_description(text: &str) -> Result<&str, super::Error> {
+    let description = text.trim();
+    if description.chars().count() > 256 || text.chars().any(char::is_control) {
+        return Err(super::Error::Disk("Use up to 256 characters on one line for a snapshot description".into()));
+    }
+    Ok(description)
+}
+
+fn save_description_record(dir: &Path, record: &Record) -> Result<(), super::Error> {
+    let bytes = serde_json::to_vec_pretty(record)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(super::Error::Disk("The snapshot record is too large to save another description".into()));
     }
     craft_atomic::atomic_write(&dir.join(FILE), &bytes)?;
     Ok(())
+}
+
+/// For a requested description, save the record before publishing the disk change. A write failure
+/// must not silently drop the user's text. An unpublished snapshot remains invisible on reload.
+#[cfg(any(qcow_store, target_os = "windows"))]
+pub(super) fn prepare_offline(dir: &Path, disk: &[String], change: &Change) -> Result<Plan, super::Error> {
+    let (Some(name), Some(description)) = (change.create, change.create_description) else {
+        return Ok(before(dir, disk, change));
+    };
+    let (mut record, unreadable) = load(dir);
+    if let Some(note) = unreadable {
+        return Err(super::Error::Disk(note));
+    }
+    record.reconcile(&disk.iter().map(String::as_str).collect());
+    let entry =
+        Entry { taken: now(), parent: record.current.clone(), description: description.into(), ..Default::default() };
+    record.snapshots.insert(name.into(), entry.clone());
+    record.current = Origin::Snapshot(name.into());
+    record.restoring = None;
+    save_description_record(dir, &record)?;
+    Ok(Plan { created: Some(entry) })
 }
 
 /// Call just before the disk changes, with the names on disk now.
@@ -540,6 +571,17 @@ mod tests {
     use proptest::option;
     use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
     use proptest::sample::{select, subsequence};
+
+    #[cfg(any(qcow_store, target_os = "windows"))]
+    #[test]
+    fn a_described_create_refuses_to_replace_an_unreadable_snapshot_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, b"unreadable snapshot record").unwrap();
+        let create = Change { create: Some("New"), create_description: Some("Keep this note"), ..Default::default() };
+        assert!(prepare_offline(dir.path(), &[], &create).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"unreadable snapshot record");
+    }
 
     #[cfg(qcow_store)]
     #[test]
