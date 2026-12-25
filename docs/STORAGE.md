@@ -858,6 +858,7 @@ To carry a powered-off QEMU machine together with all attached data disks, its f
 ```
 
 - **Manifest-first and SHA-256 verified.** The first POSIX ustar member is `manifest.json` (<= 1 MiB), so `inspect` reads machine settings, disk sizes, snapshot names, UEFI variable status and exclusions without extracting any disk bytes. `import-archive` verifies every member's size and SHA-256 digest, checks every QCOW2 image (refusing backing files, external data, encryption and live-memory snapshots), assigns fresh machine and disk IDs, remaps snapshot metadata and registers the machine atomically.
+- **Creation time.** The new inventory entry records when the archive was imported, not when the source machine was created.
 - **No silent secrets or host-local leakage.** TPM state is never archived (a machine with TPM on requires `--without-tpm` and imports with TPM off), encrypted disks and live-memory snapshots are refused, UEFI variables are left out unless `--include-uefi-vars` is passed explicitly, and network mode resets to `Disconnected` with host-local port forwards, shared folders, clipboard sharing, remote display, render node, logs and captures stripped.
 
 ### Export a machine that has a TPM
