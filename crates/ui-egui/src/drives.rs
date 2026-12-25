@@ -1771,7 +1771,9 @@ fn snapshot_description_completion_keeps_the_view_and_only_updates_the_selected_
             macos: false,
             describe: true,
         });
-        let _ = ctx.run_ui(Default::default(), |ui| desktop.poll_storage(ui.ctx()));
+        let mut output = ctx.run_ui(Default::default(), |ui| desktop.poll_storage(ui.ctx()));
+        // This headless test does not paint the frame or use its font atlas.
+        output.textures_delta.clear();
     };
     let open = |desktop: &mut Desktop, id, draft: &str| {
         desktop.select(Some(id));
