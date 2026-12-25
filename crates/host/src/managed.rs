@@ -6,7 +6,9 @@ use crate::{
     live::{Process, add_devices},
 };
 use boxcraft_model::tools::{self, Tool};
-use boxcraft_model::{Architecture, Clipboard, Clock, Definition, DiskController, Forward, MachineId, Network, Share};
+use boxcraft_model::{
+    Architecture, BootOrder, Clipboard, Clock, Definition, DiskController, Forward, MachineId, Network, Share,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -2169,16 +2171,21 @@ fn floppy_image(path: &Path) -> Result<String, String> {
 /// its disc drives and disks can fill the IDE ports. It has no boot index, so firmware never tries it.
 fn driver_drive(cmd: &mut Command, path: &Path) -> Result<(), String> {
     let mut disc = Command::new("");
-    optical(&mut disc, path, 4, Some((4, true)))?;
+    optical(&mut disc, path, 4, OpticalBus::Scsi { boot: 4, usb: true })?;
     for arg in disc.get_args() {
         cmd.arg(arg.to_string_lossy().trim_end_matches(",bootindex=4"));
     }
     Ok(())
 }
 
-/// `scsi` is the boot index of a disc on the Arm board, with the device that carries it: a drive on the
-/// SCSI controller, or a USB drive for Windows, whose installer has no VirtIO driver. A PC has the disc on IDE.
-fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) -> Result<(), String> {
+/// Arm uses SCSI, or USB for a Windows installer without VirtIO drivers. A PC uses IDE or SATA.
+enum OpticalBus {
+    Pc,
+    PcFirst { legacy: bool },
+    Scsi { boot: u8, usb: bool },
+}
+
+fn optical(cmd: &mut Command, path: &Path, index: u8, bus: OpticalBus) -> Result<(), String> {
     let file = path.canonicalize().map_err(text)?;
     regular(&file).map_err(text)?;
     if !file.extension().is_some_and(|s| s.eq_ignore_ascii_case("iso")) {
@@ -2188,12 +2195,21 @@ fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) 
     // Windows gives the resolved path a prefix QEMU does not take.
     let name = name.strip_prefix(r"\\?\").unwrap_or(&name);
     let lock = crate::portal_lock(name);
-    if let Some((boot, usb)) = scsi {
-        let device = if usb {
-            format!("usb-storage,drive=optical{index},bus=pointer.0,removable=on,bootindex={boot}")
-        } else {
-            format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}")
-        };
+    let device = match bus {
+        OpticalBus::Pc => None,
+        OpticalBus::PcFirst { legacy } => {
+            // The first optical drive occupies port 2 on Q35, or the secondary master on the legacy PC.
+            let bus = if legacy { 1 } else { 2 };
+            Some(format!("ide-cd,drive=optical{index},bus=ide.{bus},unit=0,bootindex=0"))
+        }
+        OpticalBus::Scsi { boot, usb: true } => {
+            Some(format!("usb-storage,drive=optical{index},bus=pointer.0,removable=on,bootindex={boot}"))
+        }
+        OpticalBus::Scsi { boot, usb: false } => {
+            Some(format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}"))
+        }
+    };
+    if let Some(device) = device {
         cmd.arg("-drive")
             .arg(format!("if=none,id=optical{index},media=cdrom,readonly=on,format=raw,file={name}{lock}"))
             .arg("-device")
@@ -2492,15 +2508,18 @@ impl DiskBus {
     /// a VirtIO or NVMe disk has a fixed PCI slot, and when it is to boot first it is named to the firmware,
     /// so that OVMF tries it before the network once a change of controller has put its entry last. A start
     /// that boots a floppy or an installer first leaves the order to `-boot`, as a SATA disk does.
-    fn system(self, pc: bool, first: bool) -> String {
-        let index = if first { ",bootindex=1" } else { "" };
+    fn system(self, pc: bool, first: bool, explicit_order: bool) -> String {
+        let index = if first || explicit_order { ",bootindex=1" } else { "" };
         let addr = slot::SYSTEM_DISK;
         match (self, pc) {
             (Self::Nvme, false) => "nvme,drive=system,serial=boxcraft-system,bootindex=1".into(),
             (Self::VirtioBlock, false) => "virtio-blk-pci,drive=system,bootindex=1".into(),
             (Self::Nvme, true) => format!("nvme,drive=system,serial=boxcraft-system,addr={addr:#04x}{index}"),
             (Self::VirtioBlock, true) => format!("{VIRTIO_BLOCK},drive=system,addr={addr:#04x}{index}"),
-            (Self::Sata | Self::Ide, _) => "ide-hd,bus=ide.0,unit=0,drive=system".into(),
+            (Self::Sata | Self::Ide, _) => {
+                let index = if explicit_order { index } else { "" };
+                format!("ide-hd,bus=ide.0,unit=0,drive=system{index}")
+            }
         }
     }
 
@@ -2787,7 +2806,14 @@ fn command_with_backing(
     if cfg.agent_channel() || !run.clipboard.is_off() {
         cmd.args(AGENT);
     }
-    // The Arm board has no boot order: its firmware follows each drive's boot index instead.
+    // A floppy or an installer retains its existing one-shot behavior. A normal x86 boot with an
+    // explicit order uses indices for both devices, including on firmware that ignores legacy order.
+    let optical_first = !arm
+        && !run.floppy
+        && !plan.installer
+        && plan.setup.is_none()
+        && plan.optical.is_some()
+        && cfg.boot_order == BootOrder::Optical;
     if !arm {
         let order = match (run.floppy, plan.optical.is_some() && plan.installer) {
             // A floppy in the drive boots first and falls through to disk when ejected.
@@ -2800,7 +2826,7 @@ fn command_with_backing(
         } else {
             "on"
         };
-        cmd.arg("-boot").arg(format!("{order},menu={menu}"));
+        cmd.arg("-boot").arg(if optical_first { format!("menu={menu}") } else { format!("{order},menu={menu}") });
     }
     // QEMU locks the image against a second writer, except on Windows, where it cannot: there the
     // client that started the guest keeps the disk's lease for as long as QEMU runs.
@@ -2826,7 +2852,7 @@ fn command_with_backing(
     }
     let bus = DiskBus::of(cfg);
     let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
-    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first));
+    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -2872,7 +2898,14 @@ fn command_with_backing(
         ));
     }
     if let Some(path) = plan.optical {
-        optical(&mut cmd, path, 2, arm.then_some((if plan.installer { 0 } else { 2 }, windows_arm)))?;
+        let bus = if arm {
+            OpticalBus::Scsi { boot: if plan.installer { 0 } else { 2 }, usb: windows_arm }
+        } else if optical_first {
+            OpticalBus::PcFirst { legacy: ide }
+        } else {
+            OpticalBus::Pc
+        };
+        optical(&mut cmd, path, 2, bus)?;
     }
     // QEMU's own default is base=utc, so an untouched machine keeps the arguments it always had.
     if cfg.clock == Clock::Local {
@@ -2945,14 +2978,19 @@ fn command_with_backing(
     if let Some(setup) = &plan.setup {
         if let Some(seed) = setup.seed {
             // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
-            optical(&mut cmd, seed, 3, arm.then_some((3, windows_arm)))?;
+            optical(
+                &mut cmd,
+                seed,
+                3,
+                if arm { OpticalBus::Scsi { boot: 3, usb: windows_arm } } else { OpticalBus::Pc },
+            )?;
         }
         if let Some(drivers) = setup.drivers {
             if arm && !windows_arm {
                 return Err("A driver disc is attached only for Windows.".into());
             }
             if arm {
-                optical(&mut cmd, drivers, 4, Some((4, true)))?;
+                optical(&mut cmd, drivers, 4, OpticalBus::Scsi { boot: 4, usb: true })?;
                 // Windows reports the end of setup here once the disc's VirtIO serial driver is in it.
                 if !cmd.get_args().any(|arg| arg == "virtio-serial-pci") {
                     cmd.args(["-device", "virtio-serial-pci"]);
@@ -4244,6 +4282,67 @@ fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
     assert_eq!(options(BootMenu::Show, false), "order=c,menu=on");
     assert_eq!(options(BootMenu::Hide, false), "order=c,menu=off");
     assert_eq!(options(BootMenu::Hide, true), "order=c,menu=on");
+}
+
+#[test]
+fn optical_first_uses_explicit_firmware_order_only_for_attached_pc_disk_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    let iso = dir.path().join("boot.iso");
+    let floppy = dir.path().join("boot.img");
+    std::fs::write(&image, "").unwrap();
+    std::fs::write(&iso, "").unwrap();
+    File::create(&floppy).unwrap().set_len(1_474_560).unwrap();
+    let options = |boot_order, controller, optical, installer, floppy| {
+        let config = Definition {
+            architecture: Architecture::X86_64,
+            boot_order,
+            disk_controller: controller,
+            ..Default::default()
+        };
+        preview(&Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical,
+            installer,
+            disc_prompt: false,
+            floppy,
+            setup: None,
+        })
+        .unwrap()
+    };
+    let has = |args: &[String], bit: &str| args.iter().any(|arg| arg.contains(bit));
+    for (controller, port) in [
+        (DiskController::Sata, "ide.2"),
+        (DiskController::Ide, "ide.1"),
+        (DiskController::Nvme, "ide.2"),
+        (DiskController::Virtio, "ide.2"),
+    ] {
+        let default = options(BootOrder::Default, controller, Some(&iso), false, None);
+        let preferred = options(BootOrder::Optical, controller, Some(&iso), false, None);
+        assert!(has(&default, "order=c,menu=on"));
+        assert!(!has(&preferred, "order=c"));
+        assert!(has(&preferred, &format!("ide-cd,drive=optical2,bus={port},unit=0,bootindex=0")));
+        assert!(preferred.iter().any(|arg| arg.contains("drive=system") && arg.ends_with("bootindex=1")));
+        for (media, install, floppy) in [
+            (None, false, None),
+            (Some(iso.as_path()), true, None),
+            (Some(iso.as_path()), false, Some((floppy.as_path(), false))),
+        ] {
+            assert_eq!(
+                options(BootOrder::Default, controller, media, install, floppy),
+                options(BootOrder::Optical, controller, media, install, floppy)
+            );
+        }
+    }
 }
 
 #[test]
