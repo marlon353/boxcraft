@@ -1754,6 +1754,9 @@ fn unsupported_sound(linux: bool, macos: bool, sound: bool) -> Option<(&'static 
 /// all. What a start finds missing on the host, such as swtpm, is not here: installing it fixes the start.
 pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     let mut refused = Vec::new();
+    if cfg.watchdog && cfg.architecture.resolved() == Architecture::Aarch64 {
+        refused.push(("watchdog", boxcraft_model::Invalid::WatchdogArchitecture.to_string()));
+    }
     if cfg.tpm
         && let Err(why) = crate::tpm_offered(cfg.architecture)
     {
@@ -1918,6 +1921,8 @@ pub mod slot {
     pub const RNG: u8 = 0x04;
     /// A VirtIO or NVMe system disk on the PC. Its data disks follow in the next three slots.
     pub const SYSTEM_DISK: u8 = 0x05;
+    /// The opt-in guest watchdog, away from the low addresses used for automatic assignment.
+    pub const WATCHDOG: u8 = 0x1e;
 }
 
 // The VirtIO devices added since the PC got a fixed layout are VirtIO 1.0 only, with the device IDs the
@@ -2112,6 +2117,16 @@ fn command_with_backing(
     // Ahead of every device that takes a free slot, so its own slot is never taken.
     if cfg.rng {
         cmd.args(rng_args());
+    }
+    if cfg.watchdog && plan.setup.is_none() && !plan.installer {
+        if arm {
+            return Err(boxcraft_model::Invalid::WatchdogArchitecture.to_string());
+        }
+        if cfg.guest_reset != boxcraft_model::GuestReset::Restart {
+            return Err(boxcraft_model::Invalid::WatchdogReset.to_string());
+        }
+        cmd.arg("-device").arg(format!("i6300esb,addr={:#04x}", slot::WATCHDOG));
+        cmd.args(["-action", "watchdog=reset"]);
     }
     // A detached QEMU is a forked process that never ran exec. Saving the state of Apple's interrupt
     // controller there first uses a system class, which the Objective-C runtime answers by ending the
@@ -3528,6 +3543,62 @@ fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
     assert_eq!(options(BootMenu::Show, false), "order=c,menu=on");
     assert_eq!(options(BootMenu::Hide, false), "order=c,menu=off");
     assert_eq!(options(BootMenu::Hide, true), "order=c,menu=on");
+}
+
+#[test]
+fn watchdog_is_opt_in_for_x86_disk_boot_and_does_not_move_other_devices() {
+    use boxcraft_model::GuestReset;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    std::fs::write(&image, "").unwrap();
+    let devices = Passthrough::default();
+    let boot = |arch, watchdog, installer, setup, guest_reset| {
+        let config = Definition { architecture: arch, watchdog, guest_reset, ..Default::default() };
+        preview(&Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &devices,
+            optical: None,
+            installer,
+            disc_prompt: false,
+            floppy: None,
+            setup,
+        })
+    };
+    let setup = || Setup {
+        kernel: None,
+        initrd: None,
+        restarts: false,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
+    for arch in [Architecture::X86, Architecture::X86_64] {
+        let without = boot(arch, false, false, None, GuestReset::Restart).unwrap();
+        let with = boot(arch, true, false, None, GuestReset::Restart).unwrap();
+        let position = with
+            .windows(2)
+            .position(|args| args[0] == "-device" && args[1].starts_with("i6300esb,addr="))
+            .expect("only the opted-in disk boot gets a watchdog");
+        assert_eq!(&with[position + 2..position + 4], ["-action", "watchdog=reset"]);
+        assert_eq!([&with[..position], &with[position + 4..]].concat(), without);
+        for (installer, guided) in [(true, false), (false, true)] {
+            let with = boot(arch, true, installer, guided.then(setup), GuestReset::Restart).unwrap();
+            let without = boot(arch, false, installer, guided.then(setup), GuestReset::Restart).unwrap();
+            assert_eq!(with, without);
+        }
+    }
+    assert!(boot(Architecture::Aarch64, true, false, None, GuestReset::Restart).unwrap_err().contains("x86 QEMU"));
+    assert!(boot(Architecture::X86_64, true, false, None, GuestReset::Shutdown).unwrap_err().contains("Restart"));
 }
 
 #[test]
