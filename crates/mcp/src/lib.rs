@@ -234,7 +234,11 @@ impl LibraryTools {
         let data = match name {
             "host_capabilities" => json!(Host::probe()),
             "list_bridges" => json!(boxcraft_engine::bridging()),
-            "plan_installer" => json!(plan_install(&file("iso", Access::Read)?)?),
+            "plan_installer" => {
+                let iso = file("iso", Access::Read)?;
+                let plan = plan_install(&iso)?;
+                boxcraft_engine::installer_plan_report(&iso, plan)
+            }
             "machine_log" => {
                 let id = id()?;
                 let log = open()?.launch_log(id)?;
