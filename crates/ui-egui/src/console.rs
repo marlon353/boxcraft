@@ -1,7 +1,7 @@
 use super::*;
 use crate::commands::{self, Command, Options};
 use crate::viewer::{self, Choice, View};
-use boxcraft_engine::{Control, Frame, LiveSession, Notice, SurfaceUpdate};
+use boxcraft_engine::{ConsoleReleaseShortcut, Control, Frame, LiveSession, Notice, SurfaceUpdate};
 use craft_ui::display::Elide;
 use egui::{Color32, Event as Input, Key, TextureHandle, TextureOptions, ViewportCommand};
 use std::collections::BTreeSet;
@@ -229,14 +229,24 @@ fn a_dropped_file_suggests_a_guest_path_and_other_input_does_not() {
 pub struct Rules {
     /// A click on the display gives the guest input. Off: only the capture key does.
     pub click_captures: bool,
+    pub release_shortcut: ConsoleReleaseShortcut,
     pub ask_before_reset: bool,
     pub ask_before_power_off: bool,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { click_captures: true, ask_before_reset: true, ask_before_power_off: true }
+        Self {
+            click_captures: true,
+            release_shortcut: ConsoleReleaseShortcut::default(),
+            ask_before_reset: true,
+            ask_before_power_off: true,
+        }
     }
+}
+
+pub(super) fn release_held(shortcut: ConsoleReleaseShortcut, modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl && modifiers.alt && (shortcut == ConsoleReleaseShortcut::CtrlAlt || modifiers.shift)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1150,7 +1160,8 @@ impl Running {
         // If the bounded queue fills, retry releases before processing fresh input.
         if (!self.captured && (!self.pressed.is_empty() || self.pointer.2 != 0))
             || (self.captured
-                && (self.status != "Running" || ctx.input(|i| !i.focused || i.modifiers.ctrl && i.modifiers.alt)))
+                && (self.status != "Running"
+                    || ctx.input(|i| !i.focused || release_held(self.rules.release_shortcut, i.modifiers))))
         {
             self.release();
         }
@@ -1757,30 +1768,31 @@ impl Running {
                         Divider::vertical().show(ui);
                     }
                     Icon::new(IconId::new("keyboard").into()).show(ui);
+                    let release = self.rules.release_shortcut.label();
                     let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
-                        "Esc to cancel"
+                        "Esc to cancel".into()
                     } else if paused {
-                        "Paused  ·  Ctrl+P to resume"
+                        "Paused  ·  Ctrl+P to resume".into()
                     } else if terminal && !self.serial.connected() {
-                        "The serial terminal is not connected"
+                        "The serial terminal is not connected".into()
                     } else if terminal && self.captured {
-                        "Serial terminal has input  ·  Ctrl+Alt to release"
+                        format!("Serial terminal has input  ·  {release} to release")
                     } else if terminal && self.rules.click_captures {
-                        "Click or Ctrl+G to type in the serial terminal"
+                        "Click or Ctrl+G to type in the serial terminal".into()
                     } else if terminal {
-                        "Ctrl+G to type in the serial terminal"
+                        "Ctrl+G to type in the serial terminal".into()
                     } else if self.captured && self.relative() {
-                        "Guest has input and the pointer  ·  Ctrl+Alt to release"
+                        format!("Guest has input and the pointer  ·  {release} to release")
                     } else if self.captured {
-                        "Guest has input  ·  Ctrl+Alt to release"
+                        format!("Guest has input  ·  {release} to release")
                     } else if !self.rules.click_captures {
-                        "Ctrl+G to send input"
+                        "Ctrl+G to send input".into()
                     } else if view.actual() {
-                        "Click to enter   ·   Middle-drag to pan"
+                        "Click to enter   ·   Middle-drag to pan".into()
                     } else {
-                        "Click or Ctrl+G to send input"
+                        "Click or Ctrl+G to send input".into()
                     };
-                    Text::new(commands::host_keys(hint)).show(ui);
+                    Text::new(commands::host_keys(&hint)).show(ui);
                     if !terminal && let Some(frame) = self.frame.as_ref() {
                         Divider::vertical().show(ui);
                         let scale = if view.actual() {
@@ -1932,7 +1944,7 @@ impl Running {
         });
     }
     /// The serial terminal in the console's central area. Typing goes to the guest's serial port while
-    /// the console has input, as it goes to the display otherwise, and Ctrl+Alt takes it back.
+    /// the console has input, as it goes to the display otherwise, and the release shortcut takes it back.
     fn terminal(&mut self, ui: &mut Ui, block_input: bool) {
         let available =
             !block_input && self.confirm.is_none() && !self.closing && self.transfer.is_none() && self.typing.is_none();
@@ -1965,6 +1977,10 @@ impl Running {
         }
     }
     fn serial_input(&mut self, ui: &mut Ui, area: egui::Rect) {
+        if ui.input(|i| release_held(self.rules.release_shortcut, i.modifiers)) {
+            self.release();
+            return;
+        }
         let keys = craft_ui::runtime::keys::pass_events(ui.ctx());
         if self.wait_for_ctrl_release {
             // The Ctrl of Ctrl+G is still down: its next key is not for the guest.
@@ -1987,7 +2003,7 @@ impl Running {
             return;
         }
         let text = ui.input(|i| i.events.clone());
-        let bytes = crate::terminal::typed(&keys, &text);
+        let bytes = crate::terminal::typed(&keys, &text, self.rules.release_shortcut);
         if !bytes.is_empty() {
             self.note_user_activity();
             if let Err(error) = self.serial.send(&bytes) {
@@ -2110,7 +2126,7 @@ impl Running {
         }
     }
     fn modifiers(&mut self, mods: egui::Modifiers) -> bool {
-        if mods.ctrl && mods.alt {
+        if release_held(self.rules.release_shortcut, mods) {
             self.release();
             return false;
         }

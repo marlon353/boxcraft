@@ -149,7 +149,7 @@ pub(super) fn shortcuts(
                     host(if preferences.console.capture_on_click { "Click or Ctrl+G" } else { "Ctrl+G" }),
                     "Send input to the guest",
                 ),
-                (host("Ctrl+Alt"), "Release input"),
+                (host(preferences.console.release_shortcut.label()), "Release input"),
                 ("F10".into(), "Console menus"),
                 ("F11".into(), "Full screen"),
             ],

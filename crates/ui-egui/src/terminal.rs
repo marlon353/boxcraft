@@ -122,11 +122,15 @@ fn problem_notice(ui: &mut Ui, message: &str) {
 /// The bytes a terminal sends for this pass's typing: text as UTF-8, keys as a VT100 sends them, in
 /// the order they arrived. Craft's keyboard router can take a key, such as Tab or Escape, out of the
 /// pass's events and keep it in its own record, `routed`: such a key is sent from there, after the rest.
-/// Ctrl+Alt is the console's release chord and sends nothing.
-pub(super) fn typed(routed: &[(usize, Input)], events: &[Input]) -> Vec<u8> {
+/// The console's configured release chord sends nothing.
+pub(super) fn typed(
+    routed: &[(usize, Input)],
+    events: &[Input],
+    release: boxcraft_engine::ConsoleReleaseShortcut,
+) -> Vec<u8> {
     let mut bytes = Vec::new();
     let press = |event: &Input| match event {
-        Input::Key { key, pressed: true, modifiers, .. } if !(modifiers.ctrl && modifiers.alt) => {
+        Input::Key { key, pressed: true, modifiers, .. } if !super::console::release_held(release, *modifiers) => {
             key_bytes(*key, *modifiers)
         }
         _ => None,
@@ -190,6 +194,9 @@ fn key_bytes(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
 
 #[test]
 fn typing_sends_what_a_serial_terminal_sends() {
+    let typed = |routed: &[(usize, Input)], events: &[Input]| {
+        typed(routed, events, boxcraft_engine::ConsoleReleaseShortcut::default())
+    };
     let key = |key, modifiers| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     let none = Modifiers::NONE;
     let keys =
@@ -206,4 +213,15 @@ fn typing_sends_what_a_serial_terminal_sends() {
     // The release chord and a letter key's press without Ctrl, which arrives as text, send nothing more.
     let held = Modifiers { ctrl: true, alt: true, ..none };
     assert!(typed(&[], &[key(Key::A, held), key(Key::A, none)]).is_empty());
+}
+
+#[test]
+fn the_serial_terminal_reserves_only_its_selected_release_chord() {
+    use boxcraft_engine::ConsoleReleaseShortcut::{CtrlAlt, CtrlAltShift};
+    let ctrl_alt = Modifiers { ctrl: true, alt: true, ..Modifiers::NONE };
+    let key = |modifiers| Input::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers };
+    assert!(typed(&[], &[key(ctrl_alt)], CtrlAlt).is_empty());
+    assert_eq!(typed(&[], &[key(ctrl_alt)], CtrlAltShift), b"\x1b[A");
+    let shifted = Modifiers { shift: true, ..ctrl_alt };
+    assert!(typed(&[(0, key(shifted))], &[], CtrlAltShift).is_empty());
 }

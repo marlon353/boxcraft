@@ -2,7 +2,10 @@
 //! their limits and the file belong to the engine, so `boxcraft-cli preferences` shows and changes the
 //! same ones. A change is saved as it is made.
 use super::{Desktop, Pick, action, caption, gaps, heading, section};
-use boxcraft_engine::{ConsoleScaling, Control, Definition, Manager, Network, OnClose, PreferenceStore, Preferences};
+use boxcraft_engine::{
+    ConsoleReleaseShortcut, ConsoleScaling, Control, Definition, Manager, Network, OnClose, PreferenceStore,
+    Preferences,
+};
 use craft_dialogs::FileDialog;
 use craft_theme::Variant;
 use craft_theme::variant::Tone;
@@ -265,6 +268,7 @@ impl Desktop {
         let preferences = self.preferences.get();
         let rules = crate::console::Rules {
             click_captures: preferences.console.capture_on_click,
+            release_shortcut: preferences.console.release_shortcut,
             ask_before_reset: preferences.asks_before(&Control::Reset),
             ask_before_power_off: preferences.asks_before(&Control::PowerOff),
         };
@@ -510,9 +514,17 @@ impl Desktop {
                 caption(
                     ui,
                     &crate::commands::host_keys(
-                        "On by default. Off: a click on the display does nothing until you press Ctrl+G, so a stray click cannot hand the keyboard and pointer to the guest. Ctrl+Alt releases them either way.",
+                        "On by default. Off: a click on the display does nothing until you press Ctrl+G, so a stray click cannot hand the keyboard and pointer to the guest.",
                     ),
                 );
+                let choices = ConsoleReleaseShortcut::ALL
+                    .map(|choice| Entry::new(choice, crate::commands::host_keys(choice.label())));
+                Field::new("Release input shortcut")
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text("Hold these keys together to take the keyboard and pointer back from the guest, or to return from the serial terminal.".into()))
+                    .show(ui, |ui, _| {
+                        Segmented::new("Release input shortcut", Bind::bound(&mut draft.console.release_shortcut), &choices).show(ui)
+                    });
                 ui.add_space(gaps(ui).section);
                 section(ui, "Questions");
                 Checkbox::new(Bind::bound(&mut draft.confirmations.reset))
