@@ -1263,29 +1263,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"empty_vm_created_and_released": true})
         }
         Command::Plan { iso } => {
-            use boxcraft_engine::{catalog::IMAGES, guided::recipe_for};
             let plan = plan_install_with(&iso, &preferred.new_machine())?;
-            let recipe = (plan.config.guest != "Windows 11").then(|| recipe_for(&iso)).flatten();
-            let refusal = recipe.and_then(|recipe| recipe.host_refusal());
-            let mut result = json!(plan);
-            result["guided_recipe"] = json!(recipe.is_some());
-            result["guided_here"] = json!(recipe.is_some() && refusal.is_none());
-            if let Some(reason) = refusal {
-                result["guidance"] = json!(format!("{reason} Use manual install for this image on this computer."));
-            } else if recipe.is_some() {
-                result["guidance"] = json!(format!(
-                    "{} Image size matches a guided setup recipe for this computer. Install still checks the full digest before creating a disk.",
-                    plan.guidance
-                ));
-            } else if plan.config.guest != "Windows 11"
-                && iso.metadata().is_ok_and(|info| IMAGES.iter().any(|image| image.iso_size == info.len()))
-            {
-                result["guidance"] = json!(format!(
-                    "{} No guided setup recipe matches this image size. Use manual install.",
-                    plan.guidance
-                ));
-            }
-            result
+            boxcraft_engine::installer_plan_report(&iso, plan)
         }
         Command::Inspect { path } if boxcraft_engine::is_archive_path(&path) => {
             json!(boxcraft_engine::inspect_archive(&path)?)
