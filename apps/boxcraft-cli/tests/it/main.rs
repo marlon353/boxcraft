@@ -1111,8 +1111,12 @@ fn cli_exports_inspects_and_imports_portable_archive_with_branched_snapshots_and
     let _ = json(&src_lib, &["data-disk", &src_id, "--add", "1"]);
 
     // Base snapshot A (512 MiB), child B (1024 MiB), then restore A and branch C (768 MiB).
-    let _ = json(&src_lib, &["snapshot", &src_id, "create", "BaseA"]);
-    let _ = json(&src_lib, &["snapshot", &src_id, "describe", "BaseA", "--description", "Clean base"]);
+    let created = json(&src_lib, &["snapshot", &src_id, "create", "BaseA", "--description", "  Clean base  "]);
+    assert_eq!(created["tree"][0]["description"], "Clean base");
+    let invalid = run(&src_lib, &["snapshot", &src_id, "create", "Bad", "--description", "two\nlines"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("one line"));
+    assert_eq!(json(&src_lib, &["snapshot", &src_id, "list"])["snapshots"], serde_json::json!(["BaseA"]));
     let _ = json(&src_lib, &["edit", &src_id, "--memory-mib", "1024"]);
     let _ = json(&src_lib, &["snapshot", &src_id, "create", "BranchB"]);
     let _ = json(&src_lib, &["snapshot", &src_id, "restore", "BaseA", "--confirm"]);
