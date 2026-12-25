@@ -151,7 +151,9 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         "config.watchdog" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
             return if c.watchdog { Here::Refused } else { Here::Unused };
         }
-        "config.boot_menu" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
+        "config.boot_menu" | "config.boot_order"
+            if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 =>
+        {
             return Here::Unused;
         }
         "config.vram_mib"
@@ -214,7 +216,7 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if key == "config.watchdog" && runner == Runner::Native {
         return if machine.config.watchdog { Here::Refused } else { Here::Unused };
     }
-    if matches!(key, "config.guest_reset" | "config.boot_menu") && runner == Runner::Native {
+    if matches!(key, "config.guest_reset" | "config.boot_menu" | "config.boot_order") && runner == Runner::Native {
         return Here::Unused;
     }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
@@ -406,6 +408,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Firmware boot menu",
             c.boot_menu.label().into(),
             "Show or hide the firmware boot menu for an x86 QEMU disk guest. Default keeps the menu available. Installer starts and the device order do not change.",
+            General,
+            false,
+        ),
+        row(
+            "config.boot_order",
+            "Boot order",
+            c.boot_order.label().into(),
+            "Optical first tries the attached ISO before the system disk on ordinary x86 QEMU starts. Without an ISO, the disk starts as usual. Installer and floppy starts do not change.",
             General,
             false,
         ),

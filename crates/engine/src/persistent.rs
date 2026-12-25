@@ -974,7 +974,7 @@ mod qemu {
             if lease.secure_boot != config.secure_boot {
                 return Err("A Secure Boot change on this machine was interrupted, so its setting and its UEFI variables file disagree. Choose the Secure Boot setting again to finish the change.".into());
             }
-            // An installer boots its disc once. Otherwise the saved disc is inserted and the disk boots.
+            // An installer boots its disc once. Otherwise insert the saved disc and follow the saved boot order.
             let installer = optical.is_some();
             let saved = if installer { None } else { self.optical(id)? };
             let floppy = if setup.is_some() { None } else { self.floppy(id)? };
