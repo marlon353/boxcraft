@@ -676,6 +676,8 @@ mod tests {
     #[test]
     fn a_change_on_the_page_is_saved_at_once_refused_when_out_of_range_and_undone_by_restore_defaults() {
         let (folder, app, mut fixture) = desktop("");
+        // This test covers saving, not scrolling. Leave room for the reset question below the other controls.
+        fixture.window(egui::vec2(1000., 1000.));
         let file = folder.path().join("preferences").join("config.toml");
         let with = |app: &Rc<RefCell<Late>>, read: &dyn Fn(&mut Desktop)| read(app.borrow_mut().0.as_mut().unwrap());
         // The preferences key opens the page, and looking at it writes nothing.
