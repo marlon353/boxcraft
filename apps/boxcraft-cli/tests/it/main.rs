@@ -445,6 +445,33 @@ fn an_edit_refused_for_secure_boot_saves_none_of_its_other_changes() {
 }
 
 #[test]
+fn guest_watchdog_is_saved_and_explained_only_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lab.json");
+    let call = |args: &[&str]| boxcraft().arg("--library").arg(&path).args(args).output().unwrap();
+    let json = |args: &[&str]| -> Value {
+        let output = call(args);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let default = json(&["create", "Default watchdog", "--memory-mib", "512"]);
+    assert!(default["config"].get("watchdog").is_none());
+    let saved = json(&["create", "Watchdog", "--architecture", "x86_64", "--memory-mib", "512", "--watchdog", "true"]);
+    let id = saved["id"].as_str().unwrap();
+    assert_eq!(saved["config"]["watchdog"], true);
+    let explain = json(&["config", id, "--explain"]);
+    let setting =
+        explain["settings"].as_array().unwrap().iter().find(|row| row["setting"] == "config.watchdog").unwrap();
+    assert_eq!(setting["value"], "On");
+    let refused = call(&["edit", id, "--guest-reset", "power-off"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("needs On guest reset set to Restart"));
+    let disabled = json(&["edit", id, "--watchdog", "false", "--guest-reset", "power-off"]);
+    assert!(disabled["config"].get("watchdog").is_none());
+    assert_eq!(disabled["config"]["guest_reset"], "shutdown");
+}
+
+#[test]
 fn guest_reset_policy_is_saved_by_create_and_edit_without_changing_the_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lab.json");
