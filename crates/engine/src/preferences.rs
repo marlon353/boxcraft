@@ -15,8 +15,44 @@ pub struct Preferences {
     pub new_machines: NewMachines,
     pub closing: Closing,
     pub console: ConsoleInput,
+    pub activity: ActivityPreferences,
     pub confirmations: Confirmations,
     pub library: LibraryChoice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityPreferences {
+    pub interval: ActivityInterval,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActivityInterval {
+    #[default]
+    ThreeSeconds,
+    FiveSeconds,
+    TenSeconds,
+}
+
+impl ActivityInterval {
+    pub const ALL: [Self; 3] = [Self::ThreeSeconds, Self::FiveSeconds, Self::TenSeconds];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThreeSeconds => "3 seconds",
+            Self::FiveSeconds => "5 seconds",
+            Self::TenSeconds => "10 seconds",
+        }
+    }
+
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(match self {
+            Self::ThreeSeconds => 3,
+            Self::FiveSeconds => 5,
+            Self::TenSeconds => 10,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -516,6 +552,22 @@ mod tests {
             .filter_map(|entry| std::fs::read_to_string(entry.unwrap().path()).ok())
             .collect();
         assert!(kept.iter().any(|text| text == damaged), "{kept:?}");
+    }
+
+    #[test]
+    fn overview_sampling_interval_keeps_old_preferences_and_round_trips() {
+        let mut old: Preferences =
+            serde_json::from_value(serde_json::json!({"console":{"capture_on_click":false}})).unwrap();
+        old.new_machines.memory_mib = 512;
+        assert_eq!(old.json()["activity"]["interval"], "three-seconds");
+        let mut store = PreferenceStore::in_memory();
+        store.replace(old.with_text("activity.interval", "ten-seconds").unwrap()).unwrap();
+        assert_eq!(store.get().json()["activity"]["interval"], "ten-seconds");
+        assert_eq!(
+            store.get().reset(Some("activity.interval")).unwrap().json()["activity"]["interval"],
+            "three-seconds"
+        );
+        assert!(store.get().with_text("activity.interval", "not-a-choice").is_err());
     }
 
     #[test]
