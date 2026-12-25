@@ -73,16 +73,39 @@ pub struct Closing {
     pub running_guests: OnClose,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsoleScaling {
+    #[default]
+    Always,
+    FullScreenOnly,
+    Never,
+}
+
+impl ConsoleScaling {
+    pub const ALL: [Self; 3] = [Self::Always, Self::FullScreenOnly, Self::Never];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::FullScreenOnly => "Only in full screen",
+            Self::Never => "Never",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConsoleInput {
     /// A click on the guest display gives the guest the keyboard and pointer. Off: only the capture key does.
     pub capture_on_click: bool,
+    /// When to fit the image by default, unless the user picks a view for this console.
+    pub scaling: ConsoleScaling,
 }
 
 impl Default for ConsoleInput {
     fn default() -> Self {
-        Self { capture_on_click: true }
+        Self { capture_on_click: true, scaling: ConsoleScaling::default() }
     }
 }
 
@@ -438,6 +461,20 @@ mod tests {
     /// A virtual CPU count other than the default that this computer can run, when it has more than one CPU.
     fn cpus_here() -> u16 {
         boxcraft_host::cpu_count().and_then(|n| u16::try_from(n).ok()).unwrap_or(2).clamp(1, 2)
+    }
+
+    #[test]
+    fn console_scaling_opens_old_preferences_and_round_trips_each_choice() {
+        let old: Preferences =
+            serde_json::from_value(serde_json::json!({"console":{"capture_on_click":false}})).unwrap();
+        assert_eq!(old.json()["console"]["scaling"], "always");
+        assert!(!old.console.capture_on_click);
+        for word in ["always", "full-screen-only", "never"] {
+            let mut base = old.clone();
+            base.new_machines.memory_mib = 512;
+            let next = base.with_text("console.scaling", word).unwrap();
+            assert_eq!(next.json()["console"]["scaling"], word);
+        }
     }
 
     #[test]

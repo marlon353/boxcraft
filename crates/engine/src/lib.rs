@@ -36,8 +36,8 @@ pub(crate) use organize::now;
 mod persistent;
 mod preferences;
 pub use preferences::{
-    Closing, Confirmations, ConsoleInput, LibraryChoice, NewMachines, OnClose, PREFERENCES_DIR_ENV, PreferenceStore,
-    Preferences, Updates as UpdatePreferences, default_library, library_choice,
+    Closing, Confirmations, ConsoleInput, ConsoleScaling, LibraryChoice, NewMachines, OnClose, PREFERENCES_DIR_ENV,
+    PreferenceStore, Preferences, Updates as UpdatePreferences, default_library, library_choice,
 };
 mod raw;
 pub use raw::{Refusal, rule_setting};
