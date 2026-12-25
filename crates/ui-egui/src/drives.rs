@@ -1332,7 +1332,7 @@ impl Captures {
         caption(
             ui,
             &format!(
-                "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder, move to Trash with it and are never copied into a clone or a support bundle.",
+                "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder. Removing the VM and choosing to delete its files deletes the captures for good. Captures are never copied into a clone or a support bundle.",
                 activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
             ),
         );

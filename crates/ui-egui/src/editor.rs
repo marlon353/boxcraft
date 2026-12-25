@@ -1078,7 +1078,7 @@ impl Editor {
         Checkbox::new(Bind::bound(&mut self.tpm)).label("Add a TPM 2.0 device").show(ui);
         caption(
             ui,
-            "Off by default. Applies at the next start from disk. Its keys stay unencrypted in the machine folder and move to Trash with the disk. While it is on, snapshots and exports are refused, and a clone starts with a new, empty TPM.",
+            "Off by default. Applies at the next start from disk. Its keys stay unencrypted in the machine folder. Removing the machine and choosing to delete its files deletes the keys for good. While it is on, snapshots and exports are refused, and a clone starts with a new, empty TPM.",
         );
         if let Some(reason) = self.tpm_missing.as_ref().filter(|_| self.tpm) {
             caption(ui, reason);
