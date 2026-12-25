@@ -10,8 +10,8 @@
 //! the single atomic commit point:
 //!
 //! - While `tx-system.qcow2` still exists alongside `snapshot-tx.json`, no published disk has been
-//!   replaced. Recovery removes `snapshot-tx.json` first (so an interrupted rollback can never be
-//!   mistaken for a commit), reverts the pending tree state and removes all `tx-*` staging files.
+//!   replaced. Recovery reverts the pending tree state while the journal can still be replayed. It
+//!   then removes `snapshot-tx.json` before cleaning `tx-*` so rollback cannot look like a commit.
 //! - Once `tx-system.qcow2` is gone alongside `snapshot-tx.json`, the system disk was committed.
 //!   Recovery idempotently renames any remaining `tx-*` files into place, deletes retired metadata
 //!   and variable files, updates `snapshots.json`, records any pending restored hardware settings,
@@ -433,11 +433,11 @@ pub(super) fn recover(dir: &Path) -> Result<(), Error> {
 
     if lstat_exists(&dir.join(TX_SYSTEM))? {
         // Commit point (`tx-system.qcow2 -> disk.qcow2`) was not reached: roll back.
-        // Remove the journal before removing `tx-system.qcow2` so a second interruption during
-        // rollback enters `clean_stray_staging` and never mistakes rollback for a commit.
+        // Clear the pending tree state while recovery can still replay the journal. Then remove the
+        // journal before `tx-system.qcow2` so a second interruption cannot look like a commit.
+        tree::failed(dir, &journal.before_names, &journal.change());
         fs::remove_file(&tx_path)?;
         os::sync_dir(dir)?;
-        tree::failed(dir, &journal.before_names, &journal.change());
         return clean_stray_staging(dir);
     }
 
@@ -746,3 +746,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tx_crash.rs"]
+mod crash;
