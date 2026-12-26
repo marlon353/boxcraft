@@ -191,6 +191,13 @@ mod qemu {
         assert!(check_guided_disk(recipe, 9).is_ok());
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LaunchMode {
+        Normal,
+        DiscPrompt,
+        Pxe,
+    }
+
     impl Manager {
         pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
             if let Some(live) = self.live_instance(id) {
@@ -878,6 +885,14 @@ mod qemu {
             }
             self.launch_manual(id, iso, devices, None)
         }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub fn start_pxe(&self, id: MachineId, devices: &Passthrough) -> Result<LiveSession, String> {
+            self.launch(id, None, devices, None, None, LaunchMode::Pxe).map(|mut session| {
+                session.release_console();
+                session
+            })
+        }
         /// Start a QEMU disk guest against temporary per-run disk, UEFI variable and TPM overlays
         /// that are discarded when the session stops.
         pub fn start_disposable(&self, id: MachineId, devices: &Passthrough) -> Result<LiveSession, String> {
@@ -983,7 +998,8 @@ mod qemu {
             passphrase: Option<&str>,
         ) -> Result<LiveSession, String> {
             let disc_prompt = !self.is_suspended(id) && iso.is_some_and(|iso| self.disc_prompt(id, iso));
-            let session = self.launch(id, iso, devices, None, passphrase, disc_prompt)?;
+            let mode = if disc_prompt { LaunchMode::DiscPrompt } else { LaunchMode::Normal };
+            let session = self.launch(id, iso, devices, None, passphrase, mode)?;
             if disc_prompt && let Err(error) = self.instance(id)?.press_key_for_manual_disc() {
                 // The guest runs and its disk is untouched, so it is left for the user to answer.
                 return Err(format!(
@@ -999,12 +1015,19 @@ mod qemu {
             devices: &Passthrough,
             setup: Option<Setup<'_>>,
             passphrase: Option<&str>,
-            disc_prompt: bool,
+            mode: LaunchMode,
         ) -> Result<LiveSession, String> {
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
             let resume = self.is_suspended(id);
+            let pxe = mode == LaunchMode::Pxe;
+            if resume && pxe {
+                return Err(
+                    "This machine is suspended. Resume it or discard its saved state before booting from the network."
+                        .into(),
+                );
+            }
             if resume && (optical.is_some() || !devices.is_empty() || setup.is_some() || passphrase.is_some()) {
                 return Err("This machine is suspended. Start it from its disk with nothing added to resume it, or discard its saved state first.".into());
             }
@@ -1057,11 +1080,14 @@ mod qemu {
                 devices,
                 optical: optical.or(saved.as_deref()),
                 installer,
-                disc_prompt,
+                disc_prompt: mode == LaunchMode::DiscPrompt,
                 floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
                 setup,
                 virtual_network,
             };
+            if pxe {
+                managed::check_pxe(&plan)?;
+            }
             // Each automatic snapshot replaces the oldest one, so a start that is refused takes none. After a
             // suspend it would change the disk under the saved memory.
             if plan.setup.is_none() && !resume && config.auto_snapshots > 0 && managed::check(&plan).is_ok() {
@@ -1069,8 +1095,13 @@ mod qemu {
                 self.auto_snapshot(id);
                 lease = self.lease(id)?;
             }
-            let begin = if resume { managed::resume } else { managed::start };
-            let result = begin(plan);
+            let result = if pxe {
+                managed::start_pxe(plan)
+            } else if resume {
+                managed::resume(plan)
+            } else {
+                managed::start(plan)
+            };
             if result.is_ok() {
                 // The guest started with its new variables file. The one a Secure Boot change set aside can go.
                 lease.forget_replaced_variables();
@@ -1150,7 +1181,7 @@ mod qemu {
                 online: recipe.online.is_some(),
                 tpm: false,
             };
-            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None, false)
+            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None, LaunchMode::Normal)
         }
         /// The machine guided Windows setup would run on, which says which of Setup's checks the
         /// answer file skips, or why this machine cannot take it. Nothing is created or started.
@@ -1285,7 +1316,7 @@ mod qemu {
                 online: false,
                 tpm,
             };
-            let session = self.launch(id, Some(iso), &Passthrough::default(), Some(setup), None, false)?;
+            let session = self.launch(id, Some(iso), &Passthrough::default(), Some(setup), None, LaunchMode::Normal)?;
             if target != Target::Bios
                 && let Err(error) = self.instance(id)?.press_key_for_disc()
             {
@@ -1786,6 +1817,11 @@ impl Manager {
             session.release_console();
             session
         })
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    pub fn start_pxe(&self, _: MachineId, _: &Passthrough) -> Result<LiveSession, String> {
+        Err("Booting from PXE requires a QEMU disk guest on a Linux x86-64 host".into())
     }
 
     /// Start a QEMU disk guest in disposable mode for a caller that waits for it or runs it headless.
