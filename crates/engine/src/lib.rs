@@ -105,8 +105,8 @@ pub use boxcraft_host::{
     NOT_CHECKED_ON_HARDWARE, Notice, Passthrough, Paste, Readiness3d, RenderNode, SetupStep, Status, SurfaceUpdate,
     boot_desktop, boot_emulated, boot_with_devices, check_vm_creation, clipboard_text_limit, clipboard_text_too_large,
     compatibility, devices, emulates, find_qemu, gpu_readiness, hypervisor_qemu, live_compatibility,
-    nested_virtualization, open_hypervisor_setup, readiness_3d, renderer, secure_boot_available, secure_boot_microsoft,
-    swtpm, tpm_available, tpm_for, tpm_offered, typed_keys,
+    nested_virtualization, open_hypervisor_setup, pci_devices, readiness_3d, renderer, secure_boot_available,
+    secure_boot_microsoft, swtpm, tpm_available, tpm_for, tpm_offered, typed_keys,
 };
 pub use boxcraft_host::{CAPTURE_LIMIT, TrafficCapture};
 pub use boxcraft_host::{Memory as HostMemory, cpu_count as host_cpu_count, memory as host_memory};
