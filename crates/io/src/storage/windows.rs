@@ -347,13 +347,21 @@ pub(super) fn snapshot(
         SnapshotAction::Create => {
             copy_verified(&lease.image, &stage)?;
             let change = Change { create: Some(name), create_description: description, ..Default::default() };
-            recorded(lease, &change, || publish(&stage, &file))
+            let result = recorded(lease, &change, || publish(&stage, &file));
+            if result.is_err() {
+                let _ = fs::remove_file(&stage);
+            }
+            result
         }
         _ if !lease.snapshots.iter().any(|n| n == name) => Err(disk_error("Snapshot not found")),
         SnapshotAction::Restore => {
             copy_verified(&file, &stage)?;
             let change = Change { restore: Some(name), ..Default::default() };
-            recorded(lease, &change, || publish(&stage, &lease.image))
+            let result = recorded(lease, &change, || publish(&stage, &lease.image));
+            if result.is_err() {
+                let _ = fs::remove_file(&stage);
+            }
+            result
         }
         SnapshotAction::Delete => {
             let gone = [name.to_owned()];

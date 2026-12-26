@@ -1354,6 +1354,9 @@ impl Manager {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
+            if description.is_some() {
+                return Err("Power off the guest to create a snapshot with a description.".into());
+            }
             return self.live_snapshot(id, name, action);
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
