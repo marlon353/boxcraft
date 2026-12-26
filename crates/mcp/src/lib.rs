@@ -337,12 +337,14 @@ impl LibraryTools {
                 let id = id()?;
                 let manager = open()?;
                 let rollback = manager.driver_rollback_guidance(id)?;
-                let guest = &manager.get(id)?.config.guest;
+                let config = &manager.get(id)?.config;
+                let guest = &config.guest;
                 json!({
                     "id": id,
                     "guest": guest,
                     "packages": boxcraft_engine::GUEST_PACKAGES,
                     "install": boxcraft_engine::guest_tools(guest),
+                    "network_driver": boxcraft_engine::network_driver(id, config),
                     "rollback": rollback,
                     "scope": boxcraft_engine::GUEST_TOOLS_SCOPE,
                 })
