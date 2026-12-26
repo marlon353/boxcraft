@@ -275,6 +275,9 @@ enum Command {
         /// Run this QEMU disk against temporary disk, UEFI variable and TPM overlays that are discarded when the guest stops. Writable shared folders still write to the host.
         #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin"])]
         disposable: bool,
+        /// Boot once from a trusted PXE server on the guest's saved bridge or tap (Linux x86-64 QEMU BIOS).
+        #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin", "disposable"])]
+        pxe: bool,
     },
     /// Install a catalog image that has a guided recipe, or stock English (United States) Windows 11 media (x64 on Linux, Arm64 on an Apple silicon Mac), unattended onto a new disk. Read one password line from a pipe.
     Install {
@@ -1625,11 +1628,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             };
             json!({"id":id,"floppy":manager.floppy(id)?,"changed_in_running_guest":changed})
         }
-        Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable } => {
+        Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable, pxe } => {
             let manager = open()?;
             let devices = boxcraft_engine::Passthrough { usb, gpu };
             let resumed = !disposable && manager.is_suspended(id);
-            let session = if disposable {
+            let session = if pxe {
+                manager.start_pxe(id, &devices)?
+            } else if disposable {
                 manager.start_foreground_disposable(id, &devices)?
             } else if passphrase_stdin {
                 manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
@@ -1657,7 +1662,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            let boot = start_boot_label(disposable, resumed, installer.is_some());
+            let boot = if pxe { "network" } else { start_boot_label(disposable, resumed, installer.is_some()) };
             let mut result = json!({"id":id,"state":manager.machine_state(id)?,"boot":boot});
             if disposable {
                 result["disposable"] = json!(true);
