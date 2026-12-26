@@ -32,7 +32,7 @@ tempfile.workspace = true
 # The hosts with QCOW2 storage (build.rs): they import and export other products' disk formats.
 [target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"), target_os = "windows"))'.dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-rust-img-vmdk = { version = "=0.7.0", default-features = false } # MIT
+rust-img-vmdk = { version = "=0.8.0", default-features = false } # MIT
 rust-fs-core = { version = "=0.7.1", default-features = false } # MIT
 craft-png.workspace = true
 png = "0.18"
@@ -44,7 +44,7 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 winapi-util = "0.1"
 
 [dev-dependencies]
-rust-img-vmdk = { version = "=0.7.0", default-features = false }
+rust-img-vmdk = { version = "=0.8.0", default-features = false }
 rust-fs-core = { version = "=0.7.1", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 craft-testkit.workspace = true

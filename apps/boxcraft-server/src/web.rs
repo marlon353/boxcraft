@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -111,7 +111,7 @@ pub fn serve(config: Config) -> Result<(), Failure> {
     if let Some(fingerprint) = &server.host_fingerprint {
         banner["host_fingerprint"] = json!(fingerprint);
     }
-    println!("{banner}");
+    crate::emit(&banner.to_string())?;
     server.run(listener);
     Ok(())
 }
@@ -338,11 +338,21 @@ fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration
     }
 }
 
+/// The token of a `Bearer` authorization. The name of the scheme has no case (RFC 9110, section 11.1).
+fn bearer_token(value: &[u8]) -> Option<&[u8]> {
+    let (scheme, token) = value.split_at_checked(b"Bearer ".len())?;
+    scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
+}
+
 fn host_matches_loopback(host: &str, port: u16) -> bool {
     let lower = host.to_ascii_lowercase();
     let suffix = format!(":{port}");
     let stripped = lower.strip_suffix(&suffix).unwrap_or(&lower);
-    stripped == "127.0.0.1" || stripped == "localhost" || stripped == "[::1]"
+    // An address literal cannot be forged by DNS rebinding, so any loopback one is as safe as 127.0.0.1.
+    let v6 = stripped.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
+    stripped == "localhost"
+        || stripped.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || v6.is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 fn origin_matches_host(origin: &str, host: &str) -> bool {
@@ -448,7 +458,7 @@ impl Server {
                     if self.loopback_only && !host_matches_loopback(&host, self.port) {
                         return Err(Response::error(
                             403,
-                            "The Host header must name 127.0.0.1, [::1] or localhost",
+                            "The Host header must name a loopback address or localhost",
                             None,
                         ));
                     }
@@ -460,7 +470,7 @@ impl Server {
                         })
                         .transpose()?;
                     let bearer = header(&request, "authorization")?
-                        .and_then(|value| value.strip_prefix(b"Bearer "))
+                        .and_then(bearer_token)
                         .map(|sent| Zeroizing::new(sent.to_vec()));
                     if header(&request, "transfer-encoding")?.is_some() {
                         return Err(Response::error(400, "Send the body with Content-Length", None));
@@ -866,6 +876,18 @@ mod tests {
         assert_eq!(reply.version, PROTOCOL_VERSION);
         assert_eq!(reply.result.unwrap()["operations"]["power"], false);
 
+        // The name of the scheme has no case. The token has.
+        for (sent, expected) in [(format!("bearer {TOKEN}"), 200), (format!("Bearer {}", TOKEN.to_uppercase()), 401)] {
+            let (status, _, _) = exchange(
+                port,
+                &format!(
+                    "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {sent}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(status, expected, "{sent}");
+        }
+
         let power_body =
             serde_json::to_string(&Request::new(Operation::Power { id, action: Power::Shutdown, confirm: false }))
                 .unwrap();
@@ -1105,6 +1127,11 @@ mod tests {
         assert!(host_matches_loopback("localhost:8698", 8698));
         assert!(host_matches_loopback("[::1]:8698", 8698));
         assert!(!host_matches_loopback("127.0.0.1:9999", 8698));
+        // `--listen 127.0.0.2:8698` counts as loopback, so its own address must be answered.
+        assert!(host_matches_loopback("127.0.0.2:8698", 8698));
+        for foreign in ["192.0.2.1:8698", "127.0.0.2.evil.example:8698", "[2001:db8::1]:8698", "::1:8698", ""] {
+            assert!(!host_matches_loopback(foreign, 8698), "{foreign}");
+        }
         assert!(origin_matches_host("https://vm.example.com:8698", "vm.example.com:8698"));
         assert!(!origin_matches_host("not-an-origin", "vm.example.com"));
     }

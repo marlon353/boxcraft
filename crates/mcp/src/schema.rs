@@ -715,7 +715,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "download_installer",
                 "Download a catalog installer",
-                "Download a catalog image into a write root and verify its size and SHA-256, or verify the file already there without contacting the network. Answers within about 20 seconds: state ready with the ISO's path, or state running with the bytes so far. Call it again with the same arguments to follow a running download. Images are several hundred megabytes to several gigabytes. The download stops if this session ends.",
+                "Download a catalog image into a write root: pinned images are verified against BoxCraft's bundled size and SHA-256 (or reused locally without contacting the network), kde-nightly resolves KDE's live testing SHA256SUMS and verifies size and SHA-256 against that index, and direct rolling ISOs such as gnome-os-nightly validate the ISO 9660 container and length without a publisher checksum. Answers within about 20 seconds: state ready with the ISO's path, or state running with the bytes so far. Call it again with the same arguments to follow a running download. Images are several hundred megabytes to several gigabytes. The download stops if this session ends.",
                 download,
                 Effect::Files,
             ),

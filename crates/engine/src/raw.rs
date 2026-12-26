@@ -48,6 +48,7 @@ pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
         Invalid::CpuAffinity => "config.cpu_affinity",
         Invalid::Memory => "config.memory_mib",
         Invalid::Disk => "config.disk_gib",
+        Invalid::DiskSerial => "config.disk_serial",
         Invalid::AutoSnapshots => "config.auto_snapshots",
         Invalid::NetworkDelay => "config.network_delay_ms",
         Invalid::Bridge => "config.bridge",
@@ -73,13 +74,13 @@ pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
 }
 
 /// The member that holds the given line and column of the text, such as `config.processor.sockets`.
-/// Lines and columns count from 1, as the JSON reader reports them.
+/// Lines and columns count from 1 and columns count bytes, as the JSON reader reports them.
 fn member_at(json: &str, line: usize, column: usize) -> Option<String> {
     // One entry per open object or list: the name of the member being read in it.
     let mut open: Vec<Option<String>> = Vec::new();
     let (mut text, mut quoted, mut escaped) = (String::new(), false, false);
     'lines: for (row, content) in json.lines().enumerate().take(line) {
-        for (at, c) in content.chars().enumerate() {
+        for (at, c) in content.char_indices() {
             if row + 1 == line && at >= column {
                 break 'lines;
             }
@@ -115,7 +116,8 @@ fn kind(reader: &str) -> &str {
     let first = reader.trim_start_matches("a ").split([' ', '`']).next().unwrap_or_default();
     match first {
         "u8" | "u16" | "u32" | "u64" => "a whole number",
-        "integer" | "floating" => "a number",
+        "integer" => "a number",
+        "floating" => "a number with a decimal point or an exponent",
         "string" => "text in quotes",
         "boolean" => "true or false",
         "null" | "unit" => "nothing",
@@ -374,6 +376,13 @@ mod tests {
             ),
             ("\"cpus\": 1", "\"cpus\": {}", Some("config.cpus"), vec!["a group in braces"]),
             (
+                "\"cpus\": 1",
+                "\"cpus\": 1.0",
+                Some("config.cpus"),
+                vec!["a whole number, not a number with a decimal point"],
+            ),
+            ("\"cpus\": 1", "\"cpus\": 1e0", Some("config.cpus"), vec!["a decimal point or an exponent"]),
+            (
                 "\"nat\"",
                 "\"wifi\"",
                 Some("config.network"),
@@ -458,6 +467,18 @@ mod tests {
         manager.allocate_disk_on(apple, EngineChoice::Native).unwrap();
         let error = manager.qemu_preview(apple).unwrap_err();
         assert!(error.contains("Apple Virtualization") && !error.contains("Linux"), "{error}");
+    }
+
+    #[test]
+    fn a_refusal_names_its_setting_after_text_that_is_not_ascii_on_the_same_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "é".repeat(60), ..Default::default() }).unwrap();
+        // The whole definition on one line, as a tool that does not indent writes it.
+        let raw: String = manager.raw_config(id).unwrap().lines().map(str::trim).collect();
+        let edited = raw.replacen("\"cpus\": 1", "\"cpus\": \"four\"", 1);
+        let refusal = manager.check_raw_config(id, &edited).unwrap_err();
+        assert_eq!(refusal.setting.as_deref(), Some("config.cpus"), "{}", refusal.message);
     }
 
     #[test]

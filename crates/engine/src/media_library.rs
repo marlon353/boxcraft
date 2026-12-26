@@ -1147,6 +1147,8 @@ mod tests {
         let refused = item(&manager.media_inventory(&[]), &named_folder).kept_because.clone().unwrap();
         assert!(refused.contains("in use"), "{refused}");
         assert!(manager.delete_kept_disk(named).is_err() && named_folder.join("disk.raw").is_file());
+        // Unlocked first, for the reason given in the trash test below.
+        held.unlock().unwrap();
         drop(held);
 
         for (id, folder) in [(named, &named_folder), (bare, &bare_folder)] {
@@ -1277,6 +1279,9 @@ mod tests {
         assert_eq!(counts, [before(&folder), before(&held), before(&again)]);
         assert!(folder.join("captures/a.pcap").is_file() && folder.join("disk.qcow2").is_file());
         fs::set_permissions(folder.join("captures"), fs::Permissions::from_mode(0o700)).unwrap();
+        // A process another test starts can hold a copy of the open file until its `exec`. Closing ours would
+        // leave the lock with that copy, unlocking does not.
+        lock.unlock().unwrap();
         drop(lock);
         assert!(manager.empty_trash(Some(busy)).unwrap()[0].deleted);
     }

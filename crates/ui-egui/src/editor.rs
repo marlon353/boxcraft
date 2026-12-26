@@ -587,6 +587,7 @@ impl Editor {
         self.boot_order = config.boot_order;
         self.network_card = config.network_card;
         self.disk_controller = config.disk_controller;
+        self.suggested.disk_serial.clone_from(&config.disk_serial);
         self.guest_agent = config.guest_agent;
         self.rng = config.rng;
         if self.problem.refused.as_ref().is_some_and(|r| {
@@ -773,6 +774,7 @@ impl Editor {
             boot_order: self.boot_order,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
+            disk_serial: self.suggested.disk_serial.clone(),
             // A choice that matches the label's default is not saved, so it follows a later change of label.
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
             rng: self.rng,
@@ -3178,6 +3180,7 @@ mod tests {
             watchdog: false,
             network_card: NetworkCard::Pcnet,
             disk_controller: DiskController::Nvme,
+            disk_serial: "LAB-A.42".into(),
             guest_agent: Some(false),
             rng: false,
             notes: "Keep local notes".into(),

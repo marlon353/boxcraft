@@ -287,7 +287,9 @@ impl Catalog {
             // Sampled every frame, also while nothing arrives, so a stall slows the rate down.
             job.rate.sample(phase, job.started.elapsed().as_secs_f64(), n);
             Text::new(job.name.clone()).role(TypeRole::Title).show(ui);
-            let mut detail = if total == 0 {
+            let mut detail = if total == 0 && n == 0 {
+                phase.to_owned()
+            } else if total == 0 {
                 format!("{phase}   ·   {:.0} MiB", n as f64 / 1048576.)
             } else {
                 format!(
@@ -417,11 +419,10 @@ impl Catalog {
                 rows.extend(
                     catalog::ROLLING_INSTALLERS
                         .iter()
-                        .filter(|(name, arch, _)| {
-                            self.filters.includes_arch(*arch) && name.to_lowercase().contains(&query)
+                        .filter(|image| {
+                            self.filters.includes_arch(image.arch) && image.name.to_lowercase().contains(&query)
                         })
-                        .copied()
-                        .map(|(name, arch, url)| Installer::Rolling { name, arch, url }),
+                        .map(Installer::Rolling),
                 );
                 rows.extend(
                     WINDOWS_INSTALLERS
@@ -464,11 +465,12 @@ impl Catalog {
                         picked = Some(Transfer::Pinned { image, cached: cached.cloned() });
                     }
                 }
-                Installer::Rolling { name, arch, url } => {
-                    let details = format!("{}   ·   Rolling nightly", arch.label());
-                    let item = format!("{name} ({})", arch.label());
-                    if installer_row(ui, name, name, &details, |ui| iso_action(ui, &item, false, false)) {
-                        picked = Some(Transfer::Direct { name: name.to_owned(), url: url.to_owned() });
+                Installer::Rolling(image) => {
+                    let domain = image.url.split('/').nth(2).unwrap_or_default();
+                    let details = format!("{}   ·   Rolling nightly   ·   {domain}", image.arch.label());
+                    let item = format!("{} ({})", image.name, image.arch.label());
+                    if installer_row(ui, image.name, image.name, &details, |ui| iso_action(ui, &item, false, false)) {
+                        picked = Some(Transfer::Rolling(image));
                     }
                 }
                 Installer::Windows { name, url } => {
@@ -548,6 +550,7 @@ impl Catalog {
             Transfer::Pinned { image, cached } => {
                 (image.name.to_owned(), true, if cached.is_some() { image.iso_size } else { image.download_size })
             }
+            Transfer::Rolling(image) => (image.name.to_owned(), false, 0),
             Transfer::Direct { name, .. } => (name.clone(), false, 0),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -572,6 +575,7 @@ impl Catalog {
                 Transfer::Pinned { image, cached: Some(dir) } => catalog::verify_cached(image.id, &dir, &mut notify)
                     .and_then(|path| path.ok_or_else(|| "The local ISO was moved or removed.".into())),
                 Transfer::Pinned { image, cached: None } => catalog::download(image.id, &destination, &mut notify),
+                Transfer::Rolling(image) => catalog::download(image.id, &destination, &mut notify),
                 Transfer::Direct { url, .. } => catalog::download_iso(&url, &destination, &mut notify),
             }
             .map_err(|e| e.to_string());
@@ -583,12 +587,13 @@ impl Catalog {
 
 enum Installer {
     Pinned(&'static Image),
-    Rolling { name: &'static str, arch: boxcraft_engine::Architecture, url: &'static str },
+    Rolling(&'static catalog::RollingImage),
     Windows { name: &'static str, url: &'static str },
 }
 
 enum Transfer {
     Pinned { image: &'static Image, cached: Option<PathBuf> },
+    Rolling(&'static catalog::RollingImage),
     Direct { name: String, url: String },
 }
 
@@ -665,8 +670,9 @@ fn image_section(id: &str) -> &'static str {
     match id {
         "ubuntu-2610" | "ubuntu-2610-arm" | "ubuntu-2604" | "ubuntu-2604-arm" | "fedora-45" | "fedora-45-arm"
         | "debian" | "debian-arm" | "freebsd" | "freebsd-arm" | "freebsd-151" | "freebsd-151-arm" | "silverblue-45"
-        | "silverblue-45-arm" | "tumbleweed" | "tumbleweed-arm" | "kde-nightly" | "freedos" | "alpine"
-        | "alpine-arm" | "alpine-32" => "Popular installers",
+        | "silverblue-45-arm" | "tumbleweed" | "tumbleweed-arm" | "freedos" | "alpine" | "alpine-arm" | "alpine-32" => {
+            "Popular installers"
+        }
         "ubuntu"
         | "ubuntu-arm"
         | "ubuntu-server"
@@ -767,6 +773,10 @@ mod layout_tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), names.len(), "row buttons share a name: {names:?}");
+        assert!(
+            names.iter().any(|name| name == "Download KDE Linux Nightly (x86-64)"),
+            "missing rolling KDE Linux Nightly button: {names:?}"
+        );
         let image = IMAGES.iter().find(|image| image_section(image.id) == "Popular installers").expect("an image");
         assert!(
             names.iter().any(|name| name.starts_with("Download") && name.contains(image.name)),

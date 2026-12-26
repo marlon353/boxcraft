@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-const MAX_ISO_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub(super) const MAX_ISO_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const PREFIX_BYTES: usize = ISO_DESCRIPTOR_OFFSET as usize + ISO_DESCRIPTOR_COUNT * ISO_BLOCK_BYTES;
 const NOT_AN_ISO: &str = "The server did not return an ISO 9660 image";
 

@@ -142,6 +142,9 @@ fn every_catalog_image_is_recognised_under_its_own_name_and_openbsd_by_its_label
         // A filename that names no architecture may leave it open, but must not suggest the wrong one.
         assert!(plan.architecture.is_none() || plan.config.architecture == image.arch, "{}", image.id);
     }
+    let kde_rolling = dir.path().join("kde-linux_202612250254.iso");
+    fs::write(&kde_rolling, []).unwrap();
+    assert_eq!(plan_install(&kde_rolling).unwrap().config.guest, "KDE Linux");
     // The OpenBSD discs name the system and the architecture in the label, so a renamed copy is still known.
     for (label, architecture) in [
         (&b"OpenBSD/arm64   8.0 Install CD"[..], Architecture::Aarch64),
