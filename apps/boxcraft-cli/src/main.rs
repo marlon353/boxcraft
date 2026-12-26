@@ -638,6 +638,8 @@ enum Command {
     Bridges,
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
+    /// List PCI functions, drivers and IOMMU group numbers on Linux. Reads only.
+    PciDevices,
     /// Report what GPU passthrough still needs on this Linux host, with the host steps for each adapter and
     /// what is already done, or on Windows which GPUs Hyper-V can partition for a guest. Reads only and changes
     /// nothing: you run the steps. Not yet checked on physical GPUs.
@@ -2100,6 +2102,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Bridges => json!(boxcraft_engine::bridging()),
         Command::Devices => json!(boxcraft_engine::devices()),
+        Command::PciDevices => json!(boxcraft_engine::pci_devices()?),
         Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
         Command::GpuReadiness { steps: true } => {
             print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
