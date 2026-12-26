@@ -1688,9 +1688,7 @@ impl Manager {
         if machine.config.tpm {
             return Err(crate::startable::tpm_non_qemu_error(crate::DiskEngine::Apple));
         }
-        if setup.is_none() {
-            crate::startable::no_native_ac97(&machine.config)?;
-        }
+        crate::startable::no_native_ac97(&machine.config)?;
         let guest = match setup {
             Some(account) if macos => AppleGuest::Setup(account),
             None if macos => AppleGuest::Mac,
