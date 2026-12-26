@@ -97,6 +97,37 @@ fn profiles_include_manual_fallback_and_windows_firmware_warning() {
     assert!(windows.config.memory_mib > alpine.config.memory_mib);
     assert_eq!(alpine.architecture, Some("aarch64"));
     assert!(plan("unknown.iso").config.name.is_empty());
+
+    // Common x86-64 spellings ("x86-64", "64bit", "64-bit") resolve to x86_64 without overriding Arm64 or 32-bit x86.
+    for (name, expected_arch, expected_cfg) in [
+        ("linuxmint-22.2-cinnamon-64bit.iso", Some("x86_64"), Architecture::X86_64),
+        ("Fedora-Workstation-Live-43-1.6.x86-64.iso", Some("x86_64"), Architecture::X86_64),
+        ("ubuntu-arm64-64bit.iso", Some("aarch64"), Architecture::Aarch64),
+        ("debian-aarch64-64-bit.iso", Some("aarch64"), Architecture::Aarch64),
+        ("debian-12-i386.iso", Some("x86"), Architecture::X86),
+        ("debian-12-i686.iso", Some("x86"), Architecture::X86),
+        ("debian-i386-64bit-host.iso", Some("x86"), Architecture::X86),
+        ("linux-32bit.iso", Some("x86"), Architecture::X86),
+        ("linux-32bit-64-bit.iso", Some("x86"), Architecture::X86),
+        ("riscv-64bit.iso", None, Architecture::Native),
+    ] {
+        let p = plan(name);
+        assert_eq!(p.architecture, expected_arch, "{name}");
+        assert_eq!(p.config.architecture, expected_cfg, "{name}");
+    }
+
+    // Volume label spelling "64-bit" (as on Linux Mint media) also plans x86_64 when the file is renamed.
+    let mint_renamed = dir.path().join("install.iso");
+    let mut image = vec![0; 18 * 2048];
+    let descriptor = &mut image[16 * 2048..];
+    descriptor[..7].copy_from_slice(b"\x01CD001\x01");
+    let label = b"Linux Mint 22.2 Cinnamon 64-bit";
+    descriptor[40..40 + label.len()].copy_from_slice(label);
+    fs::write(&mint_renamed, &image).unwrap();
+    let mint_plan = plan_install(&mint_renamed).unwrap();
+    assert_eq!(mint_plan.architecture, Some("x86_64"));
+    assert_eq!(mint_plan.config.architecture, Architecture::X86_64);
+    assert_eq!(mint_plan.config.guest, "Linux Mint");
 }
 
 #[test]
@@ -111,6 +142,9 @@ fn every_catalog_image_is_recognised_under_its_own_name_and_openbsd_by_its_label
         // A filename that names no architecture may leave it open, but must not suggest the wrong one.
         assert!(plan.architecture.is_none() || plan.config.architecture == image.arch, "{}", image.id);
     }
+    let kde_rolling = dir.path().join("kde-linux_202612250254.iso");
+    fs::write(&kde_rolling, []).unwrap();
+    assert_eq!(plan_install(&kde_rolling).unwrap().config.guest, "KDE Linux");
     // The OpenBSD discs name the system and the architecture in the label, so a renamed copy is still known.
     for (label, architecture) in [
         (&b"OpenBSD/arm64   8.0 Install CD"[..], Architecture::Aarch64),

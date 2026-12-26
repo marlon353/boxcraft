@@ -476,11 +476,15 @@ impl NodeHost {
 }
 
 impl Connected {
+    fn supports_controls(&self) -> bool {
+        let grants = &self.report.operations;
+        grants.managed_state && (grants.start_from_disk || grants.power)
+    }
+
     fn controls(&self, id: MachineId, now: Instant) -> &[RemoteControl] {
         use RemoteControl::{Pause, Resume, Shutdown, Start};
-        let info = &self.report.host;
         let grants = &self.report.operations;
-        if info.os != "linux" || info.arch != "x86_64" || !grants.managed_state {
+        if !grants.managed_state {
             return &[];
         }
         let Some(checked) = &self.checked else { return &[] };
@@ -488,8 +492,10 @@ impl Connected {
             return &[];
         }
         match checked.status.state.as_deref() {
-            // Starting a suspended guest resumes it.
-            Some("off" | "suspended") if checked.status.disk.is_some() && grants.start_from_disk => &[Start],
+            // Starting a suspended guest resumes it; an interrupted guest is stopped and can start again.
+            Some("off" | "interrupted" | "suspended") if checked.status.disk.is_some() && grants.start_from_disk => {
+                &[Start]
+            }
             Some("running") if grants.power => &[Pause, Shutdown],
             Some("paused") if grants.power => &[Resume],
             _ => &[],
@@ -519,11 +525,7 @@ impl Connected {
         );
         caption(
             ui,
-            if info.os == "linux"
-                && info.arch == "x86_64"
-                && self.report.operations.managed_state
-                && (self.report.operations.start_from_disk || self.report.operations.power)
-            {
+            if self.supports_controls() {
                 "Check a machine’s status to see which remote controls are available."
             } else {
                 "This provider is read-only in the desktop."
@@ -727,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn controls_require_an_explicit_linux_grant_matching_recent_status_and_disk() {
+    fn controls_require_explicit_provider_grants_matching_recent_status_and_disk() {
         use RemoteControl::{Pause, Resume, Shutdown, Start};
         let id = MachineId::new_v4();
         let other = MachineId::new_v4();
@@ -735,20 +737,26 @@ mod tests {
         let now = Instant::now();
         host.checked =
             Some(Checked { status: MachineStatus { id, state: Some("running".into()), disk: None }, at: now });
+        assert!(!host.supports_controls());
         assert!(host.controls(id, now).is_empty(), "read-only provider");
         host.report.operations.power = true;
+        assert!(host.supports_controls());
         assert_eq!(host.controls(id, now), [Pause, Shutdown]);
         assert!(host.controls(other, now).is_empty(), "wrong machine");
         assert!(host.controls(id, now + STATUS_MAX_AGE).is_empty(), "stale status");
         let (target, _) = host.control_target(id, Shutdown, now).unwrap();
         host.destination = "other-host".parse().unwrap();
         assert_eq!(target.as_str(), "example-host");
-        host.report.host.os = "windows".into();
-        assert!(host.controls(id, now).is_empty(), "non-Linux host");
-        host.report.host.os = "linux".into();
+        host.report.operations.managed_state = false;
+        assert!(!host.supports_controls());
+        assert!(host.controls(id, now).is_empty(), "provider without managed state");
+        host.report.operations.managed_state = true;
+        // Opted-in Apple silicon provider gets the same capability-gated controls.
+        host.report.host.os = "macos".into();
         host.report.host.arch = "aarch64".into();
-        assert!(host.controls(id, now).is_empty(), "unsupported architecture");
-        host.report.host.arch = "x86_64".into();
+        host.report.host.backend = "Virtualization.framework".into();
+        assert!(host.supports_controls());
+        assert_eq!(host.controls(id, now), [Pause, Shutdown]);
         host.checked.as_mut().unwrap().status.state = Some("paused".into());
         assert_eq!(host.controls(id, now), [Resume]);
         let status = &mut host.checked.as_mut().unwrap().status;
@@ -758,11 +766,83 @@ mod tests {
         host.checked.as_mut().unwrap().status.disk = Some(boxcraft_engine::Disk {
             id: MachineId::new_v4(),
             gib: 8,
-            architecture: boxcraft_engine::Architecture::X86_64,
-            firmware: boxcraft_engine::Firmware::Bios,
+            architecture: boxcraft_engine::Architecture::Aarch64,
+            firmware: boxcraft_engine::Firmware::Uefi,
         });
         assert_eq!(host.controls(id, now), [Start]);
+        host.checked.as_mut().unwrap().status.state = Some("interrupted".into());
+        assert_eq!(host.controls(id, now), [Start], "interrupted machine with disk should offer Start");
+        host.report.operations.start_from_disk = false;
+        assert!(host.controls(id, now).is_empty(), "interrupted machine without start_from_disk grant");
+        host.report.operations.start_from_disk = true;
+        host.checked.as_mut().unwrap().status.disk = None;
+        assert!(host.controls(id, now).is_empty(), "interrupted machine without disk");
         host.checked.as_mut().unwrap().status.state = None;
         assert!(host.controls(id, now).is_empty(), "unknown state");
+    }
+
+    #[test]
+    fn apple_silicon_provider_shows_controls_when_granted_and_read_only_otherwise() {
+        let id = MachineId::new_v4();
+        let other = MachineId::new_v4();
+        let mut granted = connection(id, other);
+        granted.report.host.os = "macos".into();
+        granted.report.host.arch = "aarch64".into();
+        granted.report.host.backend = "Virtualization.framework".into();
+        granted.report.operations.power = true;
+        granted.report.operations.start_from_disk = true;
+        granted.checked = Some(Checked {
+            status: MachineStatus {
+                id,
+                state: Some("off".into()),
+                disk: Some(boxcraft_engine::Disk {
+                    id: MachineId::new_v4(),
+                    gib: 8,
+                    architecture: boxcraft_engine::Architecture::Aarch64,
+                    firmware: boxcraft_engine::Firmware::Uefi,
+                }),
+            },
+            at: Instant::now(),
+        });
+
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let _ = granted.show(ui, false);
+        });
+        fixture.window(egui::vec2(720., 600.));
+        fixture.settle();
+        let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Check a machine’s status to see which remote controls are available.")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("read-only in the desktop")), "{texts:?}");
+        assert!(fixture.by_label("Start from disk").is_some(), "Start from disk button should be shown");
+
+        // Control: without power/start_from_disk grants, the Apple silicon provider stays read-only.
+        let mut read_only = connection(id, other);
+        read_only.report.host.os = "macos".into();
+        read_only.report.host.arch = "aarch64".into();
+        read_only.report.host.backend = "Virtualization.framework".into();
+        read_only.checked = Some(Checked {
+            status: MachineStatus {
+                id,
+                state: Some("off".into()),
+                disk: Some(boxcraft_engine::Disk {
+                    id: MachineId::new_v4(),
+                    gib: 8,
+                    architecture: boxcraft_engine::Architecture::Aarch64,
+                    firmware: boxcraft_engine::Firmware::Uefi,
+                }),
+            },
+            at: Instant::now(),
+        });
+        let mut ro_fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let _ = read_only.show(ui, false);
+        });
+        ro_fixture.window(egui::vec2(720., 600.));
+        ro_fixture.settle();
+        let ro_texts: Vec<String> = ro_fixture.texts().iter().map(|run| run.text.clone()).collect();
+        assert!(ro_texts.iter().any(|t| t.contains("This provider is read-only in the desktop.")), "{ro_texts:?}");
+        assert!(ro_fixture.by_label("Start from disk").is_none(), "read-only provider must not offer Start from disk");
     }
 }

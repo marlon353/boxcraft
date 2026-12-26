@@ -1,6 +1,7 @@
 //! Console menus and display geometry. Retain the view while switching VMs or reconnecting.
 use super::*;
 use crate::commands::{self, Command, Options};
+use boxcraft_engine::ConsoleScaling;
 use craft_ui::contract::TooltipSpec;
 use craft_ui::menu::{MenuBar, MenuItem, MenuTitle};
 use egui::{Rect, Vec2};
@@ -11,6 +12,8 @@ pub(super) struct View {
     actual: bool,
     follow: bool,
     pan: Vec2,
+    scaling: ConsoleScaling,
+    manual: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +34,10 @@ pub(super) enum Choice {
     Memory(u32),
     Paste,
     Copy,
+    /// Prompt for a POSIX guest path and save dialog destination to copy a file from the guest.
+    FetchFile,
+    /// Prompt for a POSIX guest folder path and parent folder dialog to copy a folder from the guest.
+    FetchDir,
     TypeText,
     Monitor(usize),
     /// Turn sending pointer movement instead of positions on or off.
@@ -149,7 +156,14 @@ impl View {
             }
         }
         let mut menus = vec![("&Console", console.collect()), ("Keys", keys), ("View", view)];
-        if options.optical || options.floppy || options.network || options.balloon || options.paste || options.copy {
+        if options.optical
+            || options.floppy
+            || options.network
+            || options.balloon
+            || options.paste
+            || options.copy
+            || options.fetch_file
+        {
             let mut devices = Vec::new();
             if options.optical {
                 devices.push(Entry::new("boxcraft.devices.eject", "Eject installer ISO", Choice::Eject, live));
@@ -219,6 +233,20 @@ impl View {
                     enabled,
                 ));
             }
+            if options.fetch_file {
+                devices.push(Entry::new(
+                    "boxcraft.devices.fetch-file",
+                    "Copy file from guest…",
+                    Choice::FetchFile,
+                    live && !options.transfer_busy,
+                ));
+                devices.push(Entry::new(
+                    "boxcraft.devices.fetch-dir",
+                    "Copy folder from guest…",
+                    Choice::FetchDir,
+                    live && !options.transfer_busy,
+                ));
+            }
             menus.push(("Devices", devices));
         }
         menus
@@ -259,13 +287,44 @@ impl View {
         (menu.open || menu.opened, pick.get())
     }
 
+    /// The preference drives the default view even as the console enters or leaves full screen.
+    /// Menu choices survive those transitions until the user changes the preference.
+    pub fn apply_scaling(&mut self, scaling: ConsoleScaling, full_screen: bool) {
+        if self.scaling != scaling {
+            self.scaling = scaling;
+            self.manual = false;
+            self.follow = false;
+            self.pan = Vec2::ZERO;
+        }
+        if self.manual {
+            return;
+        }
+        let actual = match scaling {
+            ConsoleScaling::Always => false,
+            ConsoleScaling::FullScreenOnly => !full_screen,
+            ConsoleScaling::Never => true,
+        };
+        if self.actual != actual {
+            self.actual = actual;
+            self.pan = Vec2::ZERO;
+        }
+    }
+
     pub fn set_size(&mut self, actual: bool) {
-        *self = Self { actual, ..Default::default() };
+        self.actual = actual;
+        self.follow = false;
+        self.manual = true;
+        self.pan = Vec2::ZERO;
+    }
+
+    pub fn center(&mut self) {
+        self.pan = Vec2::ZERO;
     }
 
     /// Draw fitted, and ask the guest for the size of the console area.
     pub fn set_follow(&mut self) {
-        *self = Self { follow: true, ..Default::default() };
+        self.set_size(false);
+        self.follow = true;
     }
 
     pub fn follow(&self) -> bool {
@@ -365,6 +424,68 @@ mod tests {
                 [(CTRL, true), (ALT, true), (0xff08, true), (0xff08, false), (ALT, false), (CTRL, false),]
             );
         }
+    }
+
+    #[test]
+    fn console_scaling_follows_full_screen_and_keeps_explicit_view_choices() {
+        let area = Rect::from_min_size(egui::pos2(8., 12.), egui::vec2(600., 450.));
+        let pixels = egui::vec2(1024., 768.);
+        let mut view = View::default();
+        let draw = |view: &mut View, mode, full_screen| {
+            view.apply_scaling(mode, full_screen);
+            view.rect(area, pixels, 1., Vec2::ZERO)
+        };
+        assert_eq!(draw(&mut view, ConsoleScaling::Always, false).size(), area.size());
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, false).size(), pixels);
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, true).size(), area.size());
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, false).size(), pixels);
+        assert_eq!(draw(&mut view, ConsoleScaling::Never, true).size(), pixels);
+        view.set_size(false);
+        assert_eq!(draw(&mut view, ConsoleScaling::Never, false).size(), area.size());
+        view.set_follow();
+        draw(&mut view, ConsoleScaling::Never, true);
+        assert!(view.follow());
+        assert_eq!(draw(&mut view, ConsoleScaling::FullScreenOnly, false).size(), pixels);
+        assert!(!view.follow());
+    }
+
+    #[test]
+    fn fetch_file_menu_item_tracks_availability_and_busy_transfers() {
+        let view = View::default();
+        for id in ["boxcraft.devices.fetch-file", "boxcraft.devices.fetch-dir"] {
+            let entry = |options: Options| {
+                view.entries(options).into_iter().flat_map(|(_, items)| items).find(|entry| entry.id == id)
+            };
+            assert!(entry(Options { active: true, fetch_file: false, ..Default::default() }).is_none());
+            let active = entry(Options { active: true, fetch_file: true, ..Default::default() }).unwrap();
+            assert!(active.enabled);
+            let paused = entry(Options { active: false, fetch_file: true, ..Default::default() }).unwrap();
+            assert!(!paused.enabled);
+            let blocked =
+                entry(Options { active: true, blocked: true, fetch_file: true, ..Default::default() }).unwrap();
+            assert!(!blocked.enabled);
+            let busy =
+                entry(Options { active: true, fetch_file: true, transfer_busy: true, ..Default::default() }).unwrap();
+            assert!(!busy.enabled);
+        }
+    }
+
+    #[test]
+    fn type_clipboard_menu_item_tracks_availability_and_blocking() {
+        let view = View::default();
+        let entry = |options: Options| {
+            view.entries(options)
+                .into_iter()
+                .flat_map(|(_, items)| items)
+                .find(|entry| entry.id == "boxcraft.keys.type-clipboard")
+        };
+        assert!(entry(Options { active: true, type_text: false, ..Default::default() }).is_none());
+        let active = entry(Options { active: true, type_text: true, ..Default::default() }).unwrap();
+        assert!(active.enabled);
+        let paused = entry(Options { active: false, type_text: true, ..Default::default() }).unwrap();
+        assert!(!paused.enabled);
+        let blocked = entry(Options { active: true, blocked: true, type_text: true, ..Default::default() }).unwrap();
+        assert!(!blocked.enabled);
     }
 
     #[test]

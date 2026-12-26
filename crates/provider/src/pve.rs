@@ -197,7 +197,9 @@ fn machine(value: &Value) -> Result<NodeMachine, Error> {
     let id = integer(value.get("vmid")).and_then(VmId::new).ok_or("The node listed a VM without a valid number.")?;
     let state = match (value.get("status").and_then(Value::as_str), value.get("qmpstatus").and_then(Value::as_str)) {
         (Some("stopped"), _) => Some(State::Off),
-        (Some("running"), None | Some("running")) => Some(State::Running),
+        // `status: "running"` covers both running and paused VMs in Proxmox VE; without `qmpstatus`
+        // the list cannot distinguish them, so leave the state absent rather than guessing running.
+        (Some("running"), Some("running")) => Some(State::Running),
         (Some("running"), Some("paused")) => Some(State::Paused),
         _ => None,
     };
@@ -499,19 +501,25 @@ mod tests {
         let list = parse_list(LIST).unwrap();
         assert_eq!(list.iter().map(|vm| vm.id.0).collect::<Vec<_>>(), [100, 101, 102, 103, 900]);
         let by = |id: u32| list.iter().find(|vm| vm.id.0 == id).unwrap();
-        assert_eq!(by(100).state, Some(State::Running));
+        assert_eq!(by(100).state, None, "omitted qmpstatus must not guess running");
         assert_eq!((by(100).cpus, by(100).memory_mib), (Some(4), Some(4096)));
         assert_eq!((by(101).name.as_deref(), by(101).state), (None, Some(State::Off)));
         assert_eq!(by(102).state, Some(State::Paused));
+        assert_eq!(by(103).state, Some(State::Running));
         assert_eq!(by(103).lock.as_deref(), Some("backup"));
         assert_eq!(by(103).cpus, None);
         assert!(by(900).template && !by(100).template);
-        assert_eq!(parse_status(CURRENT, by(100).id).unwrap(), *by(100));
+        let current = parse_status(CURRENT, by(100).id).unwrap();
+        assert_eq!(current.state, Some(State::Running));
+        assert_eq!(current, NodeMachine { state: Some(State::Running), ..by(100).clone() });
     }
 
     #[test]
     fn unknown_run_states_and_odd_members_are_left_out_not_guessed() {
         let vm = |text: &str| parse_status(text.as_bytes(), "100".parse().unwrap()).unwrap();
+        assert_eq!(vm(r#"{"status":"running"}"#).state, None);
+        assert_eq!(vm(r#"{"status":"running","qmpstatus":"paused"}"#).state, Some(State::Paused));
+        assert_eq!(vm(r#"{"status":"running","qmpstatus":"running"}"#).state, Some(State::Running));
         assert_eq!(vm(r#"{"status":"running","qmpstatus":"prelaunch"}"#).state, None);
         assert_eq!(vm(r#"{"status":"migrating"}"#).state, None);
         assert_eq!(vm(r#"{}"#).state, None);

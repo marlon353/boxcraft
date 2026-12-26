@@ -630,6 +630,339 @@ fn multi_disk_branched_vhd_cold_import_restores_every_disk_branch_and_ignores_lo
     assert_eq!(fs::read_to_string(path).unwrap(), xml);
 }
 
+#[derive(Clone, Copy)]
+enum VmdkGrain {
+    Unallocated,
+    Zeroed,
+    Data(u8),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vmdk_sparse(
+    capacity_sectors: u64,
+    grain_sectors: u64,
+    cid: u32,
+    parent_cid: u32,
+    image_uuid: &str,
+    parent_uuid: Option<&str>,
+    parent_hint: Option<&str>,
+    zeroed_flag: bool,
+    grains: &[VmdkGrain],
+) -> Vec<u8> {
+    const SECTOR: usize = 512;
+    const GT_ENTRIES: usize = 512;
+    const GT_SECTORS: u64 = 4;
+    let num_grains = capacity_sectors.div_ceil(grain_sectors) as usize;
+    assert_eq!(grains.len(), num_grains);
+    let gd_entries = num_grains.div_ceil(GT_ENTRIES);
+    let gd_sectors = (gd_entries * 4).div_ceil(SECTOR) as u64;
+    let desc_offset = 1u64;
+    let desc_sectors = 2u64;
+    let gd_offset = desc_offset + desc_sectors;
+    let mut next_sector = gd_offset + gd_sectors;
+
+    let mut gt_sectors = vec![0u32; gd_entries];
+    for (gt_idx, slot) in gt_sectors.iter_mut().enumerate() {
+        let start = gt_idx * GT_ENTRIES;
+        let end = (start + GT_ENTRIES).min(num_grains);
+        if grains[start..end].iter().any(|g| !matches!(g, VmdkGrain::Unallocated)) {
+            *slot = next_sector as u32;
+            next_sector += GT_SECTORS;
+        }
+    }
+    let over_head = next_sector;
+
+    let mut desc = format!(
+        "# Disk DescriptorFile\nversion=1\nCID={cid:08x}\nparentCID={parent_cid:08x}\ncreateType=\"monolithicSparse\"\n"
+    );
+    if let Some(hint) = parent_hint {
+        desc.push_str(&format!("parentFileNameHint=\"{hint}\"\n"));
+    }
+    desc.push_str(&format!("RW {capacity_sectors} SPARSE \"disk.vmdk\"\n"));
+    desc.push_str(&format!("ddb.uuid.image=\"{image_uuid}\"\n"));
+    if let Some(p) = parent_uuid {
+        desc.push_str(&format!("ddb.uuid.parent=\"{p}\"\n"));
+    }
+
+    let mut data = vec![0u8; over_head as usize * SECTOR];
+    let h = &mut data[..SECTOR];
+    let version: u32 = if zeroed_flag { 2 } else { 1 };
+    let flags: u32 = if zeroed_flag { 0x5 } else { 0x1 };
+    h[..4].copy_from_slice(b"KDMV");
+    h[4..8].copy_from_slice(&version.to_le_bytes());
+    h[8..12].copy_from_slice(&flags.to_le_bytes());
+    h[12..20].copy_from_slice(&capacity_sectors.to_le_bytes());
+    h[20..28].copy_from_slice(&grain_sectors.to_le_bytes());
+    h[28..36].copy_from_slice(&desc_offset.to_le_bytes());
+    h[36..44].copy_from_slice(&desc_sectors.to_le_bytes());
+    h[44..48].copy_from_slice(&(GT_ENTRIES as u32).to_le_bytes());
+    h[56..64].copy_from_slice(&gd_offset.to_le_bytes());
+    h[64..72].copy_from_slice(&over_head.to_le_bytes());
+    h[73..77].copy_from_slice(b"\n \r\n");
+
+    data[desc_offset as usize * SECTOR..][..desc.len()].copy_from_slice(desc.as_bytes());
+    for (i, &gt_sector) in gt_sectors.iter().enumerate() {
+        data[gd_offset as usize * SECTOR + i * 4..][..4].copy_from_slice(&gt_sector.to_le_bytes());
+    }
+
+    let grain_bytes = grain_sectors as usize * SECTOR;
+    for (gt_idx, &gt_sector) in gt_sectors.iter().enumerate() {
+        if gt_sector == 0 {
+            continue;
+        }
+        let gt_off = gt_sector as usize * SECTOR;
+        let start = gt_idx * GT_ENTRIES;
+        let end = (start + GT_ENTRIES).min(num_grains);
+        for (local, g) in grains[start..end].iter().enumerate() {
+            let gte: u32 = match *g {
+                VmdkGrain::Unallocated => 0,
+                VmdkGrain::Zeroed => 1,
+                VmdkGrain::Data(fill) => {
+                    let sector = (data.len() / SECTOR) as u32;
+                    data.extend(std::iter::repeat_n(fill, grain_bytes));
+                    sector
+                }
+            };
+            data[gt_off + local * 4..][..4].copy_from_slice(&gte.to_le_bytes());
+        }
+    }
+    data
+}
+
+#[test]
+fn multi_disk_branched_vmdk_cold_import_restores_every_disk_branch_and_ignores_hints() {
+    let required = cfg!(target_os = "linux") && std::env::var_os("CI").is_some();
+    if !std::process::Command::new("qemu-img").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        assert!(!required, "Linux CI must install qemu-utils");
+        eprintln!("qemu-img is not installed; VMDK multi-disk checkpoint fixture unavailable");
+        return;
+    }
+
+    const S_ROOT: &str = "10000000-0000-0000-0000-000000000801";
+    const S_A: &str = "10000000-0000-0000-0000-000000000802";
+    const S_B: &str = "10000000-0000-0000-0000-000000000803";
+    const S_CUR: &str = "10000000-0000-0000-0000-000000000804";
+
+    const D_ROOT: &str = "20000000-0000-0000-0000-000000000901";
+    const D_A: &str = "20000000-0000-0000-0000-000000000902";
+    const D_B: &str = "20000000-0000-0000-0000-000000000903";
+    const D_CUR: &str = "20000000-0000-0000-0000-000000000904";
+
+    const SNAP_ROOT: &str = "30000000-0000-0000-0000-000000000a01";
+    const SNAP_A: &str = "30000000-0000-0000-0000-000000000a02";
+    const SNAP_B: &str = "30000000-0000-0000-0000-000000000a03";
+
+    let host_cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+    let cpus_cur = host_cpus.min(2) as u64;
+    let cpus_a = host_cpus.min(2) as u64;
+    let cpus_b = host_cpus.min(4) as u64;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("vmdk-multi.vbox");
+    let library = dir.join("lab.json");
+    fs::create_dir(dir.join("Snapshots")).unwrap();
+
+    // 32 sectors (16 KiB) per disk = four 4 KiB blocks.
+    // System disk: 8-sector grains; BranchA explicitly zeros grain 1 via GTE=1.
+    // Data disk: 16-sector base grains + 8-sector child grains + hostile parentFileNameHint.
+    let files = [
+        (
+            "sys.vmdk",
+            vmdk_sparse(
+                32,
+                8,
+                0x1001_0001,
+                0xffff_ffff,
+                S_ROOT,
+                Some("00000000-0000-0000-0000-000000000000"),
+                None,
+                false,
+                &[VmdkGrain::Data(1), VmdkGrain::Data(2), VmdkGrain::Data(3), VmdkGrain::Data(4)],
+            ),
+        ),
+        (
+            "Snapshots/sys-a.vmdk",
+            vmdk_sparse(
+                32,
+                8,
+                0x1001_0002,
+                0x1001_0001,
+                S_A,
+                Some(S_ROOT),
+                Some("../escape-a.vmdk"),
+                true,
+                &[VmdkGrain::Unallocated, VmdkGrain::Zeroed, VmdkGrain::Data(13), VmdkGrain::Unallocated],
+            ),
+        ),
+        (
+            "Snapshots/sys-b.vmdk",
+            vmdk_sparse(
+                32,
+                8,
+                0x1001_0003,
+                0x1001_0001,
+                S_B,
+                Some(S_ROOT),
+                Some("/etc/hosts"),
+                false,
+                &[VmdkGrain::Unallocated, VmdkGrain::Unallocated, VmdkGrain::Data(23), VmdkGrain::Data(24)],
+            ),
+        ),
+        (
+            "Snapshots/sys-cur.vmdk",
+            vmdk_sparse(
+                32,
+                8,
+                0x1001_0004,
+                0x1001_0003,
+                S_CUR,
+                Some(S_B),
+                Some("sys-b.vmdk"),
+                false,
+                &[VmdkGrain::Data(31), VmdkGrain::Unallocated, VmdkGrain::Unallocated, VmdkGrain::Unallocated],
+            ),
+        ),
+        (
+            "data.vmdk",
+            vmdk_sparse(
+                32,
+                16,
+                0x2002_0001,
+                0xffff_ffff,
+                D_ROOT,
+                None,
+                None,
+                false,
+                &[VmdkGrain::Data(10), VmdkGrain::Data(30)],
+            ),
+        ),
+        (
+            "Snapshots/data-a.vmdk",
+            vmdk_sparse(
+                32,
+                8,
+                0x2002_0002,
+                0x2002_0001,
+                D_A,
+                Some(D_ROOT),
+                Some("../escape-data.vmdk"),
+                true,
+                &[VmdkGrain::Unallocated, VmdkGrain::Data(20), VmdkGrain::Unallocated, VmdkGrain::Zeroed],
+            ),
+        ),
+        (
+            "Snapshots/data-b.vmdk",
+            vmdk_sparse(
+                32,
+                8,
+                0x2002_0003,
+                0x2002_0001,
+                D_B,
+                Some(D_ROOT),
+                Some("data.vmdk"),
+                false,
+                &[VmdkGrain::Unallocated, VmdkGrain::Unallocated, VmdkGrain::Data(50), VmdkGrain::Unallocated],
+            ),
+        ),
+        (
+            "Snapshots/data-cur.vmdk",
+            vmdk_sparse(
+                32,
+                8,
+                0x2002_0004,
+                0x2002_0003,
+                D_CUR,
+                Some(D_B),
+                Some("data-b.vmdk"),
+                false,
+                &[VmdkGrain::Unallocated, VmdkGrain::Unallocated, VmdkGrain::Unallocated, VmdkGrain::Data(60)],
+            ),
+        ),
+    ];
+    for (name, bytes) in &files {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    let attach = |sys, data| {
+        format!(
+            r#"<StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{{{sys}}}"/></AttachedDevice><AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{{{data}}}"/></AttachedDevice></StorageController></StorageControllers>"#
+        )
+    };
+    let hw = |cpus: u64, ram: u64| {
+        format!(
+            r#"<Platform architecture="x86"><CPU count="{cpus}"/></Platform><Hardware><Memory RAMSize="{ram}"/></Hardware>"#
+        )
+    };
+    let xml = format!(
+        r#"<VirtualBox xmlns="http://www.virtualbox.org/" version="1.20-linux"><Machine name="VMDK Multi" currentSnapshot="{{{SNAP_B}}}"><MediaRegistry><HardDisks><HardDisk uuid="{{{S_ROOT}}}" location="sys.vmdk" format="VMDK"><HardDisk uuid="{{{S_A}}}" location="Snapshots/sys-a.vmdk" format="VMDK"/><HardDisk uuid="{{{S_B}}}" location="Snapshots/sys-b.vmdk" format="VMDK"><HardDisk uuid="{{{S_CUR}}}" location="Snapshots/sys-cur.vmdk" format="VMDK"/></HardDisk></HardDisk><HardDisk uuid="{{{D_ROOT}}}" location="data.vmdk" format="VMDK"><HardDisk uuid="{{{D_A}}}" location="Snapshots/data-a.vmdk" format="VMDK"/><HardDisk uuid="{{{D_B}}}" location="Snapshots/data-b.vmdk" format="VMDK"><HardDisk uuid="{{{D_CUR}}}" location="Snapshots/data-cur.vmdk" format="VMDK"/></HardDisk></HardDisk></HardDisks></MediaRegistry>{}{}<Snapshot name="Root" uuid="{{{SNAP_ROOT}}}">{}{}<Snapshots><Snapshot name="BranchA" uuid="{{{SNAP_A}}}">{}{}</Snapshot><Snapshot name="BranchB" uuid="{{{SNAP_B}}}">{}{}</Snapshot></Snapshots></Snapshot></Machine></VirtualBox>"#,
+        hw(cpus_cur, 1024),
+        attach(S_CUR, D_CUR),
+        hw(1, 512),
+        attach(S_ROOT, D_ROOT),
+        hw(cpus_a, 768),
+        attach(S_A, D_A),
+        hw(cpus_b, 2048),
+        attach(S_B, D_B),
+    );
+    fs::write(&path, &xml).unwrap();
+    let cli = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+
+    let inspected = check(cli(&["inspect", path.to_str().unwrap()]));
+    assert_eq!(inspected["disk_bytes"], 32 * 512);
+    assert_eq!(inspected["data_disk_bytes"], serde_json::json!([32 * 512]));
+    assert_eq!(inspected["snapshot_names"], serde_json::json!(["Root", "BranchA", "BranchB"]));
+
+    let imported =
+        check(cli(&["import-virtualbox", path.to_str().unwrap(), "--architecture", "x86_64", "--trust-source"]));
+    let id = imported["id"].as_str().unwrap();
+    let data_id = imported["machine"]["data_disks"][0]["id"].as_str().unwrap();
+    let folder = dir.join("lab.json.machines").join(id);
+    let sys_image = folder.join("disk.qcow2");
+    let data_image = folder.join(format!("data-{data_id}.qcow2"));
+
+    let verify_image = |image: &Path, blocks: [u8; 4]| {
+        let expected = dir.join("expected.raw");
+        fs::write(&expected, blocks.into_iter().flat_map(|n| [n; 4096]).collect::<Vec<_>>()).unwrap();
+        let output = std::process::Command::new("qemu-img")
+            .args(["compare", "-q", "-f", "raw", "-F", "qcow2"])
+            .arg(&expected)
+            .arg(image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}: {}", image.display(), String::from_utf8_lossy(&output.stderr));
+    };
+    let verify_both = |sys_state: [u8; 4], data_state: [u8; 4]| {
+        verify_image(&sys_image, sys_state);
+        verify_image(&data_image, data_state);
+    };
+    let machine_hw = || {
+        let list = check(cli(&["list"]));
+        let entry = list.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+        (entry["config"]["cpus"].as_u64().unwrap(), entry["config"]["memory_mib"].as_u64().unwrap())
+    };
+
+    verify_both([31, 2, 23, 24], [10, 10, 50, 60]);
+    assert_eq!(machine_hw(), (cpus_cur, 1024));
+
+    check(cli(&["snapshot", id, "restore", "Root", "--confirm"]));
+    verify_both([1, 2, 3, 4], [10, 10, 30, 30]);
+    assert_eq!(machine_hw(), (1, 512));
+
+    check(cli(&["snapshot", id, "restore", "BranchA", "--confirm"]));
+    verify_both([1, 0, 13, 4], [10, 20, 30, 0]);
+    assert_eq!(machine_hw(), (cpus_a, 768));
+
+    check(cli(&["snapshot", id, "restore", "BranchB", "--confirm"]));
+    verify_both([1, 2, 23, 24], [10, 10, 50, 30]);
+    assert_eq!(machine_hw(), (cpus_b, 2048));
+
+    for (name, bytes) in files {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), xml);
+}
+
 fn restrict(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();

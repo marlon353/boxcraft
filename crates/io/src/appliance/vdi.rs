@@ -1,7 +1,7 @@
 //! Standalone VirtualBox VDI 1.1, based on the documented fields in
 //! Oracle VirtualBox's VDICore.h. No path, parent lookup or guest execution.
 use super::Error;
-use super::raw::MAX_DISK;
+use super::raw::{MAX_DISK, TOO_LARGE};
 use boxcraft_model::MachineId;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -68,17 +68,21 @@ fn parse_layer(
         || !(512..=16 * 1024 * 1024).contains(&block)
         || !block.is_power_of_two()
         || capacity == 0
-        || capacity > MAX_DISK
         || !capacity.is_multiple_of(512)
         || capacity.div_ceil(block) != count
         // (These two only refuse early: the map below names each stored block exactly once.)
         || allocated > count
         || (fixed && allocated != count)
-        || count * 4 > MAP_CAP
         || table < 72 + w(72)
         || start < table + count * 4
         || start + allocated * block > length
     {
+        return Err(BAD);
+    }
+    if capacity > MAX_DISK {
+        return Err(TOO_LARGE);
+    }
+    if count * 4 > MAP_CAP {
         return Err(BAD);
     }
     if parent.is_some_and(|p| p.block != block || p.capacity != capacity) {
@@ -551,10 +555,6 @@ mod tests {
             ("block too large", free(2 * LARGEST_BLOCK, 1, 512)),
             ("block not a power of two", free(1536, 1, 1536)),
             ("empty disk", free(512, 0, 0)),
-            (
-                "disk too large",
-                free(LARGEST_BLOCK, (LARGEST_DISK / u64::from(LARGEST_BLOCK)) as u32 + 1, LARGEST_DISK + 512),
-            ),
             ("part of a sector", Image { capacity: 1535, ..Image::default() }),
             ("more blocks than the disk has", Image { map: vec![FREE, 0, ZERO, FREE], ..Image::default() }),
             ("fewer blocks than the disk has", Image { map: vec![FREE, 0], ..Image::default() }),
@@ -566,6 +566,9 @@ mod tests {
             let data = image.bytes();
             assert_eq!(refusal(open(&data)), MALFORMED, "{what}");
         }
+        let oversized =
+            free(LARGEST_BLOCK, (LARGEST_DISK / u64::from(LARGEST_BLOCK)) as u32 + 1, LARGEST_DISK + 512).bytes();
+        assert_eq!(refusal(open(&oversized)), TOO_LARGE.to_string(), "disk too large");
         // Data that ends one byte before its last block does.
         let data = Image::default().bytes();
         assert_eq!(refusal(open(&data[..data.len() - 1])), MALFORMED);
@@ -707,5 +710,32 @@ mod tests {
             assert!(open(&invalid).is_err());
         }
         assert!(open(&base[..base.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn oversized_vdi_names_the_128_gib_limit_while_corrupt_headers_stay_malformed() {
+        let block = 1u64 << 20;
+        let capacity = MAX_DISK + (1u64 << 30);
+        let count = (capacity / block) as u32;
+        let table = 512u32;
+        let start = table + count * 4;
+        let mut img = vec![0u8; start as usize];
+        img[64..68].copy_from_slice(&0xbeda_107fu32.to_le_bytes());
+        img[68..72].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+        img[72..76].copy_from_slice(&400u32.to_le_bytes());
+        img[76..80].copy_from_slice(&1u32.to_le_bytes());
+        img[340..344].copy_from_slice(&table.to_le_bytes());
+        img[344..348].copy_from_slice(&start.to_le_bytes());
+        img[360..364].copy_from_slice(&512u32.to_le_bytes());
+        img[368..376].copy_from_slice(&capacity.to_le_bytes());
+        img[376..380].copy_from_slice(&(block as u32).to_le_bytes());
+        img[384..388].copy_from_slice(&count.to_le_bytes());
+        let err = open(&img).err().unwrap().to_string();
+        assert!(err.contains("128 GiB"), "{err}");
+
+        let mut bad = fixture(1, [FREE, 0, ZERO], 1);
+        bad[68..72].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        let err = open(&bad).err().unwrap().to_string();
+        assert!(err.contains("Malformed"), "{err}");
     }
 }

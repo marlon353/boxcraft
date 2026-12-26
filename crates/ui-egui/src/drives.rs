@@ -80,6 +80,7 @@ pub(super) enum Request {
     List,
     Snapshot(SnapshotAction, String),
     Rename(String, String),
+    Describe(String, String),
     Power(Control),
     /// Save the running guest's memory to its folder and stop it.
     Suspend,
@@ -104,6 +105,8 @@ pub(super) enum Request {
     Export(crate::export::Target),
     /// Copy the host's GPU driver into the running Hyper-V guest.
     GpuDrivers,
+    /// Create an explicit pre-change rollback checkpoint before installing or upgrading guest tools or drivers.
+    DriverCheckpoint,
 }
 
 enum Outcome {
@@ -126,6 +129,7 @@ enum Outcome {
         tree: SnapshotTree,
         restored: bool,
     },
+    Described(Result<SnapshotTree, String>),
     /// A snapshot restore committed on disk and in the library, but refreshing the snapshot tree failed.
     RestoreCommittedListFailed(String),
     /// What was written and where.
@@ -145,6 +149,8 @@ pub(super) struct Job {
     start: bool,
     /// A macOS install, which can be cancelled while it downloads and installs.
     macos: bool,
+    /// A description save returns to the existing snapshot page, also after a failed write.
+    describe: bool,
 }
 
 impl Job {
@@ -166,7 +172,7 @@ impl Job {
             Request::InstallMacos { .. } => "Preparing the macOS install…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
-            Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
+            Request::Snapshot(..) | Request::Rename(..) | Request::Describe(..) => "Updating disk snapshots…",
             Request::Power(_) => "Sending the power request…",
             Request::Suspend => "Saving the guest's memory to disk…",
             Request::Resize(_) => "Resizing the virtual disk. Large disks may take a few minutes.",
@@ -174,6 +180,7 @@ impl Job {
             Request::RemoveDataDisk(_) => "Removing the data disk…",
             Request::Export(_) => "Exporting the virtual disk. Large disks may take a few minutes.",
             Request::GpuDrivers => "Copying the GPU driver into the guest. This may take a few minutes.",
+            Request::DriverCheckpoint => "Creating pre-change rollback checkpoint…",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         // A Windows install may first download the driver disc, which can be cancelled like a recipe's preparation.
@@ -181,6 +188,7 @@ impl Job {
             matches!(request, Request::Install { .. } | Request::InstallWindows { .. } | Request::InstallMacos { .. })
                 .then(|| Arc::new(AtomicBool::new(false)));
         let macos = matches!(request, Request::InstallMacos { .. });
+        let describe = matches!(request, Request::Describe(..));
         let start = matches!(request, Request::Start { .. } | Request::StartDisposable { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
@@ -196,7 +204,7 @@ impl Job {
             let result = run(&expected, &library, request, update);
             let _ = sender.send(result);
         });
-        Self { machine, phase, cancel, result, start, macos }
+        Self { machine, phase, cancel, result, start, macos, describe }
     }
 
     pub fn show(&self, ui: &mut Ui) {
@@ -397,6 +405,12 @@ fn run(
                 copied.guest_folder
             ))
         }),
+        Request::DriverCheckpoint => manager.create_driver_checkpoint(id, None, None).map(|checkpoint| {
+            Outcome::Done(format!(
+                "Saved pre-change rollback checkpoint \"{}\" ({}). Restore it from Snapshots if a driver or guest-tools update breaks the guest.",
+                checkpoint.name, checkpoint.scope
+            ))
+        }),
         Request::List => manager.snapshot_tree(id).map(|tree| Outcome::Snapshots { tree, restored: false }),
         Request::Snapshot(operation, name) => {
             let restored = operation == SnapshotAction::Restore;
@@ -425,6 +439,10 @@ fn run(
                 ))),
                 Err(error) => Err(error),
             }
+        }
+        Request::Describe(name, text) => {
+            manager.describe_snapshot(id, &name, &text)?;
+            Ok(Outcome::Described(manager.snapshot_tree(id)))
         }
         Request::Rename(from, to) => {
             manager.rename_snapshot(id, &from, &to)?;
@@ -474,6 +492,58 @@ fn a_background_start_says_how_to_see_the_guest_again() {
         assert!(!detached.contains("Reconnect") && detached.contains("shut it down"), "{detached}");
     }
     assert_ne!(background_started(true, true), background_started(false, true));
+}
+
+fn should_prompt_background_remote_display(
+    host_supported: bool,
+    reconnect: bool,
+    selected: bool,
+    has_remote_display: bool,
+) -> bool {
+    host_supported && reconnect && selected && has_remote_display
+}
+
+#[test]
+fn background_start_prompts_remote_display_password_on_linux_and_apple_silicon() {
+    use boxcraft_engine::Definition;
+
+    assert!(should_prompt_background_remote_display(true, true, true, true));
+    assert!(!should_prompt_background_remote_display(false, true, true, true));
+    assert!(!should_prompt_background_remote_display(true, false, true, true));
+    assert!(!should_prompt_background_remote_display(true, true, false, true));
+    assert!(!should_prompt_background_remote_display(true, true, true, false));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("library.json"))).unwrap();
+    let id = manager
+        .create(Definition {
+            name: "Remote".into(),
+            cpus: 1,
+            memory_mib: 512,
+            remote_display: Some(boxcraft_engine::RemoteDisplay { port: 5901, address: None }),
+            ..Default::default()
+        })
+        .unwrap();
+    let machine = manager.get(id).unwrap().clone();
+    let ctx = Context::default();
+    let mut desktop = Desktop::new(&ctx, manager, None);
+    desktop.select(Some(id));
+    let (tx, result) = mpsc::channel();
+    tx.send(Ok(Outcome::Background { resumed: false, clock: String::new() })).unwrap();
+    desktop.job = Some(Job {
+        machine,
+        phase: Default::default(),
+        cancel: None,
+        result,
+        start: true,
+        macos: false,
+        describe: false,
+    });
+    let mut output = ctx.run_ui(Default::default(), |ui| desktop.poll_storage(ui.ctx()));
+    output.textures_delta.clear();
+    assert!(desktop.job.is_none());
+    assert!(!desktop.message.is_empty());
+    assert!(desktop.page.is_none());
 }
 
 impl Desktop {
@@ -526,7 +596,7 @@ impl Desktop {
             return;
         }
         // A suspend stops the guest of the open console itself, so it does not wait for that session to end.
-        let own = matches!(request, Request::Suspend | Request::GpuDrivers)
+        let own = matches!(request, Request::Suspend | Request::GpuDrivers | Request::DriverCheckpoint)
             && self.session.as_ref().is_some_and(|r| r.id == id);
         if !BACKGROUND_HOST && self.session.is_some() && !own {
             self.message = "Finish or detach the current session first.".into();
@@ -560,13 +630,19 @@ impl Desktop {
         }
         let Some(id) = self.selection else { return };
         let Ok(m) = self.manager.get(id) else { return };
+        let powered_off = self.status(id) == "Powered off";
         let response = match &mut self.page {
-            Some(Page::Forwarding(rules)) => rules.show(ui, m),
+            Some(Page::Forwarding(rules)) => {
+                let named_mode = (m.config.network == boxcraft_engine::Network::Named)
+                    .then(|| self.manager.network(&m.config.virtual_network).map(|n| n.mode))
+                    .flatten();
+                rules.show(ui, m, named_mode)
+            }
             Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path(), self.manager.disk_engine(id)),
             Some(Page::InstallMacos(review)) => review.show(ui, m, &self.manager),
             Some(Page::Captures(captures)) => captures.show(ui, &m.config.name),
-            Some(Page::Snapshots(view)) => view.show(ui, m),
+            Some(Page::Snapshots(view)) => view.show(ui, m, &self.manager, powered_off),
             Some(Page::Clone { name, with_snapshots }) => clone_view(ui, name, with_snapshots, m, &self.manager),
             Some(Page::Encryption(form)) => form.show(ui, m, &mut self.message),
             Some(Page::Log(log)) => {
@@ -719,10 +795,14 @@ impl Desktop {
             let id = job.machine.id;
             let name = job.machine.config.name.clone();
             let started = job.start;
+            let describe = job.describe;
             self.job = None;
             let reload = self.manager.reload();
+            self.rollback = None;
             self.next_probe = None;
-            self.page = None;
+            if !describe {
+                self.page = None;
+            }
             self.devices = None;
             self.selected_devices = Passthrough::default();
             let mut restored_hardware = false;
@@ -775,13 +855,16 @@ impl Desktop {
                     self.background.insert(id);
                     let reconnect = self.manager.can_reconnect(id);
                     // A saved remote display stays closed until its password is given for this session.
-                    if PERSISTENT_HOST
-                        && reconnect
-                        && self.selection == Some(id)
-                        && let Ok(machine) = self.manager.get(id)
-                        && machine.config.remote_display.is_some()
+                    let (host, sel) = (PERSISTENT_HOST || APPLE_MANAGED_HOST, self.selection == Some(id));
+                    if let Ok(m) = self.manager.get(id)
+                        && should_prompt_background_remote_display(
+                            host,
+                            reconnect,
+                            sel,
+                            m.config.remote_display.is_some(),
+                        )
                     {
-                        self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(machine, true, None)));
+                        self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(m, true, None)));
                     }
                     format!("{} {clock}", background_started(resumed, reconnect)).trim_end().to_owned()
                 }
@@ -790,6 +873,18 @@ impl Desktop {
                     self.page = Some(Page::Snapshots(Snapshots { tree, ..Default::default() }));
                     String::new()
                 }
+                Ok(Outcome::Described(tree)) => match tree {
+                    Ok(tree) => {
+                        if self.selection == Some(id)
+                            && let Some(Page::Snapshots(view)) = &mut self.page
+                        {
+                            view.tree = tree;
+                            view.description = None;
+                        }
+                        "Snapshot description saved.".into()
+                    }
+                    Err(error) => format!("Description saved, but reading the snapshot list failed: {error}"),
+                },
                 Ok(Outcome::RestoreCommittedListFailed(message)) => {
                     restored_hardware = true;
                     message
@@ -837,7 +932,7 @@ impl Desktop {
             self.refresh_settings(id);
             if let Err(error) = reload {
                 self.message = format!("{}  Reload failed. {error}", self.message);
-            } else if self.manager.get(id).is_err() {
+            } else if self.manager.get(id).is_err() && (!describe || self.selection == Some(id)) {
                 self.page = None;
                 self.selection = self.manager.machines().first().map(|m| m.id);
             }
@@ -906,10 +1001,44 @@ pub(super) struct Snapshots {
     proposal: String,
     confirm: Option<(SnapshotAction, String)>,
     rename: Option<(String, String)>,
+    description: Option<Description>,
+    preview: Option<(String, Option<egui::TextureHandle>)>,
+}
+
+struct Description {
+    name: String,
+    original: String,
+    draft: String,
+}
+
+impl Description {
+    fn show(&mut self, ui: &mut Ui, powered_off: bool) -> Response {
+        Text::new(format!("Edit description for “{}”", self.name)).show(ui);
+        TextField::new("Snapshot description", Bind::bound(&mut self.draft)).sizing(Sizing::FillWidth).show(ui);
+        caption(ui, "Use up to 256 characters on one line. Leave it empty to clear the description.");
+        if !powered_off {
+            caption(ui, "Power off the guest to change a snapshot description.");
+        }
+        let text = self.draft.trim();
+        let ready = powered_off
+            && text != self.original
+            && text.chars().count() <= 256
+            && !self.draft.chars().any(char::is_control);
+        let mut result = Response::None;
+        ui.horizontal_wrapped(|ui| {
+            if super::cancel(ui) {
+                result = Response::Back;
+            }
+            if Button::new("Save description").variant(Variant::PRIMARY).enabled(ready).show(ui).clicked() {
+                result = Response::Run(Request::Describe(self.name.clone(), text.to_owned()));
+            }
+        });
+        result
+    }
 }
 
 impl Snapshots {
-    fn show(&mut self, ui: &mut Ui, machine: &Machine) -> Response {
+    fn show(&mut self, ui: &mut Ui, machine: &Machine, manager: &Manager, powered_off: bool) -> Response {
         let keep = machine.config.auto_snapshots;
         heading(ui, &format!("{}   ·   Snapshots", machine.config.name));
         caption(
@@ -966,6 +1095,15 @@ impl Snapshots {
                 }
             });
             return result;
+        }
+        if let Some(description) = &mut self.description {
+            return match description.show(ui, powered_off) {
+                Response::Back => {
+                    self.description = None;
+                    Response::None
+                }
+                response => response,
+            };
         }
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {
@@ -1090,6 +1228,15 @@ impl Snapshots {
             {
                 self.rename = Some((name.clone(), name.clone()));
             }
+            if Button::new("Edit description").variant(Variant::GHOST).enabled(ready && powered_off).show(ui).clicked()
+                && let Some(node) = chosen.as_deref().and_then(|name| tree.node(name))
+            {
+                self.description = Some(Description {
+                    name: node.name.clone(),
+                    original: node.description.clone(),
+                    draft: node.description.clone(),
+                });
+            }
             if Button::new("Delete")
                 .icon(IconId::new("trash"))
                 .variant(Variant::GHOST)
@@ -1106,6 +1253,28 @@ impl Snapshots {
         {
             Text::new(format!("Description: {}", node.description)).show(ui);
         }
+        if let Some(node) = chosen.as_deref().and_then(|name| tree.node(name)) {
+            if self.preview.as_ref().is_none_or(|(name, _)| name != &node.name) {
+                let texture = manager.snapshot_preview(machine.id, node).map(|picture| {
+                    let size = [picture.width as usize, picture.height as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
+                    ui.ctx().load_texture("Snapshot preview", image, egui::TextureOptions::LINEAR)
+                });
+                self.preview = Some((node.name.clone(), texture));
+            }
+            if let Some((_, Some(texture))) = &self.preview {
+                let label = format!("Guest display before the snapshot {}", node.name);
+                let size = texture.size_vec2();
+                let fit = (ui.available_width() / size.x).clamp(0., 1.);
+                ui.add(egui::Image::new((texture.id(), size * fit)).alt_text(label));
+            } else if !node.memory {
+                caption(ui, "No guest display preview for this snapshot.");
+            } else {
+                caption(ui, "No screenshot was saved with this snapshot.");
+            }
+        } else {
+            self.preview = None;
+        }
         caption(
             ui,
             &match &chosen {
@@ -1114,8 +1283,7 @@ impl Snapshots {
                 }
                 Some(name) => format!("Selected: {name}."),
                 None if self.selection.items.is_empty() => {
-                    "Select a snapshot to restore, rename or delete it. The arrow keys move through the tree."
-                        .to_owned()
+                    "Select a snapshot to see its details and actions. The arrow keys move through the tree.".to_owned()
                 }
                 None => "The current state is what the disk holds now. Create a snapshot above to keep it.".to_owned(),
             },
@@ -1309,7 +1477,7 @@ impl Captures {
         caption(
             ui,
             &format!(
-                "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder, move to Trash with it and are never copied into a clone or a support bundle.",
+                "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder. Removing the VM and choosing to delete its files deletes the captures for good. Captures are never copied into a clone or a support bundle.",
                 activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
             ),
         );
@@ -1601,5 +1769,123 @@ fn clone_page_shows_data_disks_and_toggles_snapshot_history_for_qemu_disks() {
             .keys()
             .into_iter()
             .all(|key| hv_fixture.tree().name_of(key) != Some("Include offline snapshot history"))
+    );
+}
+
+#[test]
+fn snapshot_description_editor_can_clear_but_cannot_change_a_running_guest() {
+    use craft_ui::testing::Fixture;
+    use std::{cell::RefCell, rc::Rc};
+
+    let editor = Rc::new(RefCell::new(Description {
+        name: "Before updates".into(),
+        original: "Old notes".into(),
+        draft: String::new(),
+    }));
+    let powered_off = Rc::new(RefCell::new(false));
+    let result = Rc::new(RefCell::new(Response::None));
+    let (draft, off, response) = (editor.clone(), powered_off.clone(), result.clone());
+    let mut fixture = Fixture::new(move |ui| {
+        let submitted = draft.borrow_mut().show(ui, *off.borrow());
+        if !matches!(submitted, Response::None) {
+            *response.borrow_mut() = submitted;
+        }
+    });
+    fixture.room(egui::vec2(720., 540.)).settle();
+    let save = |fixture: &mut Fixture| {
+        let tree = fixture.tree();
+        let key = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some("Save description")).unwrap();
+        fixture.click(&fixture.target(key).unwrap());
+        fixture.settle();
+    };
+    save(&mut fixture);
+    assert!(matches!(*result.borrow(), Response::None));
+    *powered_off.borrow_mut() = true;
+    editor.borrow_mut().draft = "a".repeat(257);
+    fixture.settle();
+    save(&mut fixture);
+    assert!(matches!(*result.borrow(), Response::None));
+    editor.borrow_mut().draft.clear();
+    fixture.settle();
+    save(&mut fixture);
+    assert!(matches!(
+        &*result.borrow(),
+        Response::Run(Request::Describe(name, text)) if name == "Before updates" && text.is_empty()
+    ));
+}
+
+#[test]
+fn snapshot_description_completion_keeps_the_view_and_only_updates_the_selected_machine() {
+    use boxcraft_engine::Definition;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("library.json"))).unwrap();
+    let mut machine = |name: &str| {
+        let id =
+            manager.create(Definition { name: name.into(), cpus: 1, memory_mib: 512, ..Default::default() }).unwrap();
+        manager.get(id).unwrap().clone()
+    };
+    let original = machine("Original");
+    let other = machine("Other");
+    let ctx = Context::default();
+    let mut desktop = Desktop::new(&ctx, manager, None);
+    let report = |desktop: &mut Desktop, outcome: ResultOfJob| {
+        let (tx, result) = mpsc::channel();
+        tx.send(outcome).unwrap();
+        desktop.job = Some(Job {
+            machine: original.clone(),
+            phase: Default::default(),
+            cancel: None,
+            result,
+            start: false,
+            macos: false,
+            describe: true,
+        });
+        let mut output = ctx.run_ui(Default::default(), |ui| desktop.poll_storage(ui.ctx()));
+        // This headless test does not paint the frame or use its font atlas.
+        output.textures_delta.clear();
+    };
+    let open = |desktop: &mut Desktop, id, draft: &str| {
+        desktop.select(Some(id));
+        desktop.page = Some(Page::Snapshots(Snapshots {
+            description: Some(Description {
+                name: "Before updates".into(),
+                original: String::new(),
+                draft: draft.into(),
+            }),
+            ..Default::default()
+        }));
+    };
+    let tree = SnapshotTree { note: Some("Refreshed tree".into()), ..Default::default() };
+    open(&mut desktop, original.id, "Keep this draft");
+    report(&mut desktop, Err("Could not write the description".into()));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.description.as_ref().is_some_and(|d| d.draft == "Keep this draft")
+        ),
+        "a failed save must keep the page and draft"
+    );
+    assert_eq!(desktop.message, "Could not write the description");
+
+    report(&mut desktop, Ok(Outcome::Described(Ok(tree.clone()))));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.description.is_none() && view.tree == tree
+        ),
+        "a successful save must update the tree and keep the page open"
+    );
+
+    open(&mut desktop, other.id, "Other machine draft");
+    report(&mut desktop, Ok(Outcome::Described(Ok(tree))));
+    assert_eq!(desktop.selection, Some(other.id));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.tree == SnapshotTree::default()
+                && view.description.as_ref().is_some_and(|d| d.draft == "Other machine draft")
+        ),
+        "a late completion must not change a different machine's page"
     );
 }

@@ -1,12 +1,12 @@
 use super::*;
 use crate::commands::{self, Command, Options};
 use crate::viewer::{self, Choice, View};
-use boxcraft_engine::{Control, Frame, LiveSession, Notice};
+use boxcraft_engine::{ConsoleReleaseShortcut, Control, Frame, LiveSession, Notice, SurfaceUpdate};
 use craft_ui::display::Elide;
 use egui::{Color32, Event as Input, Key, TextureHandle, TextureOptions, ViewportCommand};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
@@ -19,6 +19,8 @@ pub(super) struct Running {
     pub meter: activity::Meter,
     /// Where other VNC clients can reach this guest, while its remote display listens.
     pub exposed: Option<String>,
+    /// Whether this QEMU disk session started with host microphone input shared. Read once per session.
+    pub microphone_shared: Option<bool>,
     /// What the guest last reported through the console's own channel, which Hyper-V has.
     pub guest: Option<boxcraft_engine::GuestInfo>,
     frame: Option<Frame>,
@@ -28,6 +30,10 @@ pub(super) struct Running {
     captured: bool,
     /// What the application preferences say about this console. The desktop sets it before each draw.
     pub rules: Rules,
+    /// Per-VM opt-in idle-pause timeout in minutes, refreshed live by `apply_console_rules`.
+    pub idle_pause_minutes: Option<u16>,
+    /// Tracks console activity for opt-in idle pause and wake-on-use without disturbing manual pauses.
+    idle: IdlePause,
     /// Whether the guest's pointer takes movement only, once a QEMU console has said, and whether
     /// View → Hold pointer in guest sends movement anyway.
     guest_relative: Option<bool>,
@@ -45,6 +51,8 @@ pub(super) struct Running {
     info: String,
     /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
     pub floppy_request: Option<bool>,
+    /// Devices → Copy file/folder from guest… validated a guest path and asks the desktop for a host dialog.
+    pub(crate) fetch_request: Option<FetchRequest>,
     /// Console → Suspend was chosen, for the desktop to carry out through the engine.
     pub suspend_request: bool,
     /// A Devices menu request to start or stop a traffic capture, the capture now recording
@@ -102,7 +110,8 @@ pub(super) struct Running {
     was_focused: bool,
     // Requested guest size, when it last changed, and once sent whether a mismatch was reported.
     resize: Option<((u16, u16), Instant, Option<bool>)>,
-    transfer: Option<(PathBuf, String)>,
+    transfer: Option<TransferPrompt>,
+    active_transfer: Option<ActiveTransfer>,
     sending: Option<mpsc::Receiver<String>>,
     /// A resume was seen and the guest clock has not been set from the host yet.
     sync_time: bool,
@@ -118,6 +127,39 @@ pub(super) struct Running {
     pub serial_socket: Option<bool>,
     /// The serial terminal, and whether it shows instead of the display.
     serial: crate::terminal::SerialView,
+}
+
+/// Whether a transfer handles a single file or a directory tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferKind {
+    File,
+    Directory,
+}
+
+/// Validated guest-to-host transfer awaiting a host destination dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FetchRequest {
+    pub guest_path: String,
+    pub suggested_name: String,
+    pub kind: TransferKind,
+}
+
+/// An inline file-transfer prompt waiting for user confirmation in the console header.
+enum TransferPrompt {
+    /// A dropped host file or directory waiting for the target path inside the guest.
+    Send { source: PathBuf, guest_path: String, kind: TransferKind },
+    /// Devices → Copy file/folder from guest… waiting for the POSIX path inside the guest.
+    Fetch { guest_path: String, kind: TransferKind },
+}
+
+/// A running file or directory transfer with live byte progress and cancellation.
+struct ActiveTransfer {
+    label: String,
+    done: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    cancelling: bool,
+    finished: mpsc::Receiver<String>,
 }
 
 /// Host clipboard text on its way to the guest as key presses.
@@ -187,19 +229,173 @@ fn a_dropped_file_suggests_a_guest_path_and_other_input_does_not() {
 pub struct Rules {
     /// A click on the display gives the guest input. Off: only the capture key does.
     pub click_captures: bool,
+    pub release_shortcut: ConsoleReleaseShortcut,
     pub ask_before_reset: bool,
     pub ask_before_power_off: bool,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { click_captures: true, ask_before_reset: true, ask_before_power_off: true }
+        Self {
+            click_captures: true,
+            release_shortcut: ConsoleReleaseShortcut::default(),
+            ask_before_reset: true,
+            ask_before_power_off: true,
+        }
     }
+}
+
+pub(super) fn release_held(shortcut: ConsoleReleaseShortcut, modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl && modifiers.alt && (shortcut == ConsoleReleaseShortcut::CtrlAlt || modifiers.shift)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleAction {
+    None,
+    Pause(u16),
+    Resume,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdlePause {
+    last_activity: Instant,
+    /// Set only when BoxCraft itself paused the guest for inactivity; cleared on resume or manual pause.
+    auto_paused: Option<u16>,
+    /// Pause request already sent while waiting for `Notice::Paused`.
+    pending_pause: Option<u16>,
+}
+
+impl IdlePause {
+    fn new(now: Instant) -> Self {
+        Self { last_activity: now, auto_paused: None, pending_pause: None }
+    }
+
+    fn is_auto_paused(&self) -> bool {
+        self.auto_paused.is_some()
+    }
+
+    fn note_activity(&mut self, now: Instant, status: &str) -> IdleAction {
+        self.last_activity = now;
+        self.pending_pause = None;
+        if self.auto_paused.is_some() && status == "Paused" {
+            self.auto_paused = None;
+            IdleAction::Resume
+        } else {
+            IdleAction::None
+        }
+    }
+
+    fn on_manual_pause(&mut self) {
+        self.auto_paused = None;
+        self.pending_pause = None;
+    }
+
+    fn on_manual_resume(&mut self, now: Instant) {
+        self.auto_paused = None;
+        self.pending_pause = None;
+        self.last_activity = now;
+    }
+
+    fn on_notice_running(&mut self, now: Instant) {
+        self.auto_paused = None;
+        self.pending_pause = None;
+        self.last_activity = now;
+    }
+
+    fn on_notice_paused(&mut self) -> Option<u16> {
+        if let Some(mins) = self.pending_pause.take() {
+            self.auto_paused = Some(mins);
+            Some(mins)
+        } else {
+            None
+        }
+    }
+
+    fn poll(&self, now: Instant, timeout_minutes: Option<u16>, eligible: bool) -> IdleAction {
+        if !eligible || self.pending_pause.is_some() || self.auto_paused.is_some() {
+            return IdleAction::None;
+        }
+        let Some(mins) =
+            timeout_minutes.filter(|m| (1..=boxcraft_engine::Definition::MAX_IDLE_PAUSE_MINUTES).contains(m))
+        else {
+            return IdleAction::None;
+        };
+        if now.saturating_duration_since(self.last_activity) >= Duration::from_secs(u64::from(mins) * 60) {
+            IdleAction::Pause(mins)
+        } else {
+            IdleAction::None
+        }
+    }
+
+    fn eligible(persistent: bool, installing: bool, status: &str, busy: bool) -> bool {
+        persistent && !installing && status == "Running" && !busy
+    }
+
+    fn pause_notice(mins: u16) -> String {
+        format!("Paused automatically after {} idle. Click or press a key to resume.", format_idle_minutes(mins))
+    }
+
+    fn is_activity_event(event: &Input) -> bool {
+        matches!(event, Input::Key { .. } | Input::PointerMoved(_) | Input::PointerButton { .. })
+    }
+
+    fn wake_from_events(&self, menu_open: bool, focused: bool, screen: egui::Rect, events: &[Input]) -> bool {
+        self.is_auto_paused()
+            && !menu_open
+            && events.iter().any(|ev| match ev {
+                Input::PointerButton { pos, pressed: true, .. } => screen.contains(*pos),
+                Input::Key { pressed: true, .. } => focused,
+                _ => false,
+            })
+    }
+
+    fn pause_command(&mut self, now: Instant, status: &str) -> Control {
+        if status == "Paused" {
+            self.on_manual_resume(now);
+            Control::Resume
+        } else {
+            self.on_manual_pause();
+            Control::Pause
+        }
+    }
+
+    fn confirm_pause_sent(&mut self, mins: u16) {
+        self.pending_pause = Some(mins);
+    }
+}
+
+pub(super) fn format_idle_minutes(mins: u16) -> String {
+    if mins == 1 { "1 minute".to_owned() } else { format!("{mins} minutes") }
+}
+
+const CLOCK_HOST: bool = super::PERSISTENT_HOST || super::APPLE_MANAGED_HOST;
+
+fn should_sync_clock_on_resume(host: bool, persistent: bool, installing: bool, sending: bool) -> bool {
+    if !host {
+        return false;
+    }
+    if !persistent {
+        return false;
+    }
+    if installing {
+        return false;
+    }
+    !sending
+}
+
+#[test]
+fn console_resume_syncs_clock_on_linux_and_apple_silicon_qemu_sessions() {
+    assert!(should_sync_clock_on_resume(true, true, false, false));
+    assert!(!should_sync_clock_on_resume(false, true, false, false));
+    assert!(!should_sync_clock_on_resume(true, false, false, false));
+    assert!(!should_sync_clock_on_resume(true, true, true, false));
+    assert!(!should_sync_clock_on_resume(true, true, false, true));
 }
 
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
+        let now = Instant::now();
         Self {
             id,
             name,
@@ -208,6 +404,7 @@ impl Running {
             texture: None,
             meter: Default::default(),
             exposed: None,
+            microphone_shared: None,
             guest: None,
             frame: None,
             status: if visible { "Starting" } else { "External console" },
@@ -215,13 +412,15 @@ impl Running {
             pointer: (0, 0, 0),
             captured: false,
             rules: Rules::default(),
+            idle_pause_minutes: None,
+            idle: IdlePause::new(now),
             guest_relative: None,
             hold: false,
             moved_from: None,
             menu_open: false,
             wait_for_ctrl_release: false,
             fullscreen: false,
-            started: Instant::now(),
+            started: now,
             confirm: None,
             closing: false,
             stopping: None,
@@ -229,9 +428,11 @@ impl Running {
             exit_after_stop: false,
             info: String::new(),
             floppy_request: None,
+            fetch_request: None,
             suspend_request: false,
             resize: None,
             transfer: None,
+            active_transfer: None,
             sending: None,
             typing: None,
             guest_text: None,
@@ -287,6 +488,7 @@ impl Running {
     /// window. True when the window was full screen for it.
     pub fn park(&mut self) -> bool {
         self.release();
+        self.stop_typing();
         self.cancel_clipboard_work();
         self.clipboard_shown = false;
         self.serial.close();
@@ -350,6 +552,7 @@ impl Running {
     }
     fn hide(&mut self, ctx: &Context) {
         self.release();
+        self.stop_typing();
         // Let go of the serial socket while the console is away, so another program can have it.
         self.serial.close();
         if self.fullscreen {
@@ -470,6 +673,7 @@ impl Running {
                 self.clipboard_automatic_since = automatic_since(self.clipboard_automatic_since, Instant::now());
                 self.clipboard_returned = true;
                 self.observe_host_clipboard(ctx);
+                self.note_user_activity();
             }
         }
         // Returning focus re-offers the host text, and a guest copy the
@@ -707,7 +911,7 @@ impl Running {
         // because it is the guest clipboard's current text.
         const NOTICE_LIMIT: usize = 256;
         let (events, picture) =
-            self.session.console().map_or_else(Default::default, |c| c.display_snapshot(NOTICE_LIMIT));
+            self.session.console().map_or_else(Default::default, |c| c.display_update(NOTICE_LIMIT));
         if events.len() == NOTICE_LIMIT {
             ctx.request_repaint();
         }
@@ -735,6 +939,7 @@ impl Running {
                         self.observe_host_clipboard(ctx);
                     }
                     self.status = "Running";
+                    self.idle.on_notice_running(Instant::now());
                     // A guest copy kept for the Devices command through
                     // the pause is still kept: its prompt survives the
                     // resume instead of being cleared with the rest.
@@ -751,8 +956,9 @@ impl Running {
                     // afresh.
                     self.cancel_clipboard_work();
                     self.status = "Paused";
+                    let auto_paused_mins = self.idle.on_notice_paused();
                     if !self.show_clipboard_fallback() {
-                        self.info.clear();
+                        self.info = auto_paused_mins.map(IdlePause::pause_notice).unwrap_or_default();
                     }
                 }
                 Notice::Message { text: m, at } => {
@@ -897,6 +1103,9 @@ impl Running {
                 }
             }
         }
+        if let Some(message) = poll_active_transfer(&mut self.active_transfer) {
+            self.info = message;
+        }
         if let Some(typing) = &mut self.typing
             && let Some(sent) = typing.sent
         {
@@ -919,14 +1128,8 @@ impl Running {
             }
             ctx.request_repaint_after(Duration::from_millis(20));
         }
-        if let Some(frame) = picture {
-            let image = egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.pixels);
-            if let Some(handle) = &mut self.texture {
-                handle.set(image, TextureOptions::LINEAR)
-            } else {
-                self.texture = Some(ctx.load_texture("guest", image, TextureOptions::LINEAR));
-            }
-            self.frame = Some(frame);
+        if let Some(update) = picture {
+            apply_surface_update(ctx, &mut self.texture, &mut self.frame, update);
         }
         if let Some(started) = self.stopping
             && started.elapsed() > Duration::from_secs(2)
@@ -940,10 +1143,25 @@ impl Running {
             self.confirm = None;
             self.release();
         }
+        // Opt-in per-VM idle pause: pauses a running persistent guest cleanly and never powers it off.
+        let busy = self.confirm.is_some()
+            || self.closing
+            || self.transfer.is_some()
+            || self.typing.is_some()
+            || self.active_transfer.is_some()
+            || self.sending.is_some();
+        let idle_eligible =
+            IdlePause::eligible(self.session.persistent(), self.session.installing(), self.status, busy);
+        if let IdleAction::Pause(mins) = self.idle.poll(Instant::now(), self.idle_pause_minutes, idle_eligible)
+            && self.dispatch(Control::Pause)
+        {
+            self.idle.confirm_pause_sent(mins);
+        }
         // If the bounded queue fills, retry releases before processing fresh input.
         if (!self.captured && (!self.pressed.is_empty() || self.pointer.2 != 0))
             || (self.captured
-                && (self.status != "Running" || ctx.input(|i| !i.focused || i.modifiers.ctrl && i.modifiers.alt)))
+                && (self.status != "Running"
+                    || ctx.input(|i| !i.focused || release_held(self.rules.release_shortcut, i.modifiers))))
         {
             self.release();
         }
@@ -1005,16 +1223,31 @@ impl Running {
     pub fn note(&mut self, text: String) {
         self.info = text;
     }
+    /// Record user activity on the console and wake an idle-paused guest on use.
+    fn note_user_activity(&mut self) {
+        if self.idle.note_activity(Instant::now(), self.status) == IdleAction::Resume && self.dispatch(Control::Resume)
+        {
+            self.info = "Resumed automatically on use.".into();
+        }
+    }
+
     fn run_command(&mut self, cmd: Command, ctx: &Context, dir: PathBuf) {
         self.release();
         match cmd {
             Command::Manager => self.hide(ctx),
             Command::Capture => {
+                self.note_user_activity();
                 self.captured = true;
                 self.wait_for_ctrl_release = ctx.input(|i| i.modifiers.ctrl);
             }
-            Command::Pause => self.send(if self.status == "Paused" { Control::Resume } else { Control::Pause }),
-            Command::SecureAttention => self.send(Control::CtrlAltDel),
+            Command::Pause => {
+                let control = self.idle.pause_command(Instant::now(), self.status);
+                self.send(control);
+            }
+            Command::SecureAttention => {
+                self.note_user_activity();
+                self.send(Control::CtrlAltDel);
+            }
             Command::Screenshot => self.snapshot(dir),
             Command::FullScreen => self.toggle_fullscreen(ctx),
             Command::Terminal => {
@@ -1036,42 +1269,70 @@ impl Running {
         }
     }
 
+    /// Begin copying one guest file or folder to a chosen new host path with live progress and cancellation.
+    pub(crate) fn start_fetch(
+        &mut self,
+        library: &Path,
+        guest_path: String,
+        dest: PathBuf,
+        kind: TransferKind,
+        ctx: &Context,
+    ) {
+        if self.active_transfer.is_some() || self.sending.is_some() {
+            self.info = "Wait for the current transfer to finish first.".into();
+            return;
+        }
+        let (library, id) = (library.to_owned(), self.id);
+        let label = fetch_transfer_label(&guest_path, kind);
+        self.active_transfer = Some(spawn_transfer_worker(label, ctx, move |progress| {
+            run_fetch_transfer(library, id, &guest_path, &dest, kind, progress)
+        }));
+        self.info.clear();
+    }
+
     fn transfer_prompt(&mut self, ui: &mut Ui, library: &Path) {
-        let Some((path, dest)) = &mut self.transfer else { return };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let needs = if cfg!(target_os = "windows") {
-            "The guest must run Hyper-V's file copy daemon, and the file keeps its name."
-        } else {
-            "The guest must run qemu-guest-agent."
-        };
-        Text::new(format!("Send {name} to a new path in the guest. {needs}")).show(ui);
-        let (mut send, mut cancel) = (false, false);
-        ui.horizontal(|ui| {
-            TextField::new("Guest path", Bind::bound(dest)).placeholder("Guest path").show(ui);
-            send = action(ui, "Send file", "check", Variant::PRIMARY);
-            cancel = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
-        });
-        if send
-            && cfg!(target_os = "windows")
-            && let Some((path, dest)) = self.transfer.take()
-        {
-            // Hyper-V copies through the console's own helper, which reports the outcome as a notice.
-            let sent = self.session.console().map_or(Ok(()), |console| console.send_file(&path, &dest));
-            self.info = sent.map_or_else(|e| e, |()| "Sending the file to the guest…".into());
-        } else if send && let Some((path, dest)) = self.transfer.take() {
-            let (sender, done) = mpsc::channel();
-            let (library, id, ctx) = (library.to_owned(), self.id, ui.ctx().clone());
-            std::thread::spawn(move || {
-                let result = Manager::open(Some(library))
-                    .map_err(|e| e.to_string())
-                    .and_then(|manager| manager.send_file(id, &path, &dest));
-                let _ = sender.send(result.map_or_else(|e| e, |bytes| format!("Sent {bytes} bytes to {dest}")));
-                ctx.request_repaint();
-            });
-            self.sending = Some(done);
-            self.info = "Sending the file to the guest…".into();
-        } else if cancel {
-            self.transfer = None;
+        let Some(prompt) = &mut self.transfer else { return };
+        match draw_transfer_prompt_ui(ui, prompt, cfg!(target_os = "windows")) {
+            PromptAction::None => {}
+            PromptAction::Cancel => self.transfer = None,
+            PromptAction::Confirm => match self.transfer.take() {
+                Some(TransferPrompt::Send { source, guest_path, kind }) => {
+                    if cfg!(target_os = "windows") {
+                        // Hyper-V copies through the console's own helper, which reports the outcome as a notice.
+                        let sent =
+                            self.session.console().map_or(Ok(()), |console| console.send_file(&source, &guest_path));
+                        self.info = sent.map_or_else(|e| e, |()| "Sending the file to the guest…".into());
+                    } else {
+                        let name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let label = transfer_label(&name, &guest_path, kind);
+                        let (library, id) = (library.to_owned(), self.id);
+                        self.active_transfer = Some(spawn_transfer_worker(label, ui.ctx(), move |progress| {
+                            run_send_transfer(library, id, &source, &name, &guest_path, kind, progress)
+                        }));
+                        self.info.clear();
+                    }
+                }
+                Some(TransferPrompt::Fetch { guest_path, kind }) => {
+                    match validate_fetch_guest_path(&guest_path, kind) {
+                        Ok((normalized, suggested_name)) => {
+                            self.info.clear();
+                            self.fetch_request = Some(FetchRequest { guest_path: normalized, suggested_name, kind });
+                        }
+                        Err(err) => {
+                            self.info = err;
+                            self.transfer = Some(TransferPrompt::Fetch { guest_path, kind });
+                        }
+                    }
+                }
+                None => {}
+            },
+        }
+    }
+
+    /// Show live progress and a Cancel button while a guest file or directory transfer runs.
+    fn active_transfer_bar(&mut self, ui: &mut Ui) {
+        if let Some(active) = &mut self.active_transfer {
+            draw_active_transfer_bar_ui(ui, active);
         }
     }
 
@@ -1103,7 +1364,7 @@ impl Running {
     }
     /// Drop the keys not yet sent. Shift may be down between two of them.
     fn stop_typing(&mut self) {
-        if self.typing.take().is_some_and(|typing| typing.sent.is_some()) {
+        if cancel_typing(&mut self.typing) {
             self.send(Control::Key(SHIFT, false));
             self.info = "Typing stopped.".into();
         }
@@ -1118,16 +1379,22 @@ impl Running {
         ctx: &Context,
     ) {
         match choice {
-            Choice::TypeText => match host_clipboard().read_text() {
-                Ok(text) => {
-                    self.clipboard_gate.observe(Observed::Text(text.clone()));
-                    match Typing::new(&text.unwrap_or_default()) {
-                        Ok(typing) => self.typing = Some(typing),
-                        Err(e) => self.info = e,
-                    }
+            Choice::TypeText => {
+                self.release();
+                match start_typing_from_clipboard(&self.clipboard_gate, host_clipboard().read_text()) {
+                    Ok(typing) => self.typing = Some(typing),
+                    Err(e) => self.info = e,
                 }
-                Err(e) => self.info = format!("Cannot read the host clipboard ({e})"),
-            },
+            }
+            Choice::FetchFile => {
+                self.release();
+                self.transfer = Some(TransferPrompt::Fetch { guest_path: String::new(), kind: TransferKind::File });
+            }
+            Choice::FetchDir => {
+                self.release();
+                self.transfer =
+                    Some(TransferPrompt::Fetch { guest_path: String::new(), kind: TransferKind::Directory });
+            }
             Choice::Memory(percent) => {
                 let (sender, done) = mpsc::channel();
                 let (library, id, ctx) = (library.to_owned(), self.id, ctx.clone());
@@ -1147,7 +1414,8 @@ impl Running {
             }
             Choice::Host(cmd) => *command = Some(cmd),
             Choice::Fit => view.set_size(false),
-            Choice::Actual | Choice::Center => view.set_size(true),
+            Choice::Actual => view.set_size(true),
+            Choice::Center => view.center(),
             Choice::Follow => view.set_follow(),
             Choice::Monitor(head) => self.show_monitor(head),
             Choice::HoldPointer => {
@@ -1239,18 +1507,19 @@ impl Running {
     pub fn start_error(&self) -> Option<&str> {
         (self.frame.is_none() && !self.info.is_empty()).then_some(&self.info)
     }
-    pub fn show(&mut self, ui: &mut Ui, library: &Path, view: &mut View) {
+    pub fn show(&mut self, ui: &mut Ui, library: &Path, view: &mut View, scaling: boxcraft_engine::ConsoleScaling) {
+        // Prefer the actual viewport state when the window system exposes it, including native toggles.
+        if let Some(fullscreen) = ui.input(|i| i.viewport().fullscreen) {
+            self.fullscreen = fullscreen;
+        }
+        view.apply_scaling(scaling, self.fullscreen);
         let dir = library.with_file_name("Screenshots");
         let paused = self.status == "Paused";
         let ready = self.status == "Running";
         let persistent = self.session.persistent();
         // Only a QEMU disk guest has the agent channel, and an installer has no agent to answer.
-        if std::mem::take(&mut self.sync_time)
-            && cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && persistent
-            && !self.session.installing()
-            && self.sending.is_none()
-        {
+        let (inst, busy) = (self.session.installing(), self.sending.is_some());
+        if std::mem::take(&mut self.sync_time) && should_sync_clock_on_resume(CLOCK_HOST, persistent, inst, busy) {
             let (sender, done) = mpsc::channel();
             let (library, id, ctx) = (library.to_owned(), self.id, ui.ctx().clone());
             std::thread::spawn(move || {
@@ -1261,25 +1530,39 @@ impl Running {
             });
             self.sending = Some(done);
         }
-        // QEMU disk guests have a guest agent channel, and Hyper-V disk guests a file copy service.
+        let disk = self.session.has_disk();
+        let transfer_busy = self.active_transfer.is_some() || self.sending.is_some();
+        // QEMU disk guests on Linux and Apple silicon have the guest agent channel; Hyper-V disk guests have a file copy service.
+        let qemu_transfer = guest_transfer_available(
+            cfg!(any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )),
+            persistent,
+            disk,
+            self.session.installing(),
+        );
         let receives = if cfg!(target_os = "windows") {
-            self.session.has_disk() && self.session.console().is_some()
+            disk && !self.session.installing() && self.session.console().is_some()
         } else {
-            cfg!(all(target_os = "linux", target_arch = "x86_64")) && persistent
+            qemu_transfer
         };
         if receives
             && ready
-            && !self.session.installing()
             && self.confirm.is_none()
             && !self.closing
             && self.stopping.is_none()
-            && self.sending.is_none()
-            && let Some(file) = dropped(ui.ctx())
+            && !transfer_busy
+            && let Some((source, guest_path)) = dropped(ui.ctx())
         {
-            self.release();
-            self.transfer = Some(file);
+            match prepare_dropped_prompt(source, guest_path, cfg!(target_os = "windows")) {
+                Ok(prompt) => {
+                    self.release();
+                    self.transfer = Some(prompt);
+                }
+                Err(err) => self.info = err,
+            }
         }
-        let disk = self.session.has_disk();
         let mode = if self.session.installing() {
             "Guided install"
         } else if disk {
@@ -1317,9 +1600,11 @@ impl Running {
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
-            // Keys reach any guest that reads its keyboard. Checked in real guests on Hyper-V only.
+            fetch_file: qemu_transfer,
+            transfer_busy,
+            // Keys reach any guest that reads its keyboard across Linux, macOS and Windows.
             hold_pointer: self.guest_relative.map(|guest| (self.relative(), !guest)),
-            type_text: cfg!(target_os = "windows") && self.session.console().is_some() && !self.session.installing(),
+            type_text: type_text_available(self.session.console().is_some(), self.session.installing()),
             monitor: self.monitor,
             terminal: serial.then_some(self.serial.shown),
         };
@@ -1459,11 +1744,13 @@ impl Running {
                     if let Some(cmd) = commands::toolbar(ui, options) {
                         command = Some(cmd);
                     }
+                    self.active_transfer_bar(ui);
                 }
             });
         });
         if let Some(cmd) = command {
             self.run_command(cmd, ui.ctx(), dir);
+            view.apply_scaling(scaling, self.fullscreen);
             block_input = true;
         }
         Panel::bottom("capture").resizable(false).show(ui, |ui| {
@@ -1475,31 +1762,37 @@ impl Running {
                         Text::new(format!("Remote display on {address}")).show(ui);
                         Divider::vertical().show(ui);
                     }
+                    if self.microphone_shared == Some(true) {
+                        Icon::new(IconId::new("warning").into()).show(ui);
+                        Text::new("Microphone shared").show(ui);
+                        Divider::vertical().show(ui);
+                    }
                     Icon::new(IconId::new("keyboard").into()).show(ui);
+                    let release = self.rules.release_shortcut.label();
                     let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
-                        "Esc to cancel"
+                        "Esc to cancel".into()
                     } else if paused {
-                        "Paused  ·  Ctrl+P to resume"
+                        "Paused  ·  Ctrl+P to resume".into()
                     } else if terminal && !self.serial.connected() {
-                        "The serial terminal is not connected"
+                        "The serial terminal is not connected".into()
                     } else if terminal && self.captured {
-                        "Serial terminal has input  ·  Ctrl+Alt to release"
+                        format!("Serial terminal has input  ·  {release} to release")
                     } else if terminal && self.rules.click_captures {
-                        "Click or Ctrl+G to type in the serial terminal"
+                        "Click or Ctrl+G to type in the serial terminal".into()
                     } else if terminal {
-                        "Ctrl+G to type in the serial terminal"
+                        "Ctrl+G to type in the serial terminal".into()
                     } else if self.captured && self.relative() {
-                        "Guest has input and the pointer  ·  Ctrl+Alt to release"
+                        format!("Guest has input and the pointer  ·  {release} to release")
                     } else if self.captured {
-                        "Guest has input  ·  Ctrl+Alt to release"
+                        format!("Guest has input  ·  {release} to release")
                     } else if !self.rules.click_captures {
-                        "Ctrl+G to send input"
+                        "Ctrl+G to send input".into()
                     } else if view.actual() {
-                        "Click to enter   ·   Middle-drag to pan"
+                        "Click to enter   ·   Middle-drag to pan".into()
                     } else {
-                        "Click or Ctrl+G to send input"
+                        "Click or Ctrl+G to send input".into()
                     };
-                    Text::new(commands::host_keys(hint)).show(ui);
+                    Text::new(commands::host_keys(&hint)).show(ui);
                     if !terminal && let Some(frame) = self.frame.as_ref() {
                         Divider::vertical().show(ui);
                         let scale = if view.actual() {
@@ -1546,7 +1839,13 @@ impl Running {
                         } else {
                             keys.to_string()
                         };
-                        Text::new(description).shade(Shade::Muted).elide(Elide::End).show(ui);
+                        let mut status_line = Text::new(description).shade(Shade::Muted).elide(Elide::End);
+                        if let Some(metrics) =
+                            self.session.console().map(|console| console.metrics()).filter(|m| m.total_frames() > 0)
+                        {
+                            status_line = status_line.tooltip(metrics.summary());
+                        }
+                        status_line.show(ui);
                     }
                 });
                 // What just happened or went wrong, in the normal text colour: it is the answer to a command.
@@ -1606,8 +1905,14 @@ impl Running {
                 ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
                 ui.add_space((area.height() * 0.5 - 17.).max(0.));
                 if self.confirm.is_none() && !self.closing {
+                    if ui.input(|i| {
+                        self.idle.wake_from_events(self.menu_open, i.focused, rect.intersect(area), &i.events)
+                    }) {
+                        self.note_user_activity();
+                    }
                     ui.vertical_centered(|ui| {
                         if action(ui, "Resume guest", "play", Variant::PRIMARY) {
+                            self.idle.on_manual_resume(Instant::now());
                             self.send(Control::Resume);
                         }
                     });
@@ -1639,7 +1944,7 @@ impl Running {
         });
     }
     /// The serial terminal in the console's central area. Typing goes to the guest's serial port while
-    /// the console has input, as it goes to the display otherwise, and Ctrl+Alt takes it back.
+    /// the console has input, as it goes to the display otherwise, and the release shortcut takes it back.
     fn terminal(&mut self, ui: &mut Ui, block_input: bool) {
         let available =
             !block_input && self.confirm.is_none() && !self.closing && self.transfer.is_none() && self.typing.is_none();
@@ -1672,6 +1977,10 @@ impl Running {
         }
     }
     fn serial_input(&mut self, ui: &mut Ui, area: egui::Rect) {
+        if ui.input(|i| release_held(self.rules.release_shortcut, i.modifiers)) {
+            self.release();
+            return;
+        }
         let keys = craft_ui::runtime::keys::pass_events(ui.ctx());
         if self.wait_for_ctrl_release {
             // The Ctrl of Ctrl+G is still down: its next key is not for the guest.
@@ -1686,6 +1995,7 @@ impl Running {
                     self.release();
                     return;
                 }
+                self.note_user_activity();
                 self.captured |= self.rules.click_captures;
             }
         }
@@ -1693,11 +2003,12 @@ impl Running {
             return;
         }
         let text = ui.input(|i| i.events.clone());
-        let bytes = crate::terminal::typed(&keys, &text);
-        if !bytes.is_empty()
-            && let Err(error) = self.serial.send(&bytes)
-        {
-            self.info = error;
+        let bytes = crate::terminal::typed(&keys, &text, self.rules.release_shortcut);
+        if !bytes.is_empty() {
+            self.note_user_activity();
+            if let Err(error) = self.serial.send(&bytes) {
+                self.info = error;
+            }
         }
     }
     /// Ask once the console area has held still, then say so once if the guest chose another size.
@@ -1753,11 +2064,15 @@ impl Running {
                     self.release();
                     return;
                 }
+                self.note_user_activity();
                 // With click capture off in the preferences, only the capture key hands over input.
                 self.captured |= self.rules.click_captures;
             }
             if !self.captured {
                 continue;
+            }
+            if IdlePause::is_activity_event(&event) {
+                self.note_user_activity();
             }
             if let Input::Key { modifiers, .. } | Input::PointerButton { modifiers, .. } = event
                 && !self.modifiers(modifiers)
@@ -1803,6 +2118,7 @@ impl Running {
             if let Input::MouseWheel { delta, .. } = event
                 && delta.y != 0.
             {
+                self.note_user_activity();
                 let b = self.pointer.2;
                 self.send(self.buttons(b | if delta.y > 0. { 8 } else { 16 }));
                 self.send(self.buttons(b));
@@ -1810,7 +2126,7 @@ impl Running {
         }
     }
     fn modifiers(&mut self, mods: egui::Modifiers) -> bool {
-        if mods.ctrl && mods.alt {
+        if release_held(self.rules.release_shortcut, mods) {
             self.release();
             return false;
         }
@@ -1876,7 +2192,9 @@ fn host_clipboard_limited() -> craft_platform::clipboard::Clipboard {
 /// console has its own gate, so nothing here can leak into it.
 impl Drop for Running {
     fn drop(&mut self) {
+        self.stop_typing();
         self.cancel_clipboard_work();
+        cancel_active_transfer(&mut self.active_transfer);
     }
 }
 
@@ -2900,9 +3218,941 @@ fn keysym(key: Key) -> Option<u32> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptAction {
+    None,
+    Confirm,
+    Cancel,
+}
+
+fn send_prompt_text(name: &str, kind: TransferKind, windows: bool) -> String {
+    if kind == TransferKind::Directory {
+        format!(
+            "Send folder {name} (up to 64 MiB, 256 files, no symbolic links) to a POSIX folder in the guest. The guest must run qemu-guest-agent."
+        )
+    } else if windows {
+        format!(
+            "Send {name} to a new path in the guest. The guest must run Hyper-V's file copy daemon, and the file keeps its name."
+        )
+    } else {
+        format!("Send {name} to a new path in the guest. The guest must run qemu-guest-agent.")
+    }
+}
+
+fn transfer_label(name: &str, guest_path: &str, kind: TransferKind) -> String {
+    if kind == TransferKind::Directory {
+        format!("Sending folder {name} to {guest_path}")
+    } else {
+        format!("Sending {name} to {guest_path}")
+    }
+}
+
+fn prepare_dropped_prompt(source: PathBuf, guest_path: String, windows: bool) -> Result<TransferPrompt, String> {
+    let kind = classify_dropped_path(&source)?;
+    if windows && kind == TransferKind::Directory {
+        return Err("Sending a folder to a Hyper-V guest is not supported yet. Drop a single file instead.".into());
+    }
+    Ok(TransferPrompt::Send { source, guest_path, kind })
+}
+
+fn draw_transfer_prompt_ui(ui: &mut Ui, prompt: &mut TransferPrompt, windows: bool) -> PromptAction {
+    let (prompt_text, guest_path, placeholder, button_label, button_icon) = match prompt {
+        TransferPrompt::Send { source, guest_path, kind } => {
+            let name = source.file_name().unwrap_or_default().to_string_lossy();
+            let text = send_prompt_text(&name, *kind, windows);
+            let label = if *kind == TransferKind::Directory { "Send folder" } else { "Send file" };
+            (text, guest_path, "Guest path", label, "check")
+        }
+        TransferPrompt::Fetch { guest_path, kind: TransferKind::File } => (
+            "Copy a file from the guest (up to 64 MiB). The guest must run qemu-guest-agent. Existing host files are never overwritten.".into(),
+            guest_path,
+            "/etc/os-release",
+            "Choose destination…",
+            "save",
+        ),
+        TransferPrompt::Fetch { guest_path, kind: TransferKind::Directory } => (
+            "Copy a folder from the guest (up to 64 MiB, 256 files, depth 16, no symbolic links). The guest must run qemu-guest-agent. BoxCraft creates a new subfolder inside the chosen host folder and never overwrites an existing one.".into(),
+            guest_path,
+            "/tmp/export",
+            "Choose parent folder…",
+            "folder_open",
+        ),
+    };
+    Text::new(prompt_text).show(ui);
+    let (mut confirm, mut cancel) = (false, false);
+    ui.horizontal(|ui| {
+        TextField::new("Guest path", Bind::bound(guest_path)).placeholder(placeholder).show(ui);
+        confirm = action(ui, button_label, button_icon, Variant::PRIMARY);
+        cancel = action(ui, "Cancel", "x_circle", Variant::SECONDARY);
+    });
+    if confirm {
+        PromptAction::Confirm
+    } else if cancel {
+        PromptAction::Cancel
+    } else {
+        PromptAction::None
+    }
+}
+
+fn draw_active_transfer_bar_ui(ui: &mut Ui, active: &mut ActiveTransfer) {
+    ui.add_space(gaps(ui).inline);
+    let line = transfer_progress_line(
+        &active.label,
+        active.done.load(Ordering::Relaxed),
+        active.total.load(Ordering::Relaxed),
+        active.cancelling,
+    );
+    ui.horizontal(|ui| {
+        Text::new(line).elide(Elide::End).show(ui);
+        if Button::new("Cancel")
+            .icon(IconId::new("x_circle"))
+            .variant(Variant::SECONDARY)
+            .enabled(!active.cancelling)
+            .show(ui)
+            .clicked()
+        {
+            active.cancel.store(true, Ordering::Relaxed);
+            active.cancelling = true;
+        }
+    });
+}
+
+fn spawn_transfer_worker<F>(label: String, ctx: &Context, work: F) -> ActiveTransfer
+where
+    F: FnOnce(&mut dyn FnMut(u64, u64) -> bool) -> String + Send + 'static,
+{
+    let done = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (sender, finished) = mpsc::channel();
+    let wake = ctx.clone();
+    let (done_bg, total_bg, cancel_bg) = (Arc::clone(&done), Arc::clone(&total), Arc::clone(&cancel));
+    std::thread::spawn(move || {
+        let mut on_progress = |copied: u64, expected: u64| {
+            done_bg.store(copied, Ordering::Relaxed);
+            total_bg.store(expected, Ordering::Relaxed);
+            wake.request_repaint();
+            !cancel_bg.load(Ordering::Relaxed)
+        };
+        let message = work(&mut on_progress);
+        let _ = sender.send(message);
+        wake.request_repaint();
+    });
+    ActiveTransfer { label, done, total, cancel, cancelling: false, finished }
+}
+
+fn run_send_transfer(
+    library: PathBuf,
+    id: MachineId,
+    source: &Path,
+    name: &str,
+    guest_path: &str,
+    kind: TransferKind,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> String {
+    match kind {
+        TransferKind::File => {
+            let result = Manager::open(Some(library))
+                .map_err(|e| e.to_string())
+                .and_then(|manager| manager.send_file_with_progress(id, source, guest_path, progress));
+            format_send_file_result(name, guest_path, result)
+        }
+        TransferKind::Directory => {
+            let result = Manager::open(Some(library))
+                .map_err(|e| e.to_string())
+                .and_then(|manager| manager.send_dir_with_progress(id, source, guest_path, progress));
+            format_send_dir_result(name, guest_path, result)
+        }
+    }
+}
+
+fn fetch_transfer_label(guest_path: &str, kind: TransferKind) -> String {
+    match kind {
+        TransferKind::File => format!("Copying {guest_path} from guest"),
+        TransferKind::Directory => format!("Copying folder {guest_path} from guest"),
+    }
+}
+
+fn run_fetch_transfer(
+    library: PathBuf,
+    id: MachineId,
+    guest_path: &str,
+    dest: &Path,
+    kind: TransferKind,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> String {
+    match kind {
+        TransferKind::File => {
+            let result = Manager::open(Some(library))
+                .map_err(|e| e.to_string())
+                .and_then(|manager| manager.fetch_file_with_progress(id, guest_path, dest, progress));
+            format_fetch_file_result(guest_path, dest, result)
+        }
+        TransferKind::Directory => {
+            let result = Manager::open(Some(library))
+                .map_err(|e| e.to_string())
+                .and_then(|manager| manager.fetch_dir_with_progress(id, guest_path, dest, progress));
+            format_fetch_dir_result(guest_path, dest, result)
+        }
+    }
+}
+
+fn guest_transfer_available(is_qemu_host: bool, persistent: bool, disk: bool, installing: bool) -> bool {
+    is_qemu_host && persistent && disk && !installing
+}
+
+fn classify_dropped_path(path: &Path) -> Result<TransferKind, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return match std::fs::metadata(path) {
+            Ok(target) if target.is_dir() => Err("Symbolic links to folders cannot be sent to the guest.".into()),
+            Ok(target) if target.is_file() => Ok(TransferKind::File),
+            _ => Err("Symbolic links cannot be sent to the guest.".into()),
+        };
+    }
+    if meta.is_dir() {
+        Ok(TransferKind::Directory)
+    } else if meta.is_file() {
+        Ok(TransferKind::File)
+    } else {
+        Err("Drop a regular file or folder to send to the guest.".into())
+    }
+}
+
+fn validate_fetch_guest_path(guest_path: &str, kind: TransferKind) -> Result<(String, String), String> {
+    if guest_path.is_empty() {
+        return Err(match kind {
+            TransferKind::File => "Enter the path of the file inside the guest.".into(),
+            TransferKind::Directory => "Enter the path of the folder inside the guest.".into(),
+        });
+    }
+    if guest_path.contains(['\0', '\n', '\r']) {
+        return Err("Guest paths cannot contain control characters.".into());
+    }
+    if !guest_path.starts_with('/') {
+        return Err("Enter an absolute POSIX path in the guest, starting with /.".into());
+    }
+    let normalized = match kind {
+        TransferKind::File => {
+            if guest_path.ends_with('/') {
+                return Err("Enter the path of a file inside the guest, not a folder.".into());
+            }
+            guest_path
+        }
+        TransferKind::Directory => {
+            if guest_path.contains('\\') {
+                return Err("Folder transfer expects a POSIX guest path without backslashes.".into());
+            }
+            let trimmed = guest_path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err("Choose a folder inside the guest rather than '/'.".into());
+            }
+            if trimmed[1..].split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+                return Err("Guest folder paths cannot contain empty, '.', or '..' components.".into());
+            }
+            trimmed
+        }
+    };
+    if normalized.split('/').any(|part| part == "..") {
+        return Err("Guest paths cannot contain '..'.".into());
+    }
+    let name = normalized.rsplit('/').next().filter(|part| !part.is_empty() && *part != ".");
+    match name {
+        Some(item_name) => {
+            if kind == TransferKind::Directory && item_name.contains(':') {
+                return Err("Guest folder name cannot contain ':'.".into());
+            }
+            Ok((normalized.to_owned(), item_name.to_owned()))
+        }
+        None => Err(match kind {
+            TransferKind::File => "Enter the path of a file inside the guest.".into(),
+            TransferKind::Directory => "Enter the path of the folder inside the guest.".into(),
+        }),
+    }
+}
+
+fn transfer_progress_line(label: &str, done: u64, total: u64, cancelling: bool) -> String {
+    if cancelling {
+        return format!("Cancelling: {label}…");
+    }
+    if total > 0 {
+        let clamped = done.min(total);
+        let pct = ((clamped as u128 * 100) / total as u128) as u64;
+        format!("{label} · {} of {} ({pct}%)", activity::bytes(clamped), activity::bytes(total))
+    } else if done > 0 {
+        format!("{label} · {}", activity::bytes(done))
+    } else {
+        format!("{label}…")
+    }
+}
+
+fn format_send_file_result(name: &str, guest_path: &str, result: Result<u64, String>) -> String {
+    match result {
+        Ok(bytes) => format!("Sent {name} ({}) to {guest_path}.", activity::bytes(bytes)),
+        Err(err) => err,
+    }
+}
+
+fn format_dir_counts(summary: &boxcraft_engine::DirectoryTransfer) -> String {
+    let files = if summary.files == 1 { "1 file".to_owned() } else { format!("{} files", summary.files) };
+    let bytes = activity::bytes(summary.bytes);
+    if summary.directories == 0 {
+        format!("{files}, {bytes}")
+    } else {
+        let folders = if summary.directories == 1 {
+            "1 subfolder".to_owned()
+        } else {
+            format!("{} subfolders", summary.directories)
+        };
+        format!("{files}, {folders}, {bytes}")
+    }
+}
+
+fn format_send_dir_result(
+    name: &str,
+    guest_path: &str,
+    result: Result<boxcraft_engine::DirectoryTransfer, String>,
+) -> String {
+    match result {
+        Ok(mut summary) => {
+            // The host counts the destination itself. The status line calls only its children subfolders.
+            summary.directories = summary.directories.saturating_sub(1);
+            format!("Sent folder {name} ({}) to {guest_path}.", format_dir_counts(&summary))
+        }
+        Err(err) => err,
+    }
+}
+
+fn format_fetch_file_result(guest_path: &str, dest: &Path, result: Result<u64, String>) -> String {
+    match result {
+        Ok(bytes) => format!("Copied {guest_path} ({}) to {}.", activity::bytes(bytes), dest.display()),
+        Err(err) => err,
+    }
+}
+
+fn format_fetch_dir_result(
+    guest_path: &str,
+    dest: &Path,
+    result: Result<boxcraft_engine::DirectoryTransfer, String>,
+) -> String {
+    match result {
+        Ok(summary) => {
+            format!("Copied folder {guest_path} ({}) to {}.", format_dir_counts(&summary), dest.display())
+        }
+        Err(err) => err,
+    }
+}
+
+fn cancel_active_transfer(active: &mut Option<ActiveTransfer>) {
+    if let Some(transfer) = active {
+        transfer.cancel.store(true, Ordering::Relaxed);
+        transfer.cancelling = true;
+    }
+}
+
+fn poll_active_transfer(active: &mut Option<ActiveTransfer>) -> Option<String> {
+    let outcome = active.as_ref()?.finished.try_recv();
+    match outcome {
+        Err(mpsc::TryRecvError::Empty) => None,
+        Ok(message) => {
+            *active = None;
+            Some(message)
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *active = None;
+            Some("The transfer stopped unexpectedly.".into())
+        }
+    }
+}
+
+fn type_text_available(has_console: bool, installing: bool) -> bool {
+    has_console && !installing
+}
+
+fn cancel_typing(typing: &mut Option<Typing>) -> bool {
+    typing.take().is_some_and(|active| active.sent.is_some())
+}
+
+fn start_typing_from_clipboard<E: std::fmt::Display>(
+    gate: &ClipboardGate,
+    read: Result<Option<String>, E>,
+) -> Result<Typing, String> {
+    match read {
+        Ok(text) => {
+            gate.observe(Observed::Text(text.clone()));
+            Typing::new(&text.unwrap_or_default())
+        }
+        Err(e) => Err(format!("Cannot read the host clipboard ({e})")),
+    }
+}
+
+#[test]
+fn type_clipboard_helpers_validate_start_availability_and_cancellation() {
+    assert!(type_text_available(true, false));
+    assert!(!type_text_available(false, false));
+    assert!(!type_text_available(true, true));
+    assert!(!type_text_available(false, true));
+
+    let gate = ClipboardGate::new();
+    // Multi-line text waits for confirmation (`sent == None`), so cancelling before confirmation needs no Shift release.
+    let pending = start_typing_from_clipboard::<&str>(&gate, Ok(Some("line 1\nline 2".into()))).unwrap();
+    let mut active = Some(pending);
+    assert!(!cancel_typing(&mut active), "unconfirmed multi-line typing needs no Shift release");
+    assert!(active.is_none());
+
+    // Short single-line text starts right away (`sent == Some(_)`), so cancelling signals Shift release.
+    let started = start_typing_from_clipboard::<&str>(&gate, Ok(Some("Hello!".into()))).unwrap();
+    let mut active = Some(started);
+    assert!(cancel_typing(&mut active), "active typing signals Shift release on cancel");
+    assert!(active.is_none());
+    assert!(!cancel_typing(&mut active));
+
+    let empty = start_typing_from_clipboard::<&str>(&gate, Ok(None)).err().unwrap();
+    assert!(!empty.is_empty());
+    let failed = start_typing_from_clipboard(&gate, Err("clipboard locked")).err().unwrap();
+    assert!(failed.contains("Cannot read the host clipboard (clipboard locked)"));
+}
+
+#[test]
+fn desktop_file_transfer_helpers_validate_drops_paths_progress_and_cancellation() {
+    assert!(guest_transfer_available(true, true, true, false));
+    assert!(!guest_transfer_available(false, true, true, false));
+    assert!(!guest_transfer_available(true, false, true, false));
+    assert!(!guest_transfer_available(true, true, false, false));
+    assert!(!guest_transfer_available(true, true, true, true));
+
+    let root = std::env::temp_dir().join(format!("boxcraft-drop-test-{}", MachineId::new_v4()));
+    let dir = root.join("folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = root.join("notes.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    assert_eq!(classify_dropped_path(&file), Ok(TransferKind::File));
+    assert_eq!(classify_dropped_path(&dir), Ok(TransferKind::Directory));
+    assert!(classify_dropped_path(&root.join("missing")).is_err());
+    #[cfg(unix)]
+    {
+        let dir_link = root.join("folder-link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(classify_dropped_path(&dir_link).unwrap_err().contains("Symbolic links to folders"));
+        let broken_link = root.join("broken-link");
+        std::os::unix::fs::symlink(root.join("nope"), &broken_link).unwrap();
+        assert!(classify_dropped_path(&broken_link).unwrap_err().contains("Symbolic links"));
+        let file_link = root.join("file-link");
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        assert_eq!(classify_dropped_path(&file_link), Ok(TransferKind::File));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(
+        validate_fetch_guest_path("/etc/os-release", TransferKind::File),
+        Ok(("/etc/os-release".into(), "os-release".into()))
+    );
+    assert_eq!(
+        validate_fetch_guest_path("/tmp/sub/report.log", TransferKind::File),
+        Ok(("/tmp/sub/report.log".into(), "report.log".into()))
+    );
+    assert!(validate_fetch_guest_path("", TransferKind::File).is_err());
+    assert!(validate_fetch_guest_path("etc/os-release", TransferKind::File).is_err());
+    assert!(validate_fetch_guest_path("/tmp/", TransferKind::File).is_err());
+    assert!(validate_fetch_guest_path("/", TransferKind::File).is_err());
+    assert!(validate_fetch_guest_path("/tmp/.", TransferKind::File).is_err());
+    assert!(validate_fetch_guest_path("/tmp/../etc/shadow", TransferKind::File).is_err());
+    assert!(validate_fetch_guest_path("/tmp/bad\nname", TransferKind::File).is_err());
+    assert!(validate_fetch_guest_path("/tmp/bad\0name", TransferKind::File).is_err());
+
+    assert_eq!(
+        validate_fetch_guest_path("/tmp/export", TransferKind::Directory),
+        Ok(("/tmp/export".into(), "export".into()))
+    );
+    assert_eq!(
+        validate_fetch_guest_path("/tmp/export/", TransferKind::Directory),
+        Ok(("/tmp/export".into(), "export".into()))
+    );
+    assert!(validate_fetch_guest_path("", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("tmp/export", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("/", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("///", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("/tmp//export", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("/tmp/./export", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("/tmp/../export", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("/tmp/bad\\dir", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("/tmp/bad:dir", TransferKind::Directory).is_err());
+    assert!(validate_fetch_guest_path("/tmp/bad\ndir", TransferKind::Directory).is_err());
+
+    assert_eq!(transfer_progress_line("Sending a.txt to /tmp/a.txt", 0, 0, false), "Sending a.txt to /tmp/a.txt…");
+    assert_eq!(
+        transfer_progress_line("Copying /etc/hosts from guest", 2048, 0, false),
+        "Copying /etc/hosts from guest · 2.0 KiB"
+    );
+    assert_eq!(
+        transfer_progress_line("Sending a.txt to /tmp/a.txt", 512, 1024, false),
+        "Sending a.txt to /tmp/a.txt · 512 B of 1.0 KiB (50%)"
+    );
+    assert_eq!(
+        transfer_progress_line("Sending a.txt to /tmp/a.txt", 2048, 1024, false),
+        "Sending a.txt to /tmp/a.txt · 1.0 KiB of 1.0 KiB (100%)"
+    );
+    assert_eq!(
+        transfer_progress_line("Sending a.txt to /tmp/a.txt", 512, 1024, true),
+        "Cancelling: Sending a.txt to /tmp/a.txt…"
+    );
+
+    assert_eq!(format_send_file_result("a.txt", "/tmp/a.txt", Ok(1024)), "Sent a.txt (1.0 KiB) to /tmp/a.txt.");
+    assert_eq!(format_send_file_result("a.txt", "/tmp/a.txt", Err("nope".into())), "nope");
+    assert_eq!(
+        format_send_dir_result(
+            "proj",
+            "/tmp/proj",
+            Ok(boxcraft_engine::DirectoryTransfer { files: 1, directories: 1, bytes: 512 })
+        ),
+        "Sent folder proj (1 file, 512 B) to /tmp/proj."
+    );
+    assert_eq!(
+        format_send_dir_result(
+            "proj",
+            "/tmp/proj",
+            Ok(boxcraft_engine::DirectoryTransfer { files: 3, directories: 2, bytes: 4096 })
+        ),
+        "Sent folder proj (3 files, 1 subfolder, 4.0 KiB) to /tmp/proj."
+    );
+    assert_eq!(
+        format_send_dir_result(
+            "proj",
+            "/tmp/proj",
+            Ok(boxcraft_engine::DirectoryTransfer { files: 2, directories: 3, bytes: 2048 })
+        ),
+        "Sent folder proj (2 files, 2 subfolders, 2.0 KiB) to /tmp/proj."
+    );
+    assert_eq!(format_send_dir_result("proj", "/tmp/proj", Err("refused".into())), "refused");
+    assert_eq!(
+        format_fetch_file_result("/etc/hosts", Path::new("/tmp/hosts"), Ok(128)),
+        "Copied /etc/hosts (128 B) to /tmp/hosts."
+    );
+    assert_eq!(format_fetch_file_result("/etc/hosts", Path::new("/tmp/hosts"), Err("exists".into())), "exists");
+    assert_eq!(
+        format_fetch_dir_result(
+            "/tmp/export",
+            Path::new("/host/export"),
+            Ok(boxcraft_engine::DirectoryTransfer { files: 2, directories: 1, bytes: 1024 })
+        ),
+        "Copied folder /tmp/export (2 files, 1 subfolder, 1.0 KiB) to /host/export."
+    );
+    assert_eq!(format_fetch_dir_result("/tmp/export", Path::new("/host/export"), Err("exists".into())), "exists");
+    assert_eq!(fetch_transfer_label("/etc/hosts", TransferKind::File), "Copying /etc/hosts from guest");
+    assert_eq!(fetch_transfer_label("/tmp/export", TransferKind::Directory), "Copying folder /tmp/export from guest");
+
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut active = Some(ActiveTransfer {
+        label: "Sending".into(),
+        done: Arc::new(AtomicU64::new(0)),
+        total: Arc::new(AtomicU64::new(100)),
+        cancel: Arc::clone(&cancel),
+        cancelling: false,
+        finished: rx,
+    });
+    assert_eq!(poll_active_transfer(&mut active), None);
+    cancel_active_transfer(&mut active);
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(active.as_ref().unwrap().cancelling);
+    tx.send("Transfer cancelled.".into()).unwrap();
+    assert_eq!(poll_active_transfer(&mut active), Some("Transfer cancelled.".into()));
+    assert!(active.is_none());
+
+    let (tx2, rx2) = mpsc::channel();
+    drop(tx2);
+    let mut broken = Some(ActiveTransfer {
+        label: "Copying".into(),
+        done: Arc::new(AtomicU64::new(0)),
+        total: Arc::new(AtomicU64::new(0)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancelling: false,
+        finished: rx2,
+    });
+    assert_eq!(poll_active_transfer(&mut broken), Some("The transfer stopped unexpectedly.".into()));
+    assert!(broken.is_none());
+
+    assert!(send_prompt_text("a.txt", TransferKind::File, false).contains("qemu-guest-agent"));
+    assert!(send_prompt_text("a.txt", TransferKind::File, true).contains("Hyper-V"));
+    assert!(send_prompt_text("proj", TransferKind::Directory, false).contains("no symbolic links"));
+    assert_eq!(transfer_label("a.txt", "/tmp/a.txt", TransferKind::File), "Sending a.txt to /tmp/a.txt");
+    assert_eq!(transfer_label("proj", "/tmp/proj", TransferKind::Directory), "Sending folder proj to /tmp/proj");
+
+    let drop_root = std::env::temp_dir().join(format!("boxcraft-prompt-test-{}", MachineId::new_v4()));
+    let drop_dir = drop_root.join("proj");
+    std::fs::create_dir_all(&drop_dir).unwrap();
+    let drop_file = drop_root.join("a.txt");
+    std::fs::write(&drop_file, b"ok").unwrap();
+    assert!(matches!(
+        prepare_dropped_prompt(drop_file.clone(), "/tmp/a.txt".into(), false),
+        Ok(TransferPrompt::Send { kind: TransferKind::File, .. })
+    ));
+    assert!(matches!(
+        prepare_dropped_prompt(drop_dir.clone(), "/tmp/proj".into(), false),
+        Ok(TransferPrompt::Send { kind: TransferKind::Directory, .. })
+    ));
+    assert!(prepare_dropped_prompt(drop_dir.clone(), "/tmp/proj".into(), true).err().unwrap().contains("Hyper-V"));
+    let _ = std::fs::remove_dir_all(&drop_root);
+
+    let ctx = Context::default();
+    let mut active_job = Some(spawn_transfer_worker("Sending test".into(), &ctx, |progress| {
+        assert!(progress(64, 128));
+        assert!(progress(128, 128));
+        "Done".into()
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let outcome = loop {
+        if let Some(msg) = poll_active_transfer(&mut active_job) {
+            break msg;
+        }
+        assert!(Instant::now() < deadline, "worker did not finish in time");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(outcome, "Done");
+
+    // Verify worker runners handle missing/stopped machines cleanly across file send, folder send, and fetch.
+    let lib_root = std::env::temp_dir().join(format!("boxcraft-transfer-runner-{}", MachineId::new_v4()));
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let lib_path = lib_root.join("library.json");
+    let missing_id = MachineId::new_v4();
+    let sample_file = lib_root.join("a.txt");
+    std::fs::write(&sample_file, b"ok").unwrap();
+    assert!(
+        !run_send_transfer(
+            lib_path.clone(),
+            missing_id,
+            &sample_file,
+            "a.txt",
+            "/tmp/a.txt",
+            TransferKind::File,
+            &mut |_, _| true,
+        )
+        .is_empty()
+    );
+    assert!(
+        !run_send_transfer(
+            lib_path.clone(),
+            missing_id,
+            &lib_root,
+            "proj",
+            "/tmp/proj",
+            TransferKind::Directory,
+            &mut |_, _| true,
+        )
+        .is_empty()
+    );
+    let out_file = lib_root.join("out");
+    let out_dir = lib_root.join("out-dir");
+    assert!(
+        !run_fetch_transfer(
+            lib_path.clone(),
+            missing_id,
+            "/etc/os-release",
+            &out_file,
+            TransferKind::File,
+            &mut |_, _| true,
+        )
+        .is_empty()
+    );
+    assert!(
+        !run_fetch_transfer(
+            lib_path.clone(),
+            missing_id,
+            "/tmp/export",
+            &out_dir,
+            TransferKind::Directory,
+            &mut |_, _| true,
+        )
+        .is_empty()
+    );
+    assert!(!out_file.exists());
+    assert!(!out_dir.exists());
+    let _ = std::fs::remove_dir_all(&lib_root);
+
+    // Verify all prompt variants and the active transfer progress strip render cleanly and click actions fire.
+    let mut send_file_prompt = TransferPrompt::Send {
+        source: PathBuf::from("/tmp/notes.txt"),
+        guest_path: "/tmp/notes.txt".into(),
+        kind: TransferKind::File,
+    };
+    let mut send_dir_prompt = TransferPrompt::Send {
+        source: PathBuf::from("/tmp/proj"),
+        guest_path: "/tmp/proj".into(),
+        kind: TransferKind::Directory,
+    };
+    let mut fetch_file_prompt =
+        TransferPrompt::Fetch { guest_path: "/etc/os-release".into(), kind: TransferKind::File };
+    let mut fetch_dir_prompt =
+        TransferPrompt::Fetch { guest_path: "/tmp/export".into(), kind: TransferKind::Directory };
+    let (_tx, rx) = mpsc::channel();
+    let mut bar = ActiveTransfer {
+        label: "Sending notes.txt to /tmp/notes.txt".into(),
+        done: Arc::new(AtomicU64::new(512)),
+        total: Arc::new(AtomicU64::new(1024)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancelling: false,
+        finished: rx,
+    };
+    let mut frame = ctx.run_ui(Default::default(), |ui| {
+        assert_eq!(draw_transfer_prompt_ui(ui, &mut send_file_prompt, false), PromptAction::None);
+        assert_eq!(draw_transfer_prompt_ui(ui, &mut send_dir_prompt, false), PromptAction::None);
+        assert_eq!(draw_transfer_prompt_ui(ui, &mut fetch_file_prompt, false), PromptAction::None);
+        assert_eq!(draw_transfer_prompt_ui(ui, &mut fetch_dir_prompt, false), PromptAction::None);
+        draw_active_transfer_bar_ui(ui, &mut bar);
+    });
+    frame.textures_delta.clear();
+
+    // Drive Confirm and Cancel clicks for fetch-dir prompt through craft_ui's interactive Fixture.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let dir_prompt_state = Rc::new(RefCell::new(TransferPrompt::Fetch {
+        guest_path: "/tmp/export".into(),
+        kind: TransferKind::Directory,
+    }));
+    let dir_action = Rc::new(RefCell::new(PromptAction::None));
+    let dp_ref = Rc::clone(&dir_prompt_state);
+    let da_ref = Rc::clone(&dir_action);
+    let mut dir_prompt_fixture = craft_ui::testing::Fixture::new(move |ui| {
+        let act = draw_transfer_prompt_ui(ui, &mut dp_ref.borrow_mut(), false);
+        if act != PromptAction::None {
+            *da_ref.borrow_mut() = act;
+        }
+    });
+    dir_prompt_fixture.window(egui::vec2(900., 220.));
+    dir_prompt_fixture.settle();
+    let choose_parent = dir_prompt_fixture.by_label("Choose parent folder…").expect("Choose parent folder button");
+    dir_prompt_fixture.click(&choose_parent);
+    dir_prompt_fixture.settle();
+    assert_eq!(*dir_action.borrow(), PromptAction::Confirm);
+
+    // Drive Confirm and Cancel clicks for send prompt through craft_ui's interactive test Fixture.
+    let prompt_state = Rc::new(RefCell::new(TransferPrompt::Send {
+        source: PathBuf::from("/tmp/notes.txt"),
+        guest_path: "/tmp/notes.txt".into(),
+        kind: TransferKind::File,
+    }));
+    let last_action = Rc::new(RefCell::new(PromptAction::None));
+    let p_ref = Rc::clone(&prompt_state);
+    let a_ref = Rc::clone(&last_action);
+    let mut prompt_fixture = craft_ui::testing::Fixture::new(move |ui| {
+        let act = draw_transfer_prompt_ui(ui, &mut p_ref.borrow_mut(), false);
+        if act != PromptAction::None {
+            *a_ref.borrow_mut() = act;
+        }
+    });
+    prompt_fixture.window(egui::vec2(900., 220.));
+    prompt_fixture.settle();
+    let send_btn = prompt_fixture.by_label("Send file").expect("Send file button");
+    prompt_fixture.click(&send_btn);
+    prompt_fixture.settle();
+    assert_eq!(*last_action.borrow(), PromptAction::Confirm);
+    let cancel_btn = prompt_fixture.by_label("Cancel").expect("Prompt cancel button");
+    prompt_fixture.click(&cancel_btn);
+    prompt_fixture.settle();
+    assert_eq!(*last_action.borrow(), PromptAction::Cancel);
+
+    let bar_state = Rc::new(RefCell::new(ActiveTransfer {
+        label: "Copying /etc/os-release from guest".into(),
+        done: Arc::new(AtomicU64::new(128)),
+        total: Arc::new(AtomicU64::new(0)),
+        cancel: Arc::new(AtomicBool::new(false)),
+        cancelling: false,
+        finished: mpsc::channel().1,
+    }));
+    let b_ref = Rc::clone(&bar_state);
+    let mut bar_fixture = craft_ui::testing::Fixture::new(move |ui| {
+        draw_active_transfer_bar_ui(ui, &mut b_ref.borrow_mut());
+    });
+    bar_fixture.window(egui::vec2(900., 160.));
+    bar_fixture.settle();
+    let bar_cancel = bar_fixture.by_label("Cancel").expect("Active transfer cancel button");
+    bar_fixture.click(&bar_cancel);
+    bar_fixture.settle();
+    assert!(bar_state.borrow().cancelling);
+    assert!(bar_state.borrow().cancel.load(Ordering::Relaxed));
+}
+
 #[test]
 fn boot_keys() {
     assert_eq!(keysym(Key::F12), Some(0xffc9));
     assert_eq!(keysym(Key::A), Some(97));
     assert_eq!(keysym(Key::Enter), Some(0xff0d));
+}
+
+fn apply_surface_update(
+    ctx: &Context,
+    texture: &mut Option<TextureHandle>,
+    current: &mut Option<Frame>,
+    update: SurfaceUpdate,
+) -> bool {
+    match update {
+        SurfaceUpdate::Full(frame) => {
+            let image = egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.pixels);
+            if let Some(handle) = texture {
+                handle.set(image, TextureOptions::LINEAR);
+            } else {
+                *texture = Some(ctx.load_texture("guest", image, TextureOptions::LINEAR));
+            }
+            *current = Some(frame);
+            true
+        }
+        SurfaceUpdate::Partial(patch) => {
+            let Some(handle) = texture.as_mut() else {
+                return false;
+            };
+            if handle.size() != [patch.frame_width, patch.frame_height] {
+                return false;
+            }
+            let Some(frame) = current.as_mut() else {
+                return false;
+            };
+            if !frame.apply_patch(&patch) {
+                return false;
+            }
+            let sub = egui::ColorImage::from_rgba_premultiplied([patch.rect.width, patch.rect.height], &patch.pixels);
+            handle.set_partial([patch.rect.x, patch.rect.y], sub, TextureOptions::LINEAR);
+            true
+        }
+    }
+}
+
+#[test]
+fn surface_updates_apply_full_and_partial_dirty_rectangles_to_texture_and_screenshot_frame() {
+    use boxcraft_engine::{DirtyRect, FramePatch};
+
+    let ctx = Context::default();
+    let mut texture = None;
+    let mut frame = None;
+
+    // A partial patch before any base frame is ignored safely.
+    let early = FramePatch {
+        frame_width: 4,
+        frame_height: 4,
+        rect: DirtyRect { x: 1, y: 1, width: 2, height: 2 },
+        pixels: vec![99; 16],
+    };
+    assert!(!apply_surface_update(&ctx, &mut texture, &mut frame, SurfaceUpdate::Partial(early.clone())));
+    assert!(texture.is_none() && frame.is_none());
+
+    // Initial full frame allocates the GPU texture and records the backing screenshot frame.
+    let base = Frame { width: 4, height: 4, pixels: [10, 20, 30, 255].repeat(16) };
+    assert!(apply_surface_update(&ctx, &mut texture, &mut frame, SurfaceUpdate::Full(base)));
+    assert_eq!(texture.as_ref().unwrap().size(), [4, 4]);
+
+    // Partial patch updates only the dirty sub-rectangle via set_partial while keeping screenshots exact.
+    let patch = FramePatch {
+        frame_width: 4,
+        frame_height: 4,
+        rect: DirtyRect { x: 1, y: 2, width: 2, height: 1 },
+        pixels: vec![250, 120, 40, 255, 251, 121, 41, 255],
+    };
+    assert!(apply_surface_update(&ctx, &mut texture, &mut frame, SurfaceUpdate::Partial(patch)));
+    let stored = frame.as_ref().unwrap();
+    let p0 = (2 * 4 + 1) * 4;
+    let p1 = (2 * 4 + 2) * 4;
+    assert_eq!(&stored.pixels[p0..p0 + 4], &[250, 120, 40, 255]);
+    assert_eq!(&stored.pixels[p1..p1 + 4], &[251, 121, 41, 255]);
+    assert_eq!(&stored.pixels[0..4], &[10, 20, 30, 255]);
+
+    // A dimension-mismatched partial patch is rejected; a full resize replaces the texture cleanly.
+    let wrong_size = FramePatch { frame_width: 8, ..early };
+    assert!(!apply_surface_update(&ctx, &mut texture, &mut frame, SurfaceUpdate::Partial(wrong_size)));
+    let resized = Frame { width: 6, height: 3, pixels: [7, 8, 9, 255].repeat(18) };
+    assert!(apply_surface_update(&ctx, &mut texture, &mut frame, SurfaceUpdate::Full(resized)));
+    assert_eq!(texture.as_ref().unwrap().size(), [6, 3]);
+    assert_eq!((frame.as_ref().unwrap().width, frame.as_ref().unwrap().height), (6, 3));
+}
+
+#[test]
+fn idle_pause_pauses_after_timeout_wakes_on_use_and_respects_manual_pauses() {
+    let t0 = Instant::now();
+    let mut idle = IdlePause::new(t0);
+
+    // Off by default or ineligible never pauses.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), None, true), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), Some(0), true), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), Some(1441), true), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(7200), Some(15), false), IdleAction::None);
+
+    // Activity before the deadline resets the timer.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(14 * 60), Some(15), true), IdleAction::None);
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(14 * 60), "Running"), IdleAction::None);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(28 * 60), Some(15), true), IdleAction::None);
+
+    // Reaching the deadline triggers Pause once; while pending it does not re-fire.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(29 * 60), Some(15), true), IdleAction::Pause(15));
+    idle.confirm_pause_sent(15);
+    assert_eq!(idle.poll(t0 + Duration::from_secs(30 * 60), Some(15), true), IdleAction::None);
+
+    // Confirming Notice::Paused marks the session auto-paused; user activity wakes it once.
+    assert_eq!(idle.on_notice_paused(), Some(15));
+    assert!(idle.is_auto_paused());
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(31 * 60), "Paused"), IdleAction::Resume);
+    assert!(!idle.is_auto_paused());
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(31 * 60 + 1), "Paused"), IdleAction::None);
+    idle.on_notice_running(t0 + Duration::from_secs(31 * 60 + 2));
+
+    // Manual pause is NEVER auto-resumed by wake-on-use.
+    idle.on_manual_pause();
+    assert_eq!(idle.on_notice_paused(), None);
+    assert!(!idle.is_auto_paused());
+    assert_eq!(idle.note_activity(t0 + Duration::from_secs(35 * 60), "Paused"), IdleAction::None);
+
+    // Manual resume clears auto-paused state and restarts the idle window.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(55 * 60), Some(15), true), IdleAction::Pause(15));
+    idle.confirm_pause_sent(15);
+    assert_eq!(idle.on_notice_paused(), Some(15));
+    idle.on_manual_resume(t0 + Duration::from_secs(60 * 60));
+    assert!(!idle.is_auto_paused());
+    assert_eq!(idle.poll(t0 + Duration::from_secs(74 * 60), Some(15), true), IdleAction::None);
+
+    assert_eq!(format_idle_minutes(1), "1 minute");
+    assert_eq!(format_idle_minutes(15), "15 minutes");
+    assert!(IdlePause::pause_notice(1).contains("1 minute"));
+    assert!(IdlePause::pause_notice(30).contains("30 minutes"));
+    assert!(IdlePause::eligible(true, false, "Running", false));
+    assert!(!IdlePause::eligible(false, false, "Running", false));
+    assert!(!IdlePause::eligible(true, true, "Running", false));
+    assert!(!IdlePause::eligible(true, false, "Paused", false));
+    assert!(!IdlePause::eligible(true, false, "Running", true));
+
+    let screen = egui::Rect::from_min_max(egui::Pos2::new(10., 10.), egui::Pos2::new(110., 110.));
+    let click_in = Input::PointerButton {
+        pos: egui::Pos2::new(50., 50.),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let click_out = Input::PointerButton {
+        pos: egui::Pos2::new(200., 200.),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let key_press = Input::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    assert!(IdlePause::is_activity_event(&click_in));
+    assert!(IdlePause::is_activity_event(&key_press));
+    assert!(!IdlePause::is_activity_event(&Input::WindowFocused(true)));
+    // Not auto-paused: never triggers wake.
+    assert!(!idle.wake_from_events(false, true, screen, std::slice::from_ref(&click_in)));
+    // Auto-paused: click inside screen or focused keypress wakes; outside click, unfocused key, or open menu do not.
+    assert_eq!(idle.poll(t0 + Duration::from_secs(90 * 60), Some(15), true), IdleAction::Pause(15));
+    idle.confirm_pause_sent(15);
+    assert_eq!(idle.on_notice_paused(), Some(15));
+    assert!(idle.wake_from_events(false, false, screen, std::slice::from_ref(&click_in)));
+    assert!(!idle.wake_from_events(false, true, screen, std::slice::from_ref(&click_out)));
+    assert!(idle.wake_from_events(false, true, screen, std::slice::from_ref(&key_press)));
+    assert!(!idle.wake_from_events(false, false, screen, std::slice::from_ref(&key_press)));
+    assert!(!idle.wake_from_events(true, true, screen, std::slice::from_ref(&click_in)));
+
+    // Manual pause/resume toggle routes through pause_command and clears auto-paused state.
+    assert!(matches!(idle.pause_command(t0 + Duration::from_secs(91 * 60), "Paused"), Control::Resume));
+    assert!(!idle.is_auto_paused());
+    assert!(matches!(idle.pause_command(t0 + Duration::from_secs(92 * 60), "Running"), Control::Pause));
 }

@@ -1,5 +1,5 @@
 //! QMP on child stdio and the raw framebuffer subset of RFB 3.8 on a private Unix socket.
-use super::{Console, Control, Frame, Notice};
+use super::{Console, Control, DirtyRect, Frame, FrameSlot, Notice};
 use crate::live::LiveSession;
 use boxcraft_model::Clipboard;
 use serde_json::{Value, json};
@@ -20,7 +20,18 @@ use std::{
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
-pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
+#[cfg(target_os = "linux")]
+fn apply_live_fs_policy(cmd: Command, dir: &Path, fs_policy: Option<crate::sandbox::FsPolicy>) -> io::Result<Command> {
+    match fs_policy {
+        Some(mut policy) => {
+            policy.allow_read_write(dir.to_path_buf());
+            crate::sandbox::wrap_command(cmd, &policy, Some(dir)).map_err(io::Error::other)
+        }
+        None => Ok(cmd),
+    }
+}
+
+pub(crate) fn launch(mut cmd: Command, fs_policy: Option<crate::sandbox::FsPolicy>) -> io::Result<LiveSession> {
     #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .prefix("boxcraft-")
@@ -31,12 +42,12 @@ pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
     let socket = dir.path().join("screen");
     #[cfg(unix)]
     {
-        let mut child = cmd
-            .args(["-S", "-qmp", "stdio", "-vnc"])
-            .arg(format!("unix:{}", socket.display()))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        cmd.args(["-S", "-qmp", "stdio", "-vnc"]).arg(format!("unix:{}", socket.display()));
+        #[cfg(target_os = "linux")]
+        let mut cmd = apply_live_fs_policy(cmd, dir.path(), fs_policy)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = fs_policy;
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let input = child.stdin.take().expect("piped");
         let output = child.stdout.take().expect("piped");
         let console = attach(input, output, move || connect(&socket), None, dir, None, Clipboard::default());
@@ -45,6 +56,7 @@ pub(crate) fn launch(mut cmd: Command) -> io::Result<LiveSession> {
     // QEMU for Windows misreads QMP from a pipe, so its monitor is a second socket in the same private folder.
     #[cfg(windows)]
     {
+        let _ = fs_policy;
         let monitor = dir.path().join("monitor");
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::windows::CREATE_NO_WINDOW);
         let mut child = cmd
@@ -172,7 +184,7 @@ pub(crate) fn attach(
 ) -> Console {
     let (tx, rx) = mpsc::sync_channel(1024);
     let (events, feed) = mpsc::channel();
-    let frame = Arc::new(Mutex::new(None));
+    let frame = Arc::new(Mutex::new(FrameSlot::default()));
     let console = Console { tx, events: feed, frame: frame.clone() };
     let notify = events.clone();
     thread::spawn(move || {
@@ -225,7 +237,7 @@ pub(crate) fn attach(
                 let gate = Arc::new(Mutex::new(()));
                 let turn = gate.clone();
                 thread::spawn(move || {
-                    let publish = |latest: &Frame| {
+                    let publish = |latest: &Frame, dirty: Option<DirtyRect>| {
                         heads.set_size(head, latest.width, latest.height);
                         if head > 0 {
                             heads.second_drawn.store(!placeholder(latest), Ordering::Relaxed);
@@ -234,7 +246,10 @@ pub(crate) fn attach(
                         if let Ok(mut slot) = frame.lock()
                             && heads.shown.load(Ordering::Relaxed) == head
                         {
-                            *slot = Some(latest.clone());
+                            match dirty {
+                                Some(rect) => slot.publish_dirty(latest, rect),
+                                None => slot.publish_full(latest.clone()),
+                            }
                         }
                     };
                     let note = |notice: Notice| {
@@ -308,7 +323,7 @@ pub(crate) fn attach(
                         if let Some((stream, gate)) = stream {
                             if let Ok(mut slot) = frame.lock() {
                                 heads.shown.store(head, Ordering::Relaxed);
-                                *slot = None;
+                                slot.clear();
                                 let _ = events.send(Notice::Monitor(head));
                             }
                             // Frames of a hidden monitor are read and dropped. Ask for the whole picture again.
@@ -605,11 +620,13 @@ fn guest_cut(data: &[u8]) -> Cut {
     }
 }
 
+type FrameSink<'a> = &'a dyn Fn(&Frame, Option<DirtyRect>);
+
 fn receive(
     mut s: UnixStream,
     w: usize,
     h: usize,
-    latest: Option<&dyn Fn(&Frame)>,
+    latest: Option<FrameSink<'_>>,
     notes: Option<&dyn Fn(Notice)>,
     gate: &Mutex<()>,
     guest_text: bool,
@@ -652,6 +669,7 @@ fn receive(
         let count = word(&mut s)?;
         // An update that only carries a note about the pointer has no picture to publish.
         let mut pictures = count;
+        let mut dirty: Option<DirtyRect> = None;
         for _ in 0..count {
             let x = word(&mut s)?;
             let y = word(&mut s)?;
@@ -667,6 +685,7 @@ fn receive(
                 }
                 -223 => {
                     frame = canvas(w, h)?;
+                    dirty = None;
                     incremental = false;
                 }
                 -308 => {
@@ -676,6 +695,7 @@ fn receive(
                     // passing the size to the guest; a new size arrives later as a change with y 0.
                     if y == 0 {
                         frame = canvas(w, h)?;
+                        dirty = None;
                         incremental = false;
                     } else if x == 1
                         && y != 4
@@ -689,6 +709,8 @@ fn receive(
                 }
                 0 => {
                     check(x + w <= frame.width && y + h <= frame.height)?;
+                    let rect = DirtyRect { x, y, width: w, height: h };
+                    dirty = Some(dirty.map_or(rect, |prev| prev.union(rect)));
                     for line in y..y + h {
                         let offset = (line * frame.width + x) * 4;
                         let dst = &mut frame.pixels[offset..offset + w * 4];
@@ -703,7 +725,7 @@ fn receive(
         }
         if pictures > 0 && incremental {
             let Some(publish) = latest else { return Ok(frame) };
-            publish(&frame);
+            publish(&frame, dirty);
         }
         thread::sleep(Duration::from_millis(16));
     }
@@ -722,26 +744,44 @@ fn guest_resize_requests_a_full_frame_at_the_new_size() {
     let timeout = Some(Duration::from_secs(2));
     viewer.set_read_timeout(timeout).unwrap();
     peer.set_read_timeout(timeout).unwrap();
-    let latest = Arc::new(Mutex::new(None));
+    let latest = Arc::new(Mutex::new(FrameSlot::default()));
     let screen = latest.clone();
-    let publish = move |frame: &Frame| *screen.lock().unwrap() = Some(frame.clone());
+    let publish = move |frame: &Frame, dirty: Option<DirtyRect>| {
+        let mut slot = screen.lock().unwrap();
+        match dirty {
+            Some(rect) => slot.publish_dirty(frame, rect),
+            None => slot.publish_full(frame.clone()),
+        }
+    };
     let reader = thread::spawn(move || receive(viewer, 2, 1, Some(&publish), None, &Mutex::new(()), false));
 
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     // One DesktopSize pseudo-rectangle of 3 × 2, with no pixel payload.
     peer.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 2, 255, 255, 255, 33]).unwrap();
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 3, 0, 2]);
-    assert!(latest.lock().unwrap().is_none());
+    assert!(latest.lock().unwrap().take_update().is_none());
 
     // Only publish after the full 3 × 2 Raw rectangle is received.
     peer.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 2, 0, 0, 0, 0]).unwrap();
     peer.write_all(&[17, 34, 51, 0].repeat(6)).unwrap();
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 1, 0, 0, 0, 0, 0, 3, 0, 2]);
     {
-        let frame = latest.lock().unwrap();
-        let frame = frame.as_ref().unwrap();
+        let update = latest.lock().unwrap().take_update().unwrap();
+        let super::SurfaceUpdate::Full(frame) = update else { panic!("expected full initial frame") };
         assert_eq!((frame.width, frame.height), (3, 2));
         assert_eq!(frame.pixels, [17, 34, 51, 255].repeat(6));
+    }
+
+    // A subsequent 1 × 1 Raw rectangle on the same 3 × 2 screen publishes as a Partial dirty patch.
+    peer.write_all(&[0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0]).unwrap();
+    peer.write_all(&[99, 88, 77, 0]).unwrap();
+    assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 1, 0, 0, 0, 0, 0, 3, 0, 2]);
+    {
+        let update = latest.lock().unwrap().take_update().unwrap();
+        let super::SurfaceUpdate::Partial(patch) = update else { panic!("expected partial dirty patch") };
+        assert_eq!((patch.frame_width, patch.frame_height), (3, 2));
+        assert_eq!(patch.rect, DirtyRect { x: 1, y: 1, width: 1, height: 1 });
+        assert_eq!(patch.pixels, [99, 88, 77, 255]);
     }
     drop(peer);
     assert!(reader.join().unwrap().is_err());
@@ -839,7 +879,7 @@ fn size_requests_stay_within_the_canvas_and_refusals_are_reported() {
     let (notes, heard) = mpsc::channel();
     let tell = move |notice| drop(notes.send(notice));
     let reader =
-        thread::spawn(move || receive(viewer, 2, 1, Some(&|_: &Frame| ()), Some(&tell), &Mutex::new(()), false));
+        thread::spawn(move || receive(viewer, 2, 1, Some(&|_: &Frame, _| ()), Some(&tell), &Mutex::new(()), false));
     assert_eq!(bytes::<10>(&mut peer).unwrap(), [3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
     let reply =
         |x, y, w| [vec![0, 0, 0, 1, 0, x, 0, y, 0, w, 0, 1, 255, 255, 254, 204, 1, 0, 0, 0], vec![0; 16]].concat();
@@ -1020,4 +1060,20 @@ fn embedded_console_roundtrip() {
         thread::sleep(Duration::from_millis(25));
     }
     panic!("QEMU did not exit");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn apply_live_fs_policy_handles_none_and_adds_socket_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = apply_live_fs_policy(Command::new("/usr/bin/qemu-system-x86_64"), dir.path(), None).unwrap();
+    assert_eq!(plain.get_program(), std::ffi::OsStr::new("/usr/bin/qemu-system-x86_64"));
+    let policy = crate::sandbox::FsPolicy::for_live(
+        Path::new("/usr/bin/qemu-system-x86_64"),
+        None,
+        Path::new("/tmp/boot.iso"),
+        None,
+    );
+    let confined = apply_live_fs_policy(Command::new("/usr/bin/qemu-system-x86_64"), dir.path(), Some(policy)).unwrap();
+    assert_eq!(confined.get_program(), std::ffi::OsStr::new("/usr/bin/qemu-system-x86_64"));
 }

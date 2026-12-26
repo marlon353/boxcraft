@@ -20,6 +20,7 @@ pub(crate) struct Machine {
 pub(crate) enum MediumFormat {
     Vdi,
     Vhd,
+    Vmdk,
 }
 
 pub(crate) struct Medium {
@@ -50,7 +51,7 @@ pub(crate) struct ColdSnapshots {
 const MAX_DISKS: usize = 4;
 const SNAPSHOT_LIMIT: usize = 32;
 const SNAPSHOT_DISK: Error = Error::Appliance(
-    "Snapshot import requires a powered-off VM with matching local VDI or VHD disks and cold disk-only checkpoints",
+    "Snapshot import requires a powered-off VM with matching local VDI, VHD or sparse VMDK disks and cold disk-only checkpoints",
 );
 
 fn optional<'a>(node: &'a El, name: &'static str) -> Result<Option<&'a El>, Error> {
@@ -244,6 +245,7 @@ fn snapshot_media(
     let format = match node.attr("format") {
         Some(kind) if kind.eq_ignore_ascii_case("VDI") => MediumFormat::Vdi,
         Some(kind) if kind.eq_ignore_ascii_case("VHD") => MediumFormat::Vhd,
+        Some(kind) if kind.eq_ignore_ascii_case("VMDK") => MediumFormat::Vmdk,
         _ => return Err(SNAPSHOT_DISK),
     };
     if parent.is_some_and(|(_, parent_format)| parent_format != format) {
@@ -259,6 +261,7 @@ fn snapshot_media(
     let expected_ext = match format {
         MediumFormat::Vdi => "vdi",
         MediumFormat::Vhd => "vhd",
+        MediumFormat::Vmdk => "vmdk",
     };
     if !leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(expected_ext)) {
         return Err(SNAPSHOT_DISK);
@@ -713,6 +716,33 @@ mod tests {
         assert!(read(mixed_chain.as_bytes()).is_err());
         let bad_ext = xml.replace(r#"location="Snapshots/sys-cur.vhd""#, r#"location="Snapshots/sys-cur.vdi""#);
         assert!(read(bad_ext.as_bytes()).is_err());
+
+        // Cold VMDK snapshot chains (including alongside VDI/VHD slots) are accepted; mixing inside one chain is refused.
+        let vmdk_xml =
+            xml.replace(r#"location="sys.vhd" format="VHD""#, r#"location="sys.vmdk" format="VMDK""#).replace(
+                r#"location="Snapshots/sys-cur.vhd" format="VHD""#,
+                r#"location="Snapshots/sys-cur.vmdk" format="VMDK""#,
+            );
+        let parsed_vmdk = read(vmdk_xml.as_bytes()).unwrap().snapshots.unwrap();
+        let vmdk_fmt =
+            |id: &str| parsed_vmdk.media.iter().find(|m| m.id == id.parse::<MachineId>().unwrap()).unwrap().format;
+        assert_eq!(vmdk_fmt(S_BASE), MediumFormat::Vmdk);
+        assert_eq!(vmdk_fmt(S_CUR), MediumFormat::Vmdk);
+        assert_eq!(vmdk_fmt(D_BASE), MediumFormat::Vdi);
+        let mixed_vmdk = vmdk_xml.replace(
+            r#"location="Snapshots/sys-cur.vmdk" format="VMDK""#,
+            r#"location="Snapshots/sys-cur.vdi" format="VDI""#,
+        );
+        assert!(read(mixed_vmdk.as_bytes()).is_err());
+
+        // VirtualBox's conventional braced-UUID snapshot filenames and ordinary local filenames are accepted.
+        let braced = xml
+            .replace(r#"location="sys.vhd""#, r#"location="Büro (1).vhd""#)
+            .replace(r#"location="Snapshots/sys-cur.vhd""#, &format!(r#"location="Snapshots/{S_CUR}.vhd""#))
+            .replace(r#"location="data.vdi""#, r#"location="_lab.vdi""#)
+            .replace(r#"location="Snapshots/data-cur.vdi""#, &format!(r#"location="Snapshots/{D_CUR}.vdi""#));
+        let parsed_braced = read(braced.as_bytes()).unwrap();
+        assert_eq!(parsed_braced.files, vec![format!("Snapshots/{S_CUR}.vhd"), format!("Snapshots/{D_CUR}.vdi")]);
     }
 }
 

@@ -3,7 +3,7 @@
 //! before the guest runs again, so a saved state is never loaded twice. Nothing is written into the
 //! disk image, so this works with either firmware and leaves the snapshot list alone.
 use super::{Boot, Instance, Monitor, checked_path, execute, lock, log, regular, request, text, wants_tpm};
-use boxcraft_model::MachineId;
+use boxcraft_model::{Definition, MachineId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -149,6 +149,13 @@ impl Launch {
         }
     }
 
+    /// The definition with the guest agent channel this start had, when it is left to the guest's label. Another
+    /// BoxCraft version may read the label differently, and the saved memory needs the same hardware.
+    pub(super) fn agent_kept(&self, config: &Definition) -> Definition {
+        let had = self.args.iter().any(|arg| super::AGENT.last().is_some_and(|port| arg == port));
+        Definition { guest_agent: config.guest_agent.or(Some(had)), ..config.clone() }
+    }
+
     /// Best effort: a session without this record still runs, and says so when asked to suspend.
     pub(super) fn record(&self, dir: &Path) {
         if let Err(error) = write(dir, LAUNCH, self) {
@@ -257,6 +264,21 @@ fn finish(stream: &mut Monitor) -> Result<(), String> {
     }
 }
 
+pub(super) const OPTICAL_EJECTED: &str = "its optical disc was ejected while it ran";
+
+pub(super) fn optical_ejected_error(had_optical: bool, blocks: &Value) -> Option<String> {
+    if had_optical
+        && blocks
+            .as_array()
+            .is_some_and(|devices| !devices.iter().any(|d| d["removable"] == true && d["inserted"].is_object()))
+    {
+        return Some(format!(
+            "This guest cannot be suspended to disk because {OPTICAL_EJECTED}. Shut it down instead."
+        ));
+    }
+    None
+}
+
 impl Instance {
     /// Save the guest's memory and devices to the machine folder and stop QEMU. A failure before the
     /// state is complete leaves the guest running as it was. The disk is not written by this.
@@ -287,6 +309,12 @@ impl Instance {
             Some("paused") => true,
             other => return Err(format!("A guest in state {} cannot be suspended.", other.unwrap_or("unknown"))),
         };
+        if launch.optical.is_some()
+            && let Ok(blocks) = request(&mut stream, "query-block")
+            && let Some(err) = optical_ejected_error(true, &blocks)
+        {
+            return Err(err);
+        }
         let qemu = version(&mut stream)?;
         // An earlier state is gone before a new one is written, so a half-written file never counts.
         discard(&self.dir)?;
@@ -464,4 +492,103 @@ fn the_state_files_are_never_followed_through_a_link() {
     assert!(!saved(dir.path()));
     assert!(discard(dir.path()).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"kept");
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_agent_channel_its_label_had_when_it_was_suspended() {
+    for guest in ["Debian", "Windows XP"] {
+        let config = Definition { guest: guest.into(), ..Default::default() };
+        assert!(launch(&super::AGENT).agent_kept(&config).agent_channel(), "{guest}");
+        assert!(!launch(&["-S"]).agent_kept(&config).agent_channel(), "{guest}");
+        // A choice made for the machine is a setting like any other.
+        let chosen = Definition { guest_agent: Some(false), ..config };
+        assert!(!launch(&super::AGENT).agent_kept(&chosen).agent_channel(), "{guest}");
+    }
+}
+
+#[test]
+fn ejecting_an_optical_disc_blocks_suspend_and_empty_tray_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run: Instance = serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":true})).unwrap();
+    let run = Instance { dir: dir.path().into(), ..run };
+    Launch { token: id, optical: Some(PathBuf::from("/tmp/disc.iso")), ..launch(&["qemu"]) }.record(dir.path());
+    block(dir.path(), OPTICAL_EJECTED);
+    let err = run.suspend().unwrap_err();
+    assert!(err.contains("optical disc was ejected while it ran"), "{err}");
+
+    let empty_tray = json!([{"removable": true}]);
+    let inserted = json!([{"removable": true, "inserted": {"file": "/tmp/disc.iso"}}]);
+    assert!(optical_ejected_error(true, &empty_tray).is_some_and(|m| m.contains(OPTICAL_EJECTED)));
+    assert!(optical_ejected_error(true, &inserted).is_none());
+    assert!(optical_ejected_error(false, &empty_tray).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn qmp_eject_and_guest_ejected_tray_both_refuse_suspend() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run: Instance = serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":true})).unwrap();
+    let run = Instance { dir: dir.path().into(), ..run };
+    let initial = Launch { token: id, optical: Some(PathBuf::from("/tmp/disc.iso")), ..launch(&["qemu"]) };
+    initial.record(dir.path());
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "managed::a_process_that_waits", &run.name()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(dir.path().join("qemu.pid"), child.id().to_string()).unwrap();
+    let seen = (0..100).any(|_| {
+        let up = run.running();
+        if !up {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        up
+    });
+    assert!(seen);
+
+    let listener = UnixListener::bind(dir.path().join("commands")).unwrap();
+    let session_name = run.name();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            writeln!(stream, r#"{{"QMP":{{"version":{{}}}}}}"#).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let reply = match req["execute"].as_str() {
+                    Some("query-name") => json!({"return":{"name": session_name}}),
+                    Some("query-status") => json!({"return":{"status":"running"}}),
+                    Some("query-block") => json!({"return":[{"removable":true}]}),
+                    _ => json!({"return":{}}),
+                };
+                writeln!(stream, "{reply}").unwrap();
+            }
+        }
+    });
+
+    // 1. Ejecting through Instance::control records the suspend blocker.
+    run.control(super::Control::Eject).unwrap();
+    let blocked = run.suspend().unwrap_err();
+    assert!(blocked.contains(OPTICAL_EJECTED), "{blocked}");
+
+    // 2. Without a recorded blocker (e.g. guest-initiated eject), suspend inspects query-block.
+    initial.record(dir.path());
+    let detected = run.suspend().unwrap_err();
+    assert!(detected.contains(OPTICAL_EJECTED), "{detected}");
+
+    let _ = server.join();
+    let _ = child.kill();
+    let _ = child.wait();
 }

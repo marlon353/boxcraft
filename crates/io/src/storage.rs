@@ -4,15 +4,23 @@ use super::Error;
 use boxcraft_model::{Disk, Library, Machine, MachineId};
 use std::path::{Path, PathBuf};
 
+mod archive;
 #[cfg(qcow_store)]
 mod disk_export;
 #[cfg(qcow_store)]
 mod folder;
 #[cfg(qcow_store)]
 mod os;
+#[cfg(qcow_store)]
+mod snapshot_preview;
 pub mod tree;
 #[cfg(qcow_store)]
 mod tx;
+
+pub use archive::{
+    ARCHIVE_EXTENSION, ArchiveExportOptions, ArchiveManifest, ArchiveSummary, inspect_archive, is_archive_path,
+    sanitize_definition,
+};
 
 /// A UEFI disk's snapshots each keep the variables file as it was when the snapshot was taken,
 /// in this folder, named by the snapshot's name in hexadecimal.
@@ -244,6 +252,22 @@ impl DiskLease {
         disk_export::export_appliance(self, config, destination, mode, tpm_left_out)
     }
 
+    /// Export a portable native `.boxcraft` archive carrying all disks, offline snapshot DAG,
+    /// sanitized portable machine metadata, and optional UEFI variables.
+    #[cfg(qcow_store)]
+    pub fn export_archive(
+        &self,
+        config: &boxcraft_model::Definition,
+        destination: &Path,
+        options: ArchiveExportOptions,
+    ) -> Result<(PathBuf, ArchiveManifest), Error> {
+        #[cfg(not(target_os = "linux"))]
+        if self.native.is_some() {
+            return qemu_only();
+        }
+        archive::export_archive(self, config, destination, options)
+    }
+
     pub fn snapshot(self, name: &str, action: SnapshotAction) -> Result<(), Error> {
         platform::snapshot(&self, name, action)
     }
@@ -346,6 +370,7 @@ fn only_exact_timestamp_names_count_as_automatic() {
     }
 }
 
+#[derive(Debug)]
 pub struct VirtualBoxMetadata {
     pub name: String,
     /// Only the Arm platform identifies a specific architecture; x86 bitness still needs a choice.
@@ -459,6 +484,43 @@ pub struct DisposableOverlays {
     pub efi: Option<(PathBuf, PathBuf)>,
 }
 
+/// Import a verified `.boxcraft` portable native archive into a new powered-off machine folder.
+#[cfg(qcow_store)]
+pub fn import_archive(
+    library_path: &Path,
+    previous: &Library,
+    archive_path: &Path,
+    name_override: Option<String>,
+) -> Result<(Library, MachineId, ArchiveSummary), Error> {
+    archive::import_archive(library_path, previous, archive_path, name_override)
+}
+
+#[cfg(not(qcow_store))]
+pub fn import_archive(
+    _: &Path,
+    _: &Library,
+    _: &Path,
+    _: Option<String>,
+) -> Result<(Library, MachineId, ArchiveSummary), Error> {
+    Err(Error::Disk("Importing a portable archive requires a QEMU host".into()))
+}
+
+#[cfg(qcow_store)]
+fn check_export_pid(dir: &Path, what: &str) -> Result<(), Error> {
+    // A crashed BoxCraft session leaves both runtime.json and a stale qemu.pid; the caller holds
+    // this disk's exclusive lease and verifies via runtime.json that no QEMU process runs.
+    // A stray qemu.pid without a regular runtime.json cannot be verified as stopped.
+    let pid = match std::fs::symlink_metadata(dir.join("qemu.pid")) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if pid && !std::fs::symlink_metadata(dir.join("runtime.json")).is_ok_and(|meta| meta.is_file()) {
+        return Err(Error::Disk(format!("Confirm the VM has shut down normally before exporting its {what}")));
+    }
+    Ok(())
+}
+
 /// Create the disk of the host's own engine: a raw image for Apple's framework, a VHDX for Hyper-V.
 #[cfg(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64")))]
 pub use native::allocate as allocate_native;
@@ -475,8 +537,9 @@ pub use platform::{
 };
 pub use platform::{
     allocate, apply_restored_hardware, copy_disk, copy_disk_with_mode, deletable_unlisted, delete_unlisted, directory,
-    engine, folder_disk, hold_for_removal, import_disk, lease, open_raw_appliance, open_standalone_disk,
-    open_virtualbox, open_vmware, pending_clone, purge_snapshot_meta,
+    engine, finish_kept_restore, folder_disk, hold_for_removal, import_disk, kept_restored_hardware, lease,
+    lease_for_restore, open_libvirt, open_raw_appliance, open_standalone_disk, open_virtualbox, open_vmware,
+    pending_clone, purge_snapshot_meta,
 };
 #[cfg(not(qcow_store))]
 pub use platform::{clean_disposable, prepare_disposable};
@@ -529,6 +592,9 @@ mod platform {
     pub fn open_vmware(_: &Path) -> Result<(super::RawAppliance, super::VirtualBoxMetadata), Error> {
         unsupported()
     }
+    pub fn open_libvirt(_: &Path) -> Result<(Vec<super::RawAppliance>, super::VirtualBoxMetadata), Error> {
+        unsupported()
+    }
     pub fn open_standalone_disk(_: &Path) -> Result<super::RawAppliance, Error> {
         unsupported()
     }
@@ -579,6 +645,18 @@ mod platform {
     pub fn lease(_: &Path, _: &Machine) -> Result<DiskLease, Error> {
         unsupported()
     }
+    pub fn kept_restored_hardware(
+        _: &Path,
+        _: MachineId,
+    ) -> Result<Option<(String, boxcraft_model::SnapshotHardware)>, Error> {
+        Ok(None)
+    }
+    pub fn lease_for_restore(_: &Path, _: &Machine) -> Result<DiskLease, Error> {
+        unsupported()
+    }
+    pub fn finish_kept_restore(_: &Path, _: &Machine) -> Result<(), Error> {
+        Ok(())
+    }
     pub fn pending_clone(_: &Path, _: MachineId) -> Result<(Machine, DiskLease), Error> {
         unsupported()
     }
@@ -596,6 +674,9 @@ mod platform {
     }
     impl super::RemovalHold {
         pub fn deletable(&self) -> Result<(), Error> {
+            unsupported()
+        }
+        pub fn retire_pending(&self) -> Result<(), Error> {
             unsupported()
         }
     }
@@ -631,10 +712,12 @@ mod platform {
     use std::process::{Command, Stdio};
 
     const GIB: u64 = 1024 * 1024 * 1024;
-    const IMAGE: &str = "disk.qcow2";
-    const SPEC: &str = "spec.json";
-    const PENDING_CLONE: &str = "clone.pending.json";
-    const VARS: &str = "vars.fd";
+    pub(super) const IMAGE: &str = "disk.qcow2";
+    pub(super) const SPEC: &str = "spec.json";
+    pub(super) const PENDING_CLONE: &str = "clone.pending.json";
+    // A pending clone holds a complete machine, including up to 2,000 Unicode notes characters.
+    pub(super) const MAX_PENDING_CLONE_BYTES: u64 = 64 * 1024;
+    pub(super) const VARS: &str = "vars.fd";
     /// The variables file a Secure Boot change replaced, named for the setting it belongs to.
     /// One at most is kept, until the next successful start.
     const KEPT_VARS: [(SecureBoot, &str); 3] = [
@@ -652,15 +735,15 @@ mod platform {
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Spec {
-        version: u32,
-        machine: MachineId,
-        disk: Disk,
-        code: Option<String>,
+    pub(super) struct Spec {
+        pub version: u32,
+        pub machine: MachineId,
+        pub disk: Disk,
+        pub code: Option<String>,
         // Left out while off, so a disk without Secure Boot keeps the spec it always had and a
         // build that predates the setting refuses a disk it could not start correctly.
         #[serde(default, skip_serializing_if = "SecureBoot::is_off")]
-        secure_boot: SecureBoot,
+        pub secure_boot: SecureBoot,
     }
 
     pub fn directory(path: &Path, id: MachineId) -> Result<PathBuf, Error> {
@@ -940,14 +1023,15 @@ mod platform {
             stage
         } else {
             free_space(&lease.dir, fs::metadata(&lease.image)?.len().saturating_add(GIB))?;
-            let stage = tempfile::Builder::new().prefix("encrypting-").tempfile_in(&lease.dir)?;
+            let (stage, file) = os::StagedFile::create(&lease.dir, tx::TX_ENCRYPT)?;
+            drop(file);
             let mut cmd = tool("convert");
             cmd.args(["-f", "qcow2", "-O", "qcow2"]);
             if new.is_some() {
                 cmd.args(["-o", "encrypt.format=luks,encrypt.key-secret=new"]);
             }
             feed(cmd.arg(&source).arg(stage.path()), old.or(new))?;
-            stage.into_temp_path()
+            stage
         };
         os::flush(&stage)?;
         let staged = if new.is_some() { keyed(&stage, "new")? } else { plain(&stage)? };
@@ -958,7 +1042,7 @@ mod platform {
             return Err(Error::Disk("Unexpected result. Original disk preserved.".into()));
         }
         recheck(&lease)?;
-        stage.persist(&lease.image).map_err(|e| e.error)?;
+        stage.replace(&lease.image)?;
         os::sync_dir(&lease.dir)?;
         Ok(())
     }
@@ -967,7 +1051,7 @@ mod platform {
         Ok(inspect_details(image, disk)?.into_iter().map(|snapshot| snapshot.name).collect())
     }
 
-    fn inspect_details(image: &Path, disk: &Disk) -> Result<Vec<OnDisk>, Error> {
+    pub(super) fn inspect_details(image: &Path, disk: &Disk) -> Result<Vec<OnDisk>, Error> {
         // Reject non-standalone images before asking a provider to parse or follow references.
         let mut header = [0; 104];
         private_file(image)?.read_exact(&mut header)?;
@@ -1203,6 +1287,54 @@ mod platform {
         Ok((read_standalone(Path::new(&vm.file), medium)?, vm.settings))
     }
 
+    /// Read one cold libvirt/QEMU domain XML file and validate each referenced local disk file
+    /// owned by this user without links, decoding in process by declared driver format.
+    pub fn open_libvirt(path: &Path) -> Result<(Vec<RawAppliance>, super::VirtualBoxMetadata), Error> {
+        const CHOOSE: Error = Error::Appliance("Choose a local libvirt domain .xml file");
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) {
+            return Err(CHOOSE);
+        }
+        let mut descriptor = source_file(path)?;
+        if !os::owned(&descriptor.metadata()?) {
+            return Err(Error::Appliance("Choose a regular libvirt domain XML file you own, without links"));
+        }
+        let source = stamp(&descriptor)?;
+        let vm = crate::appliance::libvirt::read(&mut descriptor)?;
+        if source != stamp(&descriptor)? {
+            return Err(Error::Appliance("Libvirt domain XML changed during import"));
+        }
+        let disks = vm
+            .disks
+            .iter()
+            .map(|spec| {
+                let medium = source_file(&spec.path).map_err(|error| match error {
+                    Error::File(io)
+                        if matches!(
+                            io.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        Error::Disk(format!(
+                            "Cannot read libvirt disk {}: {io}. If the disk moved, update its path in a copy of the XML. In a Flatpak sandbox, import the standalone disk file directly or use a non-Flatpak build.",
+                            spec.path.display()
+                        ))
+                    }
+                    other => other,
+                })?;
+                if !os::owned(&medium.metadata()?) {
+                    return Err(Error::Appliance("Choose regular libvirt disk files you own, without links"));
+                }
+                read_disk_with_format(spec.format.as_str(), medium)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        for (index, disk) in disks.iter().enumerate() {
+            if disks[..index].iter().any(|other| disk.source_stamp.same_file(&other.source_stamp)) {
+                return Err(Error::Appliance("Multiple libvirt disk entries reference the same source file"));
+            }
+        }
+        Ok((disks, vm.settings))
+    }
+
     pub fn open_standalone_disk(path: &Path) -> Result<RawAppliance, Error> {
         read_standalone(path, source_file(path)?)
     }
@@ -1211,6 +1343,7 @@ mod platform {
     enum SharedSnapshotLayer {
         Vdi(std::sync::Arc<crate::appliance::vdi::SharedLayer>),
         Vhd(std::sync::Arc<crate::appliance::vhd::SharedLayer>),
+        Vmdk(std::sync::Arc<crate::appliance::vmdk::SharedLayer>),
     }
 
     fn read_snapshot_chain(
@@ -1276,6 +1409,24 @@ mod platform {
                         remaining_budget,
                     )?)
                 }
+                (MediumFormat::Vmdk, None) => {
+                    SharedSnapshotLayer::Vmdk(crate::appliance::vmdk::SharedLayer::open_chain(
+                        std::sync::Arc::clone(file),
+                        before.length,
+                        medium.id,
+                        None,
+                        remaining_budget,
+                    )?)
+                }
+                (MediumFormat::Vmdk, Some(SharedSnapshotLayer::Vmdk(parent))) => {
+                    SharedSnapshotLayer::Vmdk(crate::appliance::vmdk::SharedLayer::open_chain(
+                        std::sync::Arc::clone(file),
+                        before.length,
+                        medium.id,
+                        Some(parent),
+                        remaining_budget,
+                    )?)
+                }
                 _ => {
                     return Err(Error::Appliance("VirtualBox snapshot chain mixes incompatible disk formats"));
                 }
@@ -1296,6 +1447,10 @@ mod platform {
                 let decoder = crate::appliance::vhd::ChainDecoder::new(head);
                 (decoder.virtual_size(), Box::new(decoder))
             }
+            SharedSnapshotLayer::Vmdk(head) => {
+                let decoder = crate::appliance::vmdk::ChainDecoder::new(head);
+                (decoder.virtual_size(), Box::new(decoder))
+            }
         };
         let (file, source_stamp) = opened.get(&leaf_id).ok_or(Error::Appliance("Missing VirtualBox disk source"))?;
         Ok(RawAppliance {
@@ -1310,9 +1465,13 @@ mod platform {
         })
     }
 
-    fn read_standalone(path: &Path, mut file: File) -> Result<RawAppliance, Error> {
-        let source_stamp = stamp(&file)?;
+    fn read_standalone(path: &Path, file: File) -> Result<RawAppliance, Error> {
         let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+        read_disk_with_format(extension, file)
+    }
+
+    fn read_disk_with_format(extension: &str, mut file: File) -> Result<RawAppliance, Error> {
+        let source_stamp = stamp(&file)?;
         // A standalone raw file records no configuration and needs no decoder. Only the existing
         // raw copy path can give its bytes to qemu-img, always with an explicit input format.
         if extension.eq_ignore_ascii_case("img") || extension.eq_ignore_ascii_case("raw") {
@@ -1335,7 +1494,10 @@ mod platform {
                 snapshots: None,
             });
         }
-        let (bytes, decoder): (u64, Box<dyn Read + Send>) = if extension.eq_ignore_ascii_case("vdi") {
+        let (bytes, decoder): (u64, Box<dyn Read + Send>) = if extension.eq_ignore_ascii_case("qcow2") {
+            let decoder = crate::appliance::qcow2::Decoder::open(file.try_clone()?, source_stamp.length)?;
+            (decoder.virtual_size(), Box::new(decoder))
+        } else if extension.eq_ignore_ascii_case("vdi") {
             let decoder = crate::appliance::vdi::Decoder::open(file.try_clone()?, source_stamp.length)?;
             (decoder.virtual_size(), Box::new(decoder))
         } else if extension.eq_ignore_ascii_case("vhd") {
@@ -1344,7 +1506,7 @@ mod platform {
             let decoder = crate::appliance::vmdk::Decoder::open_standalone(file.try_clone()?, source_stamp.length)?;
             (decoder.virtual_size(), Box::new(decoder))
         } else {
-            return Err(Error::Appliance("Choose a standalone .img, .raw, .vdi, .vhd or sparse .vmdk disk"));
+            return Err(Error::Appliance("Choose a standalone .img, .raw, .qcow2, .vdi, .vhd or sparse .vmdk disk"));
         };
         if source_stamp != stamp(&file)? {
             return Err(Error::Disk("Source disk changed during import; no machine was registered".into()));
@@ -1559,7 +1721,7 @@ mod platform {
     // Standalone QCOW2 v3 image eligible for full-history cloning: allows internal snapshots and
     // compression/extended-L2 flags while forbidding backing files, encryption, dirty/corrupt flags
     // and external data files.
-    fn full_history_clone_header(header: &[u8; 104]) -> bool {
+    pub(super) fn full_history_clone_header(header: &[u8; 104]) -> bool {
         let incompatible = u64::from_be_bytes(header[72..80].try_into().unwrap());
         &header[..8] == b"QFI\xfb\x00\x00\x00\x03"
             && header[8..20] == [0; 12]
@@ -1784,7 +1946,7 @@ mod platform {
 
     // Image conversion and verification can take minutes. Writers that ignore
     // BoxCraft's advisory lock may have replaced the inventory in that time.
-    fn commit_volume(
+    pub(super) fn commit_volume(
         path: &Path,
         previous: &Library,
         next: &Library,
@@ -1799,7 +1961,7 @@ mod platform {
         })
     }
 
-    fn clear_pending(dir: &Path) -> Result<(), Error> {
+    pub(super) fn clear_pending(dir: &Path) -> Result<(), Error> {
         match fs::remove_file(dir.join(PENDING_CLONE)) {
             Ok(()) => os::sync_dir(dir)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1821,9 +1983,50 @@ mod platform {
         Ok(())
     }
 
+    fn is_standalone_qcow2_header(header: &[u8; 104]) -> bool {
+        &header[..8] == b"QFI\xfb\x00\x00\x00\x03" && header[8..20] == [0; 12] && header[72..80] == [0; 8]
+    }
+
+    fn probe_result_is_in_use(result: &Result<Vec<u8>, Error>) -> bool {
+        matches!(result, Err(Error::Disk(message)) if message == IN_USE)
+    }
+
+    /// Refuse removing or deleting a QEMU machine folder while an external/detached QEMU process
+    /// holds an image write lock on its system disk or any data disk, even if no BoxCraft process
+    /// holds `spec.json`. Missing, truncated, or damaged images are skipped so broken folders can
+    /// still be removed or deleted, and non-standalone QCOW2 headers are never passed to `qemu-img`.
+    fn check_qemu_images_unlocked(dir: &Path, nothing: &str) -> Result<(), Error> {
+        let mut images = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if name == IMAGE || (name.starts_with("data-") && name.ends_with(".qcow2")) {
+                images.push(entry.path());
+            }
+        }
+        for image in images {
+            let Ok(mut file) = private_file(&image) else { continue };
+            let mut header = [0; 104];
+            if file.read_exact(&mut header).is_err() || !is_standalone_qcow2_header(&header) {
+                continue;
+            }
+            drop(file);
+            // Never pass -U: if another process holds QEMU's write lock on the image, qemu-img
+            // reports `IN_USE` without mutating the file. Other failures (such as a damaged body
+            // or missing qemu-img) are ignored so removal of a damaged folder still succeeds.
+            if probe_result_is_in_use(&command(&["info", "--output=json", "-f", "qcow2", "--"], &image)) {
+                return Err(Error::Disk(format!(
+                    "This disk is in use by a running guest or another BoxCraft. {nothing}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// A machine's folder with the lock on its identity file held, which a running guest or another BoxCraft
-    /// working on the disk holds instead. Neither the image nor the firmware is read, so a folder whose image
-    /// is damaged or whose firmware is gone can still be removed or deleted.
+    /// working on the disk holds instead. For a QEMU folder, standalone QCOW2 images are also probed for an
+    /// active QEMU write lock so a detached QEMU process blocks removal and deletion, while missing or
+    /// damaged images and missing firmware do not.
     pub fn hold_for_removal(path: &Path, id: MachineId) -> Result<super::RemovalHold, Error> {
         let nothing = "Nothing was deleted.";
         let dir = directory(path, id)?;
@@ -1860,6 +2063,9 @@ mod platform {
             return Err(Error::Disk(format!("Disk identity does not match its folder. {nothing}")));
         }
         let efi = engine == Engine::Qemu && spec["disk"]["firmware"] == "uefi";
+        if engine == Engine::Qemu {
+            check_qemu_images_unlocked(&dir, nothing)?;
+        }
         Ok(super::RemovalHold { dir, engine, efi, _lock: lock })
     }
 
@@ -1869,6 +2075,15 @@ mod platform {
         pub fn deletable(&self) -> Result<(), Error> {
             private_folders(&self.dir)?;
             super::folder::check(&self.dir, self.engine, self.efi)
+        }
+
+        /// Clear any leftover `clone.pending.json` marker from a previously registered machine before
+        /// forgetting its definition, so removing a machine can never make it recoverable again.
+        pub fn retire_pending(&self) -> Result<(), Error> {
+            if self.engine == Engine::Qemu {
+                clear_pending(&self.dir)?;
+            }
+            Ok(())
         }
     }
 
@@ -1952,7 +2167,7 @@ mod platform {
     /// Existing files serialize a bare `Machine`, which parses as `Legacy` with strict import checks.
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(untagged)]
-    enum PendingMarker {
+    pub(super) enum PendingMarker {
         Clone { machine: Machine, allow_unknown_parents: bool },
         Legacy(Machine),
     }
@@ -1972,17 +2187,18 @@ mod platform {
         let dir = directory(path, id)?;
         let marker = dir.join(PENDING_CLONE);
         let read = || -> Result<(Machine, bool), Error> {
-            let file = private_file(&marker)?;
-            if file.metadata()?.len() > 4096 {
+            let mut bytes = Vec::new();
+            private_file(&marker)?.take(MAX_PENDING_CLONE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_PENDING_CLONE_BYTES {
                 return Err(Error::Disk("Oversized clone metadata".into()));
             }
-            Ok(serde_json::from_reader::<_, PendingMarker>(file)?.into_parts())
+            Ok(serde_json::from_slice::<PendingMarker>(&bytes)?.into_parts())
         };
         let (machine, allow_unknown_parents) = read()?;
         if machine.id != id || machine.disk.is_none() || !machine.forwards.is_empty() || !machine.shares.is_empty() {
             return Err(Error::Disk("Invalid pending clone identity or settings".into()));
         }
-        Library { machines: vec![machine.clone()] }.validate()?;
+        machine.validate_standalone()?;
         let pending = lease_or_grow(path, &machine, None)?;
         if (machine.clone(), allow_unknown_parents) != read()? {
             return Err(Error::Disk("Pending clone changed. Reload before recovery.".into()));
@@ -2239,7 +2455,7 @@ mod platform {
 
     /// Write a new private variables file. It is always raw: a qcow2 template is converted once,
     /// so QEMU never has to probe a guest-writable file. With `raw`, the source is copied as it is.
-    fn write_vars(template: &Path, target: &Path, raw: bool) -> Result<(), Error> {
+    pub(super) fn write_vars(template: &Path, target: &Path, raw: bool) -> Result<(), Error> {
         let mut vars = os::create_new(target)?;
         match firmware::image(template)? {
             (firmware::Format::Qcow2, size) if !raw => {
@@ -2288,22 +2504,22 @@ mod platform {
                 .ok_or_else(|| Error::Disk(firmware::missing(target)))?;
             let kept = |mode| lease.dir.join(KEPT_VARS.iter().find(|(m, _)| *m == mode).expect("every mode").1);
             let size = firmware::image(&pair.vars)?.1;
-            let stage = tempfile::Builder::new().prefix("vars-").tempfile_in(&lease.dir)?.into_temp_path();
-            fs::remove_file(&stage)?;
+            let stage = os::StagedFile::prepare(&lease.dir, tx::TX_VARS_STAGE)?;
             // The file this machine last ran with under the wanted setting, when it is still here.
             match private_file(&kept(target)) {
-                Ok(file) if file.metadata()?.len() == size => write_vars(&kept(target), &stage, true)?,
-                _ => write_vars(&pair.vars, &stage, false)?,
+                Ok(file) if file.metadata()?.len() == size => write_vars(&kept(target), stage.path(), true)?,
+                _ => write_vars(&pair.vars, stage.path(), false)?,
             }
             recheck(&lease)?;
             // A file already kept for the current setting is from a run that stopped after replacing
             // the variables: it is the one worth keeping.
             let old = kept(lease.secure_boot);
             if !old.try_exists()? {
-                let aside = tempfile::Builder::new().prefix("vars-").tempfile_in(&lease.dir)?;
-                std::io::copy(&mut private_file(vars)?, &mut aside.as_file())?;
-                aside.as_file().sync_all()?;
-                aside.persist(&old).map_err(|e| e.error)?;
+                let (aside, mut file) = os::StagedFile::create(&lease.dir, tx::TX_VARS_ASIDE)?;
+                std::io::copy(&mut private_file(vars)?, &mut file)?;
+                file.sync_all()?;
+                drop(file);
+                aside.replace(&old)?;
             }
             for other in KEPT_VARS.iter().map(|(_, name)| lease.dir.join(name)).filter(|path| *path != old) {
                 match fs::remove_file(other) {
@@ -2311,7 +2527,7 @@ mod platform {
                     _ => {}
                 }
             }
-            stage.persist(vars).map_err(|e| e.error)?;
+            stage.replace(vars)?;
             let spec = Spec {
                 version: 1,
                 machine: id,
@@ -2319,12 +2535,13 @@ mod platform {
                 code: Some(pair.code.to_string_lossy().into_owned()),
                 secure_boot: target,
             };
-            let mut journal = tempfile::Builder::new().prefix("spec-").tempfile_in(&lease.dir)?;
-            journal.write_all(&serde_json::to_vec_pretty(&spec)?)?;
-            journal.as_file().sync_all()?;
+            let (journal, mut file) = os::StagedFile::create(&lease.dir, tx::TX_SPEC)?;
+            file.write_all(&serde_json::to_vec_pretty(&spec)?)?;
+            file.sync_all()?;
             // The lease locks the old spec.json inode. Lock its replacement before it takes the name.
-            let _relock = crate::Locked::try_new(journal.as_file().try_clone()?)?;
-            os::replace(journal.into_temp_path(), &lease.dir.join(SPEC))?;
+            let _relock = crate::Locked::try_new(file.try_clone()?)?;
+            drop(file);
+            journal.replace(&lease.dir.join(SPEC))?;
             os::sync_dir(&lease.dir)?;
             Ok(())
         })
@@ -2348,9 +2565,51 @@ mod platform {
         lease_or_grow(path, machine, None)
     }
 
+    /// Pending hardware settings recorded by an interrupted snapshot restore in a kept folder, if any.
+    pub fn kept_restored_hardware(
+        path: &Path,
+        id: MachineId,
+    ) -> Result<Option<(String, boxcraft_model::SnapshotHardware)>, Error> {
+        let dir = directory(path, id)?;
+        #[cfg(not(target_os = "linux"))]
+        if super::native::owns(&dir) {
+            return Ok(None);
+        }
+        Ok(tx::read_restored_meta(&dir)?.map(|meta| (meta.snapshot, meta.hardware)))
+    }
+
+    /// Validate and lease a kept disk folder during `kept-disks --restore`, before the machine is
+    /// registered in the library again. Leaves `restored-meta.json` intact until [`finish_kept_restore`].
+    pub fn lease_for_restore(path: &Path, machine: &Machine) -> Result<DiskLease, Error> {
+        #[cfg(not(target_os = "linux"))]
+        if super::native::owns(&directory(path, machine.id)?) {
+            return super::native::lease(path, machine);
+        }
+        lease_inner(path, machine, None, true)
+    }
+
+    /// Clear `restored-meta.json` after `kept-disks --restore` has committed the machine to the library.
+    pub fn finish_kept_restore(path: &Path, machine: &Machine) -> Result<(), Error> {
+        let dir = directory(path, machine.id)?;
+        #[cfg(not(target_os = "linux"))]
+        if super::native::owns(&dir) {
+            return Ok(());
+        }
+        tx::finish_restored_hardware_for_restore(path, &dir, machine.id, &machine.config)
+    }
+
     /// With `grow_from`, the machine carries the target capacity. Accept a disk
     /// still at the old capacity, or one an interrupted run left partly grown.
     fn lease_or_grow(path: &Path, machine: &Machine, grow_from: Option<u32>) -> Result<DiskLease, Error> {
+        lease_inner(path, machine, grow_from, false)
+    }
+
+    fn lease_inner(
+        path: &Path,
+        machine: &Machine,
+        grow_from: Option<u32>,
+        restoring_kept: bool,
+    ) -> Result<DiskLease, Error> {
         let dir = directory(path, machine.id)?;
         #[cfg(not(target_os = "linux"))]
         if super::native::owns(&dir) {
@@ -2374,7 +2633,11 @@ mod platform {
         clean_disposable(&dir)?;
         tx::recover(&dir)?;
         if grow_from.is_none() && machine.disk.is_some() {
-            tx::check_restored_hardware(path, &dir, machine.id, &machine.config)?;
+            if restoring_kept {
+                tx::check_restored_hardware_for_restore(&dir, &machine.config)?;
+            } else {
+                tx::check_restored_hardware(path, &dir, machine.id, &machine.config)?;
+            }
         }
         let spec_stamp = stamp(&lock.0)?;
         let spec: Spec = serde_json::from_reader(&lock.0)?;
@@ -2689,9 +2952,14 @@ mod platform {
             )));
         }
         let mut next = library.clone();
+        let has_net = |name: &str| library.network(name).is_some();
         let machine =
             next.machines.iter_mut().find(|m| m.id == id).ok_or_else(|| Error::Disk("Missing machine".into()))?;
         restored.hardware.apply_to(&mut machine.config);
+        if machine.config.network == boxcraft_model::Network::Named && !has_net(&machine.config.virtual_network) {
+            machine.config.network = boxcraft_model::Network::Disconnected;
+            machine.config.virtual_network.clear();
+        }
         machine.validate_disk()?;
         next.validate()?;
         if next != *library {
@@ -2721,19 +2989,20 @@ mod platform {
         let result = commit_volume(path, previous, next, || {
             let lease = lease_or_grow(path, &before, None)?;
             free_space(&lease.dir, GIB)?;
-            let stage = tempfile::Builder::new().prefix("allocating-").tempfile_in(&lease.dir)?.into_temp_path();
+            let (stage, file) = os::StagedFile::create(&lease.dir, tx::TX_ALLOC_DATA)?;
+            drop(file);
             run(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuImg)
                 .args(["create", "-q", "-f", "qcow2"])
-                .arg(&stage)
+                .arg(stage.path())
                 .arg(format!("{}G", new.gib)))?;
-            private_file(&stage)?;
-            os::restrict(&stage)?;
-            if !inspect(&stage, &Disk { id: new.id, gib: new.gib, ..lease.disk.clone() })?.is_empty() {
+            private_file(stage.path())?;
+            os::restrict(stage.path())?;
+            if !inspect(stage.path(), &Disk { id: new.id, gib: new.gib, ..lease.disk.clone() })?.is_empty() {
                 return Err(Error::Disk("Unexpected snapshots on the new disk".into()));
             }
             recheck(&lease)?;
             let image = super::data_image(&lease.dir, new.id);
-            stage.persist_noclobber(&image).map_err(|e| e.error)?;
+            stage.publish_new(&image)?;
             created = Some(image);
             os::sync_dir(&lease.dir)?;
             Ok(())
@@ -2787,14 +3056,15 @@ mod platform {
                 code: lease.efi.as_ref().map(|(code, _)| code.to_string_lossy().into_owned()),
                 secure_boot: lease.secure_boot,
             };
-            let mut journal = tempfile::Builder::new().prefix("spec-").tempfile_in(&lease.dir)?;
-            journal.write_all(&serde_json::to_vec_pretty(&spec)?)?;
-            journal.as_file().sync_all()?;
+            let (journal, mut file) = os::StagedFile::create(&lease.dir, tx::TX_SPEC)?;
+            file.write_all(&serde_json::to_vec_pretty(&spec)?)?;
+            file.sync_all()?;
             // The lease locks the old spec.json inode. Lock its replacement before it takes the name.
-            let _relock = crate::Locked::try_new(journal.as_file().try_clone()?)?;
-            os::replace(journal.into_temp_path(), &lease.dir.join(SPEC))?;
+            let _relock = crate::Locked::try_new(file.try_clone()?)?;
+            drop(file);
+            journal.replace(&lease.dir.join(SPEC))?;
             published = true;
-            stage.persist(&lease.image).map_err(|e| e.error)?;
+            stage.replace(&lease.image)?;
             os::sync_dir(&lease.dir)?;
             Ok(())
         });
@@ -2807,19 +3077,25 @@ mod platform {
         }
     }
 
-    /// A private copy of an image to edit. It is closed, because qemu-img on Windows cannot open a
-    /// file this process still holds open for writing, and it is deleted unless it replaces the image.
-    fn stage_image_from(dir: &Path, image: &Path, expected_stamp: &FileStamp) -> Result<tempfile::TempPath, Error> {
+    /// A private copy of an image to edit at the known filename `staged_name`. It is closed, because
+    /// qemu-img on Windows cannot open a file this process still holds open for writing, and it is
+    /// deleted unless it replaces the target (or swept on the next open if the process is killed).
+    fn stage_image_from(
+        dir: &Path,
+        image: &Path,
+        expected_stamp: &FileStamp,
+        staged_name: &str,
+    ) -> Result<os::StagedFile, Error> {
         free_space(dir, GIB)?;
         let src = private_file(image)?;
         if stamp(&src)? != *expected_stamp {
             return Err(Error::Disk("Disk changed before snapshot preparation. Reload and retry.".into()));
         }
-        os::stage_image(dir, &src)
+        os::stage_image_as(dir, &src, staged_name)
     }
 
-    fn stage_snapshot(lease: &DiskLease) -> Result<tempfile::TempPath, Error> {
-        stage_image_from(&lease.dir, &lease.image, &lease.stamp)
+    fn stage_snapshot(lease: &DiskLease) -> Result<os::StagedFile, Error> {
+        stage_image_from(&lease.dir, &lease.image, &lease.stamp, tx::TX_STAGE_SYSTEM)
     }
 
     fn validate_restore_meta(lease: &DiskLease, name: &str) -> Result<Option<tx::RestoredMeta>, Error> {
@@ -2863,7 +3139,7 @@ mod platform {
                 probe.validate_disk().map_err(|e| {
                     Error::Disk(format!("Snapshot “{name}” has mismatched disk settings ({e}). Nothing was changed."))
                 })?;
-                Library { machines: vec![probe] }.validate().map_err(|e| {
+                Library { machines: vec![probe], ..Default::default() }.validate().map_err(|e| {
                     Error::Disk(format!(
                         "Snapshot “{name}” has invalid saved storage settings ({e}). Nothing was changed."
                     ))
@@ -3026,10 +3302,11 @@ mod platform {
 
     /// Copy `from` to a deterministic staging file `staged` inside `dir` and flush it.
     fn stage_file_copy(dir: &Path, from: &Path, staged: &str) -> Result<(), Error> {
-        let stage = tempfile::Builder::new().prefix("tx-copy-").tempfile_in(dir)?;
-        os::copy_image(dir, &private_file(from)?, stage.as_file())?;
-        stage.as_file().sync_all()?;
-        os::replace(stage.into_temp_path(), &dir.join(staged))?;
+        let (stage, file) = os::StagedFile::create(dir, tx::TX_COPY_TMP)?;
+        os::copy_image(dir, &private_file(from)?, &file)?;
+        file.sync_all()?;
+        drop(file);
+        stage.replace(&dir.join(staged))?;
         Ok(())
     }
 
@@ -3070,7 +3347,7 @@ mod platform {
                     continue;
                 }
                 let identity = Disk { id: extra.id, gib: extra.gib, ..lease.disk.clone() };
-                let stage_data = stage_image_from(&lease.dir, path, expected_stamp)?;
+                let stage_data = stage_image_from(&lease.dir, path, expected_stamp, &tx::tx_stage_data_name(extra.id))?;
                 if inspect(&stage_data, &identity)? != *have {
                     return Err(Error::Disk("Data disk snapshot list changed. Original disks preserved.".into()));
                 }
@@ -3090,13 +3367,13 @@ mod platform {
 
             recheck(lease)?;
 
-            os::replace(stage_sys, &lease.dir.join(tx::TX_SYSTEM))?;
+            stage_sys.replace(&lease.dir.join(tx::TX_SYSTEM))?;
             let mut replacements = Vec::new();
             let mut deletions = Vec::new();
 
             for (extra_id, stage_data) in staged_data {
                 let staged_name = tx::tx_data_name(extra_id);
-                os::replace(stage_data, &lease.dir.join(&staged_name))?;
+                stage_data.replace(&lease.dir.join(&staged_name))?;
                 replacements.push((staged_name, tx::data_rel_name(extra_id)));
             }
 
@@ -3171,14 +3448,14 @@ mod platform {
     }
 
     /// Where the variables file saved with snapshot `name` is kept.
-    fn saved_vars(dir: &Path, name: &str) -> PathBuf {
+    pub(super) fn saved_vars(dir: &Path, name: &str) -> PathBuf {
         let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
         dir.join(SNAPSHOT_VARS).join(format!("{hex}.fd"))
     }
 
     /// The variables file saved with snapshot `name`. A snapshot made by hand with qemu-img has none,
     /// and restoring its disk alone would pair it with the variables of another moment.
-    fn saved_vars_for(dir: &Path, vars: &Path, name: &str) -> Result<PathBuf, Error> {
+    pub(super) fn saved_vars_for(dir: &Path, vars: &Path, name: &str) -> Result<PathBuf, Error> {
         if !tx::ensure_private_subdir(dir, SNAPSHOT_VARS, false)? {
             return Err(Error::Disk(
                 "This snapshot has no saved UEFI variables, so restoring it would pair its disk with variables from another moment. Nothing was changed.".into(),
@@ -3196,12 +3473,13 @@ mod platform {
 
     /// Copy `from` over `to` through a private staging file beside `to`. The copy keeps the file's
     /// holes, since an Arm64 variables file is 64 MiB of mostly nothing.
-    fn copy_vars(from: &Path, to: &Path) -> Result<(), Error> {
+    pub(super) fn copy_vars(from: &Path, to: &Path) -> Result<(), Error> {
         let folder = to.parent().ok_or_else(|| Error::Disk("Missing machine folder".into()))?;
-        let stage = tempfile::Builder::new().prefix("vars-").tempfile_in(folder)?;
-        os::copy_image(folder, &private_file(from)?, stage.as_file())?;
-        stage.as_file().sync_all()?;
-        os::replace(stage.into_temp_path(), to)?;
+        let (stage, file) = os::StagedFile::create(folder, tx::TX_VARS_STAGE)?;
+        os::copy_image(folder, &private_file(from)?, &file)?;
+        file.sync_all()?;
+        drop(file);
+        stage.replace(to)?;
         Ok(os::sync_dir(folder)?)
     }
 
@@ -3314,6 +3592,7 @@ mod platform {
                     data_disks: vec![],
                     created: None,
                 }],
+                ..Default::default()
             };
             crate::save(&path, &before, &before).unwrap();
             crate::save(&external, &before, &changed).unwrap();
@@ -3498,6 +3777,37 @@ mod platform {
                 assert_eq!(bytes, [0; 6]);
             }
         }
+
+        #[test]
+        fn removal_lock_probe_skips_damaged_and_non_standalone_images_and_detects_in_use_errors() {
+            use super::{
+                Error, IMAGE, IN_USE, check_qemu_images_unlocked, is_standalone_qcow2_header, os,
+                probe_result_is_in_use,
+            };
+            use std::io::Write;
+            let mut valid_header = [0u8; 104];
+            valid_header[..8].copy_from_slice(b"QFI\xfb\x00\x00\x00\x03");
+            assert!(is_standalone_qcow2_header(&valid_header));
+            let mut backed_header = valid_header;
+            backed_header[15] = 1;
+            assert!(!is_standalone_qcow2_header(&backed_header));
+            let mut incompat_header = valid_header;
+            incompat_header[79] = 4;
+            assert!(!is_standalone_qcow2_header(&incompat_header));
+
+            assert!(probe_result_is_in_use(&Err(Error::Disk(IN_USE.into()))));
+            assert!(!probe_result_is_in_use(&Err(Error::Disk("Image is not in qcow2 format".into()))));
+            assert!(!probe_result_is_in_use(&Ok(Vec::new())));
+
+            let dir = tempfile::tempdir().unwrap();
+            os::create_new(&dir.path().join(IMAGE)).unwrap().write_all(b"corrupt").unwrap();
+            os::create_new(&dir.path().join("data-00000000-0000-0000-0000-000000000001.qcow2"))
+                .unwrap()
+                .write_all(&backed_header)
+                .unwrap();
+            os::create_new(&dir.path().join("notes.txt")).unwrap().write_all(b"ignored").unwrap();
+            check_qemu_images_unlocked(dir.path(), "Nothing was deleted.").unwrap();
+        }
     }
 }
 
@@ -3529,9 +3839,10 @@ mod tests {
             data_disks: vec![],
             created: None,
         };
-        let before = super::Library { machines: vec![machine.clone()] };
+        let before = super::Library { machines: vec![machine.clone()], ..Default::default() };
         let disk = super::Disk { id: super::MachineId::new_v4(), gib: 1, architecture, firmware };
-        let after = super::Library { machines: vec![super::Machine { disk: Some(disk), ..machine }] };
+        let after =
+            super::Library { machines: vec![super::Machine { disk: Some(disk), ..machine }], ..Default::default() };
         crate::save(path, &super::Library::default(), &before).unwrap();
         (before, after, id)
     }
@@ -3647,6 +3958,42 @@ mod tests {
         let image = open().image.clone();
         super::platform::snapshot_command("-c", "Manual", &image).unwrap();
         assert_eq!(shape(), "B<- C<- Auto 2026-12-21 08.31.55<C Manual<? current<Auto 2026-12-21 08.31.55");
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn rotating_an_automatic_snapshot_at_the_cap_keeps_the_tree() {
+        use super::{MAX_SNAPSHOTS, SnapshotAction, allocate, lease};
+
+        if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+            eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, after, id) = fixture(&path);
+        allocate(&path, &before, &after, id).unwrap();
+        let open = || lease(&path, &after.machines[0]).unwrap();
+        const OLD: &str = "Auto 2026-12-20 08.31.55";
+        const NEW: &str = "Auto 2026-12-21 08.31.55";
+        for index in 0..MAX_SNAPSHOTS - 1 {
+            open().snapshot(&format!("Manual {index:03}"), SnapshotAction::Create).unwrap();
+        }
+        open().describe_snapshot("Manual 010", "Keep these notes").unwrap();
+        open().auto_snapshot(OLD, 1).unwrap();
+        assert_eq!(open().snapshot_tree().unwrap().nodes.len(), MAX_SNAPSHOTS);
+        assert_eq!(open().auto_snapshot(NEW, 1).unwrap(), [OLD]);
+
+        let tree = open().snapshot_tree().unwrap();
+        assert_eq!(tree.nodes.len(), MAX_SNAPSHOTS);
+        assert!(tree.note.is_none());
+        assert!(tree.node(OLD).is_none());
+        let manual = tree.node("Manual 010").unwrap();
+        assert_eq!(manual.description, "Keep these notes");
+        assert_eq!(manual.parent.as_deref(), Some("Manual 009"));
+        let last_manual = format!("Manual {:03}", MAX_SNAPSHOTS - 2);
+        assert_eq!(tree.node(NEW).unwrap().parent.as_deref(), Some(last_manual.as_str()));
+        assert_eq!(tree.current.parent.as_deref(), Some(NEW));
     }
 
     /// A UEFI disk's snapshots keep its variables file, over the real qemu-img and this computer's
@@ -3980,6 +4327,44 @@ mod tests {
 
     #[cfg(qcow_store)]
     #[test]
+    fn pending_clone_recovers_long_notes_in_both_marker_formats() {
+        use super::{allocate, directory, os, pending_clone, platform::MAX_PENDING_CLONE_BYTES};
+        use std::io::Write;
+
+        if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+            eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, mut after, id) = fixture(&path);
+        after.machines[0].config.notes = "機".repeat(2000);
+        allocate(&path, &before, &after, id).unwrap();
+        let marker = directory(&path, id).unwrap().join("clone.pending.json");
+        let machine = &after.machines[0];
+        for payload in [
+            serde_json::to_vec(machine).unwrap(),
+            serde_json::to_vec(&serde_json::json!({ "machine": machine, "allow_unknown_parents": true })).unwrap(),
+        ] {
+            assert!(payload.len() > 4096);
+            os::create_new(&marker).unwrap().write_all(&payload).unwrap();
+            let (recovered, lease) = pending_clone(&path, id).unwrap();
+            assert_eq!(&recovered, machine);
+            drop(lease);
+            std::fs::remove_file(&marker).unwrap();
+        }
+
+        // A file over the limit is refused even when its JSON would otherwise be valid.
+        let mut over_limit = serde_json::to_vec(machine).unwrap();
+        over_limit.resize(MAX_PENDING_CLONE_BYTES as usize + 1, b' ');
+        os::create_new(&marker).unwrap().write_all(&over_limit).unwrap();
+        assert!(
+            matches!(pending_clone(&path, id), Err(super::Error::Disk(reason)) if reason == "Oversized clone metadata")
+        );
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
     fn pending_full_history_clone_allows_unknown_parents_while_legacy_imports_still_require_tree() {
         use super::{CloneMode, SnapshotAction, allocate, copy_disk_with_mode, lease, pending_clone};
         if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
@@ -4035,5 +4420,57 @@ mod tests {
         std::io::Write::write_all(&mut corrupt, b"{not valid json").unwrap();
         drop(corrupt);
         assert!(pending_clone(&path, copy_id).is_err());
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn crash_leftovers_from_snapshot_staging_are_cleaned_and_allow_machine_deletion() {
+        use super::{SnapshotAction, allocate, delete_unlisted, hold_for_removal, lease, os, tx};
+        use std::io::Write;
+        if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+            eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lab.json");
+        let (before, after, id) = fixture(&path);
+        allocate(&path, &before, &after, id).unwrap();
+        let dir = super::directory(&path, id).unwrap();
+
+        // Simulate a kill at each snapshot staging point: image copy, metadata temp,
+        // snapshots.json atomic temp, journal temp, restored-meta temp, copy temp.
+        let leftovers = [
+            tx::TX_STAGE_SYSTEM,
+            tx::TX_SAVE_META_TMP,
+            ".snapshots.json.9999-0.craft_tmp",
+            tx::TX_JOURNAL_TMP,
+            tx::TX_RESTORED_META_TMP,
+            tx::TX_COPY_TMP,
+        ];
+        for name in leftovers {
+            os::create_new(&dir.join(name)).unwrap().write_all(b"partial").unwrap();
+        }
+        // Even before another snapshot runs, deletion recognizes BoxCraft's own crash leftovers.
+        hold_for_removal(&path, id).unwrap().deletable().unwrap();
+
+        // The next snapshot operation sweeps every leftover under the disk lock.
+        lease(&path, &after.machines[0]).unwrap().snapshot("s2", SnapshotAction::Create).unwrap();
+        for name in leftovers {
+            assert!(!dir.join(name).exists(), "{name} survived next snapshot");
+        }
+
+        // Foreign files still stay untouched and block deleting the machine folder.
+        let foreign = dir.join("snapshot-unfinished");
+        os::create_new(&foreign).unwrap().write_all(b"user-file").unwrap();
+        assert!(hold_for_removal(&path, id).unwrap().deletable().is_err());
+        lease(&path, &after.machines[0]).unwrap().snapshot("s3", SnapshotAction::Create).unwrap();
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"user-file");
+        std::fs::remove_file(&foreign).unwrap();
+
+        // Once the foreign file is moved out, removing the machine deletes the folder cleanly.
+        let empty = super::Library::default();
+        crate::save(&path, &after, &empty).unwrap();
+        delete_unlisted(&path, &empty, id).unwrap();
+        assert!(!dir.exists());
     }
 }

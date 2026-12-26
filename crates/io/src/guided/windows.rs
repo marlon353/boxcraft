@@ -230,6 +230,9 @@ pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<
     );
     let Account { user, hostname, password } = answers.account;
     validate(user, hostname, password)?;
+    if user.len() > 20 {
+        return Err("Windows usernames have at most 20 characters.".into());
+    }
     if ["administrator", "guest", "defaultaccount", "wdagutilityaccount", "system"].contains(&user) {
         return Err("Choose a username that Windows does not reserve.".into());
     }
@@ -385,6 +388,13 @@ pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<
 </unattend>
 "#
     ))
+}
+
+/// Validate every Windows guided-setup answer rule (username, computer name, password, edition,
+/// product key) without retaining the rendered answer file in memory.
+pub fn validate_answers(answers: &Answers, target: Target, drivers: bool) -> Result<(), String> {
+    let _ = Zeroizing::new(autounattend(answers, target, drivers)?);
+    Ok(())
 }
 
 /// Owns the answer disc. Drop after QEMU opens it, or on abort. No Debug or Serialize on purpose.
@@ -674,12 +684,20 @@ mod tests {
         for key in ["", "ABCDE", "ABCDE-12345-FGHIJ-67890-KLMN<", "ABCDE-12345-FGHIJ-67890-KLMNOP"] {
             assert!(autounattend(&Answers { product_key: Some(key), ..answers() }, Target::Uefi, false).is_err());
         }
-        for (user, host) in
-            [("administrator", "lab"), ("guest", "lab"), ("tester", "sixteen-letters-x"), ("tester", "123")]
-        {
+        for (user, host) in [
+            ("administrator", "lab"),
+            ("guest", "lab"),
+            ("abcdefghijklmnopqrstu", "lab"),
+            ("abcdefghijklmnopqrstuvwxyzabcdef", "lab"),
+            ("tester", "sixteen-letters-x"),
+            ("tester", "123"),
+        ] {
             let account = Account { user, hostname: host, password: PASSWORD };
-            assert!(autounattend(&Answers { account, ..answers() }, Target::Bios, false).is_err());
+            assert!(autounattend(&Answers { account, ..answers() }, Target::Bios, false).is_err(), "{user}/{host}");
         }
+        // A 20-character local account name is at Windows's limit and stays accepted.
+        let max_user = Account { user: "abcdefghijklmnopqrst", ..answers().account };
+        assert!(autounattend(&Answers { account: max_user, ..answers() }, Target::Bios, false).is_ok());
     }
 
     #[test]

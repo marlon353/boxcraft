@@ -274,6 +274,13 @@ mod qemu {
             }
             managed::log::read(&self.disk_dir(id)?, id)
         }
+        /// Read existing troubleshooting logs without recording or rotating stop entries.
+        pub(crate) fn launch_log_read_only(&self, id: MachineId) -> Result<String, String> {
+            if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
+                return Err("No disk attached".into());
+            }
+            managed::log::read_only(&self.disk_dir(id)?)
+        }
         /// The end of what the guest wrote to its serial port, without terminal control characters.
         /// It can hold anything the guest printed, including secrets.
         pub fn serial_log(&self, id: MachineId) -> Result<String, String> {
@@ -315,7 +322,7 @@ mod qemu {
         }
         fn serial_instance(&self, id: MachineId) -> Result<Instance, String> {
             self.serial_socket(id)?;
-            let instance = self.instance(id)?;
+            let instance = Instance::load(&self.disk_dir(id)?, id)?;
             if !instance.running() {
                 return Err("Start this machine from disk first. Its serial port exists only while it runs.".into());
             }
@@ -329,6 +336,17 @@ mod qemu {
             }
             self.serial_port(id)?;
             Ok(managed::serial::socket(&self.disk_dir(id)?))
+        }
+        /// Whether a running disk session is currently serving this machine's serial socket.
+        /// Live ISO sessions do not attach a serial socket, even if a stale socket file remains on disk.
+        pub fn serial_socket_listening(&self, id: MachineId) -> bool {
+            self.serial_socket(id).ok().is_some_and(|socket| {
+                self.disk_dir(id)
+                    .ok()
+                    .and_then(|dir| Instance::load(&dir, id).ok())
+                    .is_some_and(|instance| instance.running())
+                    && socket.exists()
+            })
         }
         /// The machine folder of a disk guest and its session, which may have ended.
         #[cfg(target_os = "linux")]
@@ -602,6 +620,19 @@ mod qemu {
             self.instance(id)?.pointer(steps, frame.width, frame.height)
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
+            let clear_marker =
+                matches!(action, Control::Resume | Control::PowerOff | Control::Shutdown | Control::Reset);
+            let result = self.control_inner(id, action);
+            if result.is_ok()
+                && clear_marker
+                && let Ok(dir) = self.disk_dir(id)
+            {
+                super::clear_sleep_marker(&dir);
+            }
+            result
+        }
+
+        fn control_inner(&self, id: MachineId, action: Control) -> Result<(), String> {
             #[cfg(target_os = "macos")]
             if let Some(dir) = self.apple_guest(id) {
                 return boxcraft_host::vz::control(&dir, action);
@@ -682,6 +713,8 @@ mod qemu {
             if self.get(id).map_err(|e| e.to_string())?.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
                 return Err("Power off this UEFI guest to take, restore or delete a snapshot. A running UEFI guest's snapshots cannot keep its UEFI variables yet.".into());
             }
+            let run = self.instance(id)?;
+            let _lease = run.lock_live_snapshots()?;
             let existing = self.live_snapshots(id)?;
             let command = match (action, existing.iter().find(|(n, _)| n == name)) {
                 (Create, Some(_)) => return Err("A snapshot with this name already exists".into()),
@@ -696,10 +729,12 @@ mod qemu {
                 (Restore, _) => "snapshot-load",
                 (Delete, _) => "snapshot-delete",
             };
-            let run = self.instance(id)?;
             let names = existing.into_iter().map(|(name, _)| name).collect();
             let dir = self.disk_dir(id)?;
-            let result = crate::snaptree::recorded(&dir, names, name, action, || run.snapshot_job(command, name));
+            let picture = if action == Create { run.capture().ok().and_then(crate::snaptree::thumbnail) } else { None };
+            let result = crate::snaptree::recorded(&dir, names, name, action, picture.as_ref(), || {
+                run.snapshot_job(command, name)
+            });
             if result.is_ok() && matches!(action, Create | Delete) {
                 let _ = storage::purge_snapshot_meta(&dir, name);
             }
@@ -717,6 +752,36 @@ mod qemu {
         pub fn send_file(&self, id: MachineId, source: &Path, guest_path: &str) -> Result<u64, String> {
             self.instance(id)?.send_file(source, guest_path)
         }
+        /// Copies one host file with chunk progress and cancellation support.
+        pub fn send_file_with_progress(
+            &self,
+            id: MachineId,
+            source: &Path,
+            guest_path: &str,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            self.instance(id)?.send_file_with_progress(source, guest_path, progress)
+        }
+        /// Copies one host directory (up to 64 MiB, 256 files, depth 16, rejecting all symlinks)
+        /// into a new POSIX guest directory through qemu-guest-agent.
+        pub fn send_dir(
+            &self,
+            id: MachineId,
+            source: &Path,
+            guest_dir: &str,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.send_dir(source, guest_dir)
+        }
+        /// Copies one host directory with cumulative byte progress and cancellation support.
+        pub fn send_dir_with_progress(
+            &self,
+            id: MachineId,
+            source: &Path,
+            guest_dir: &str,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.send_dir_with_progress(source, guest_dir, progress)
+        }
         /// What the guest agent reports. An answer means qemu-guest-agent runs in the guest.
         pub fn guest_info(&self, id: MachineId) -> Result<crate::GuestInfo, String> {
             self.instance(id)?.guest_info()
@@ -724,6 +789,37 @@ mod qemu {
         /// Copies one guest file of up to 64 MiB to a new host path. Returns the bytes copied.
         pub fn fetch_file(&self, id: MachineId, guest_path: &str, dest: &Path) -> Result<u64, String> {
             self.instance(id)?.fetch_file(guest_path, dest)
+        }
+        /// Copies one guest file with chunk progress, cancellation, and durable host sync.
+        pub fn fetch_file_with_progress(
+            &self,
+            id: MachineId,
+            guest_path: &str,
+            dest: &Path,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            self.instance(id)?.fetch_file_with_progress(guest_path, dest, progress)
+        }
+        /// Copies one guest directory (up to 64 MiB, 256 files, depth 16, rejecting symbolic links)
+        /// from a running disk guest to a new host directory through qemu-guest-agent.
+        pub fn fetch_dir(
+            &self,
+            id: MachineId,
+            guest_dir: &str,
+            dest: &Path,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.fetch_dir(guest_dir, dest)
+        }
+        /// Copies one guest directory to a new host directory with cumulative byte progress,
+        /// cancellation, durable host file sync, and full cleanup on failure or cancellation.
+        pub fn fetch_dir_with_progress(
+            &self,
+            id: MachineId,
+            guest_dir: &str,
+            dest: &Path,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.fetch_dir_with_progress(guest_dir, dest, progress)
         }
         /// Runs one command as the guest agent's user, usually root. Local callers only.
         pub fn guest_exec(&self, id: MachineId, command: &[String]) -> Result<crate::GuestExec, String> {
@@ -818,6 +914,8 @@ mod qemu {
                 ));
             }
             let overlays = storage::prepare_disposable(&lease).map_err(|e| e.to_string())?;
+            let virtual_network =
+                (config.network == crate::Network::Named).then(|| self.network(&config.virtual_network)).flatten();
             let result = managed::start_disposable(
                 Boot {
                     id,
@@ -835,6 +933,7 @@ mod qemu {
                     disc_prompt: false,
                     floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), false)),
                     setup: None,
+                    virtual_network,
                 },
                 &lease.image,
                 &lease.data,
@@ -909,11 +1008,7 @@ mod qemu {
             if resume && (optical.is_some() || !devices.is_empty() || setup.is_some() || passphrase.is_some()) {
                 return Err("This machine is suspended. Start it from its disk with nothing added to resume it, or discard its saved state first.".into());
             }
-            // A snapshot taken now would change the disk under the saved memory.
-            if setup.is_none() && !resume {
-                self.auto_snapshot(id);
-            }
-            let lease = self.lease(id)?;
+            let mut lease = self.lease(id)?;
             if lease.encrypted != passphrase.is_some() {
                 return Err(if lease.encrypted {
                     "This disk is encrypted. Enter its passphrase to start the machine."
@@ -927,7 +1022,7 @@ mod qemu {
             if lease.secure_boot != config.secure_boot {
                 return Err("A Secure Boot change on this machine was interrupted, so its setting and its UEFI variables file disagree. Choose the Secure Boot setting again to finish the change.".into());
             }
-            // An installer boots its disc once. Otherwise the saved disc is inserted and the disk boots.
+            // An installer boots its disc once. Otherwise insert the saved disc and follow the saved boot order.
             let installer = optical.is_some();
             let saved = if installer { None } else { self.optical(id)? };
             let floppy = if setup.is_some() { None } else { self.floppy(id)? };
@@ -945,24 +1040,37 @@ mod qemu {
                     disc.display()
                 ));
             }
-            let begin = if resume { managed::resume } else { managed::start };
-            let result = begin(Boot {
+            let (dir, image, data, efi) =
+                (lease.dir.clone(), lease.image.clone(), lease.data.clone(), lease.efi.clone());
+            let virtual_network =
+                (config.network == crate::Network::Named).then(|| self.network(&config.virtual_network)).flatten();
+            let plan = Boot {
                 id,
                 config,
-                dir: &lease.dir,
-                image: &lease.image,
+                dir: &dir,
+                image: &image,
                 key: passphrase,
-                data: &lease.data,
+                data: &data,
                 forwards: &machine.forwards,
                 shares: &machine.shares,
-                efi: lease.efi.as_ref(),
+                efi: efi.as_ref(),
                 devices,
                 optical: optical.or(saved.as_deref()),
                 installer,
                 disc_prompt,
                 floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
                 setup,
-            });
+                virtual_network,
+            };
+            // Each automatic snapshot replaces the oldest one, so a start that is refused takes none. After a
+            // suspend it would change the disk under the saved memory.
+            if plan.setup.is_none() && !resume && config.auto_snapshots > 0 && managed::check(&plan).is_ok() {
+                drop(lease);
+                self.auto_snapshot(id);
+                lease = self.lease(id)?;
+            }
+            let begin = if resume { managed::resume } else { managed::start };
+            let result = begin(plan);
             if result.is_ok() {
                 // The guest started with its new variables file. The one a Secure Boot change set aside can go.
                 lease.forget_replaced_variables();
@@ -1217,6 +1325,9 @@ mod unsupported {
         pub fn launch_log(&self, _: MachineId) -> Result<String, String> {
             unavailable()
         }
+        pub(crate) fn launch_log_read_only(&self, _: MachineId) -> Result<String, String> {
+            unavailable()
+        }
         pub fn serial_log(&self, _: MachineId) -> Result<String, String> {
             Err("A guest serial port requires a Linux x86-64 host or an Apple silicon Mac.".into())
         }
@@ -1234,6 +1345,9 @@ mod unsupported {
         }
         pub fn serial_socket(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
             Err("A guest serial port requires a Linux x86-64 host or an Apple silicon Mac.".into())
+        }
+        pub fn serial_socket_listening(&self, _: MachineId) -> bool {
+            false
         }
         pub fn serial_terminal(
             &self,
@@ -1368,10 +1482,52 @@ mod unsupported {
         pub fn send_file(&self, _: MachineId, _: &Path, _: &str) -> Result<u64, String> {
             Err("Sending a file to a guest requires a Linux x86-64 host.".into())
         }
+        pub fn send_file_with_progress(
+            &self,
+            _: MachineId,
+            _: &Path,
+            _: &str,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            Err("Sending a file to a guest requires a Linux x86-64 host.".into())
+        }
+        pub fn send_dir(&self, _: MachineId, _: &Path, _: &str) -> Result<crate::DirectoryTransfer, String> {
+            Err("Sending a directory to a guest requires a Linux x86-64 host.".into())
+        }
+        pub fn send_dir_with_progress(
+            &self,
+            _: MachineId,
+            _: &Path,
+            _: &str,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            Err("Sending a directory to a guest requires a Linux x86-64 host.".into())
+        }
         pub fn guest_info(&self, _: MachineId) -> Result<crate::GuestInfo, String> {
             Err("Guest agent operations require a Linux x86-64 host.".into())
         }
         pub fn fetch_file(&self, _: MachineId, _: &str, _: &Path) -> Result<u64, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn fetch_file_with_progress(
+            &self,
+            _: MachineId,
+            _: &str,
+            _: &Path,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn fetch_dir(&self, _: MachineId, _: &str, _: &Path) -> Result<crate::DirectoryTransfer, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn fetch_dir_with_progress(
+            &self,
+            _: MachineId,
+            _: &str,
+            _: &Path,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
             Err("Guest agent operations require a Linux x86-64 host.".into())
         }
         pub fn guest_exec(&self, _: MachineId, _: &[String]) -> Result<crate::GuestExec, String> {
@@ -1484,9 +1640,12 @@ impl Manager {
         if !devices.is_empty() {
             return Err("Device passthrough is unavailable for Hyper-V disks".into());
         }
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if machine.config.watchdog {
+            return Err(super::storage::WATCHDOG_QEMU.into());
+        }
         let lease = self.lease(id)?;
         let lock = lease.hyperv_lock().map_err(|e| e.to_string())?;
-        let machine = self.get(id).map_err(|e| e.to_string())?;
         crate::startable::no_native_ac97(&machine.config)?;
         // Hyper-V gives a UEFI disk guest its own TPM, so swtpm is not asked for. The start refuses what it cannot do.
         boxcraft_host::boot_hyperv_disk(id, &machine.config, iso, &lease.image, lock, console)
@@ -1519,12 +1678,15 @@ impl Manager {
         if !devices.is_empty() {
             return Err("Device passthrough is unavailable for Apple VM disks".into());
         }
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if machine.config.watchdog {
+            return Err(super::storage::WATCHDOG_QEMU.into());
+        }
         let lease = self.lease(id)?;
         let (efi, lock) = lease.apple_boot_files().map_err(|e| e.to_string())?;
         let macos = lease.apple_macos().map_err(|e| e.to_string())?;
-        let machine = self.get(id).map_err(|e| e.to_string())?;
         if machine.config.tpm {
-            boxcraft_host::tpm_available()?;
+            return Err(crate::startable::tpm_non_qemu_error(crate::DiskEngine::Apple));
         }
         if setup.is_none() {
             crate::startable::no_native_ac97(&machine.config)?;
@@ -1636,6 +1798,241 @@ impl Manager {
             session.release_console();
             session
         })
+    }
+
+    /// Pause every running machine configured with `HostSleep::Pause` and mark it with a private
+    /// session-bound `sleep-paused` file so `resume_after_host_sleep` resumes only guests paused by
+    /// host sleep. Manually paused guests and `HostSleep::KeepRunning` guests are untouched, and
+    /// nothing is ever forced off or discarded.
+    pub fn prepare_for_host_sleep(&self) -> Result<Vec<HostSleepOutcome>, String> {
+        let mut outcomes = Vec::new();
+        for machine in self.machines() {
+            if let Some(outcome) = prepare_machine_for_host_sleep(
+                machine,
+                || self.machine_state(machine.id),
+                || {
+                    #[cfg(qemu_host)]
+                    {
+                        self.instance(machine.id).ok().map(|run| run.session_token())
+                    }
+                    #[cfg(not(qemu_host))]
+                    {
+                        None
+                    }
+                },
+                || self.control(machine.id, Control::Pause),
+                || self.disk_dir(machine.id),
+            ) {
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Resume machines paused by `prepare_for_host_sleep` whose live session token still matches
+    /// the marker, and sync the guest clock best-effort through `qemu-guest-agent`. Stale markers
+    /// from stopped or restarted sessions are cleaned up without touching the guest.
+    pub fn resume_after_host_sleep(&self) -> Result<Vec<HostSleepOutcome>, String> {
+        let mut outcomes = Vec::new();
+        for machine in self.machines() {
+            let Ok(dir) = self.disk_dir(machine.id) else {
+                continue;
+            };
+            if let Some(outcome) = resume_machine_after_host_sleep(
+                machine,
+                &dir,
+                || self.machine_state(machine.id),
+                || {
+                    #[cfg(qemu_host)]
+                    {
+                        self.instance(machine.id).ok().map(|run| run.session_token())
+                    }
+                    #[cfg(not(qemu_host))]
+                    {
+                        None
+                    }
+                },
+                || self.control(machine.id, Control::Resume),
+                || self.sync_time(machine.id),
+            ) {
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
+    }
+}
+
+fn prepare_machine_for_host_sleep(
+    machine: &crate::Machine,
+    state: impl FnOnce() -> Result<String, String>,
+    session_token: impl FnOnce() -> Option<MachineId>,
+    pause: impl FnOnce() -> Result<(), String>,
+    disk_dir: impl FnOnce() -> Result<std::path::PathBuf, String>,
+) -> Option<HostSleepOutcome> {
+    if machine.config.host_sleep != crate::HostSleep::Pause {
+        return None;
+    }
+    let current = state().ok()?;
+    match current.as_str() {
+        "running" => {
+            let token = session_token();
+            Some(match pause() {
+                Ok(()) => {
+                    let detail = disk_dir()
+                        .and_then(|dir| write_sleep_marker(&dir, token))
+                        .err()
+                        .map(|err| format!("Paused, but could not record sleep marker ({err})."));
+                    HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "paused", detail }
+                }
+                Err(err) => HostSleepOutcome {
+                    id: machine.id,
+                    name: machine.config.name.clone(),
+                    action: "failed",
+                    detail: Some(err),
+                },
+            })
+        }
+        "paused" => Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "already_paused",
+            detail: Some("Manually paused; left paused for wake.".into()),
+        }),
+        _ => None,
+    }
+}
+
+fn resume_machine_after_host_sleep(
+    machine: &crate::Machine,
+    dir: &Path,
+    state: impl FnOnce() -> Result<String, String>,
+    session_token: impl FnOnce() -> Option<MachineId>,
+    resume: impl FnOnce() -> Result<(), String>,
+    sync_time: impl FnOnce() -> Result<(), String>,
+) -> Option<HostSleepOutcome> {
+    let marker = match read_sleep_marker(dir) {
+        Ok(Some(marker)) => marker,
+        Ok(None) => return None,
+        Err(err) => {
+            clear_sleep_marker(dir);
+            return Some(HostSleepOutcome {
+                id: machine.id,
+                name: machine.config.name.clone(),
+                action: "cleared_stale",
+                detail: Some(err),
+            });
+        }
+    };
+    let current = match state() {
+        Ok(state) => state,
+        Err(err) => {
+            return Some(HostSleepOutcome {
+                id: machine.id,
+                name: machine.config.name.clone(),
+                action: "failed",
+                detail: Some(err),
+            });
+        }
+    };
+    if current != "paused" {
+        clear_sleep_marker(dir);
+        return Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "cleared_stale",
+            detail: Some(format!("Machine is {current}, not paused.")),
+        });
+    }
+    if let Some(expected_token) = marker.token
+        && session_token() != Some(expected_token)
+    {
+        clear_sleep_marker(dir);
+        return Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "cleared_stale",
+            detail: Some("Session changed since host sleep; left paused.".into()),
+        });
+    }
+    Some(match resume() {
+        Ok(()) => {
+            clear_sleep_marker(dir);
+            let detail = sync_time().ok().map(|()| "Guest clock synced.".to_owned());
+            HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "resumed", detail }
+        }
+        Err(err) => {
+            HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "failed", detail: Some(err) }
+        }
+    })
+}
+
+/// Marker filename kept inside a machine folder while a guest is paused by `prepare_for_host_sleep`.
+const SLEEP_PAUSED: &str = "sleep-paused";
+const MAX_SLEEP_MARKER_BYTES: u64 = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SleepMarker {
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<MachineId>,
+}
+
+/// Result of a `prepare_for_host_sleep` or `resume_after_host_sleep` step for one machine.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HostSleepOutcome {
+    pub id: MachineId,
+    pub name: String,
+    pub action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn write_sleep_marker(dir: &Path, token: Option<MachineId>) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let path = dir.join(SLEEP_PAUSED);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        Ok(_) => return Err("Unexpected non-regular sleep-paused entry in machine folder.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let payload = serde_json::to_vec(&SleepMarker { version: 1, token }).map_err(|e| e.to_string())?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path).map_err(|e| e.to_string())?;
+    file.write_all(&payload).and_then(|()| file.sync_all()).map_err(|e| e.to_string())
+}
+
+fn read_sleep_marker(dir: &Path) -> Result<Option<SleepMarker>, String> {
+    let path = dir.join(SLEEP_PAUSED);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not inspect sleep-paused marker: {e}")),
+    };
+    if !meta.is_file() || meta.len() > MAX_SLEEP_MARKER_BYTES {
+        return Err("Invalid sleep-paused marker in machine folder.".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read sleep-paused marker: {e}"))?;
+    let marker: SleepMarker =
+        serde_json::from_slice(&bytes).map_err(|_| "Corrupt sleep-paused marker in machine folder.".to_owned())?;
+    if marker.version != 1 {
+        return Err(format!("Unsupported sleep-paused marker version {}.", marker.version));
+    }
+    Ok(Some(marker))
+}
+
+fn clear_sleep_marker(dir: &Path) {
+    let path = dir.join(SLEEP_PAUSED);
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1774,4 +2171,295 @@ fn disposable_lifecycle_refusals_and_cleanup_work_without_running_qemu() {
     let kept = manager.remove(id).unwrap();
     assert!(kept.is_some());
     assert!(!leftover.exists(), "Manager::remove must discard stopped disposable overlays");
+}
+
+#[cfg(test)]
+#[test]
+fn file_and_directory_transfer_progress_wrappers_fail_cleanly_when_machine_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let id = manager.create(crate::Definition { name: "Stopped".into(), ..Default::default() }).unwrap();
+    let sample_dir = dir.path().join("drop");
+    std::fs::create_dir(&sample_dir).unwrap();
+    let sample_file = sample_dir.join("hello.txt");
+    std::fs::write(&sample_file, b"hi").unwrap();
+    let dest = dir.path().join("fetched.txt");
+
+    assert!(manager.send_file_with_progress(id, &sample_file, "/tmp/hi", &mut |_, _| true).is_err());
+    assert!(manager.send_dir(id, &sample_dir, "/tmp/drop").is_err());
+    assert!(manager.send_dir_with_progress(id, &sample_dir, "/tmp/drop", &mut |_, _| true).is_err());
+    assert!(manager.fetch_file_with_progress(id, "/tmp/hi", &dest, &mut |_, _| true).is_err());
+    assert!(manager.fetch_dir(id, "/tmp/drop", &dir.path().join("fetched")).is_err());
+    assert!(manager.fetch_dir_with_progress(id, "/tmp/drop", &dir.path().join("fetched"), &mut |_, _| true).is_err());
+    assert!(!dest.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn host_sleep_markers_and_stopped_machine_policies_behave_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    let token = MachineId::new_v4();
+
+    // Missing marker -> Ok(None).
+    assert_eq!(read_sleep_marker(folder), Ok(None));
+
+    // Write + read round-trip + clear.
+    write_sleep_marker(folder, Some(token)).unwrap();
+    assert_eq!(read_sleep_marker(folder), Ok(Some(SleepMarker { version: 1, token: Some(token) })));
+    clear_sleep_marker(folder);
+    assert_eq!(read_sleep_marker(folder), Ok(None));
+
+    // Corrupt, unsupported version, oversized, and non-regular markers are refused cleanly.
+    let marker_path = folder.join(SLEEP_PAUSED);
+    std::fs::write(&marker_path, b"{bad").unwrap();
+    assert!(read_sleep_marker(folder).is_err());
+    std::fs::write(&marker_path, br#"{"version":2}"#).unwrap();
+    assert!(read_sleep_marker(folder).unwrap_err().contains("version 2"));
+    std::fs::write(&marker_path, vec![b' '; (MAX_SLEEP_MARKER_BYTES + 1) as usize]).unwrap();
+    assert!(read_sleep_marker(folder).is_err());
+    std::fs::remove_file(&marker_path).unwrap();
+    std::fs::create_dir(&marker_path).unwrap();
+    assert!(read_sleep_marker(folder).is_err());
+    assert!(write_sleep_marker(folder, None).is_err());
+    std::fs::remove_dir(&marker_path).unwrap();
+
+    // Stopped machines with HostSleep::Pause are no-ops during prepare, and stale markers are cleaned on resume.
+    let lib = dir.path().join("lab.json");
+    let mut manager = Manager::open(Some(lib.clone())).unwrap();
+    let id = manager
+        .create(crate::Definition {
+            name: "SleepLab".into(),
+            host_sleep: crate::HostSleep::Pause,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(manager.prepare_for_host_sleep().unwrap().is_empty());
+    assert!(manager.resume_after_host_sleep().unwrap().is_empty());
+
+    // Simulate a leftover marker inside a stopped machine's folder: resume clears it safely.
+    let vm_dir = boxcraft_io::storage::directory(&lib, id).unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut private = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    private.recursive(true).create(&vm_dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(vm_dir.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resumed = manager.resume_after_host_sleep().unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Host sleep policy can be changed while a guest runs (running_changes allows it).
+    let base = crate::Definition::default();
+    let edited = crate::Definition { host_sleep: crate::HostSleep::Pause, ..base.clone() };
+    assert!(crate::only_running_changes(&base, &edited));
+
+    // Exercise every prepare/resume state transition directly on a machine folder.
+    let mut keep_machine = manager.get(id).unwrap().clone();
+    keep_machine.config.host_sleep = crate::HostSleep::KeepRunning;
+    assert!(
+        prepare_machine_for_host_sleep(
+            &keep_machine,
+            || Ok("running".into()),
+            || Some(token),
+            || panic!("KeepRunning must never pause"),
+            || Ok(vm_dir.clone()),
+        )
+        .is_none()
+    );
+
+    let pause_machine = manager.get(id).unwrap().clone();
+    // Manually paused guest is reported already_paused and gets no marker.
+    let already = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("paused".into()),
+        || Some(token),
+        || panic!("already paused must not re-pause"),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(already.action, "already_paused");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Pause failure reports failed without writing a marker.
+    let failed_pause = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Err("qmp closed".into()),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(failed_pause.action, "failed");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Successful pause with failing marker write reports paused with detail.
+    let marker_err = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Ok(()),
+        || Err("no folder".into()),
+    )
+    .unwrap();
+    assert_eq!(marker_err.action, "paused");
+    assert!(marker_err.detail.as_deref().unwrap().contains("sleep marker"));
+
+    // Successful pause writes session-bound marker.
+    let paused = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Ok(()),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(paused.action, "paused");
+    assert_eq!(paused.detail, None);
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(Some(SleepMarker { version: 1, token: Some(token) })));
+
+    // State query failure leaves marker untouched and reports failed.
+    let state_err = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Err("probe failed".into()),
+        || Some(token),
+        || panic!("must not resume on state error"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(state_err.action, "failed");
+    assert!(read_sleep_marker(&vm_dir).unwrap().is_some());
+
+    // Mismatched session token clears stale marker and leaves guest paused.
+    let other_token = MachineId::new_v4();
+    let stale_tok = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(other_token),
+        || panic!("must not resume mismatched session"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(stale_tok.action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Corrupt marker is cleared cleanly on resume.
+    std::fs::write(vm_dir.join(SLEEP_PAUSED), b"{bad").unwrap();
+    let corrupt = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || panic!("must not resume corrupt marker"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(corrupt.action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Resume failure reports failed and keeps marker for retry.
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resume_err = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Err("qmp refused".into()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(resume_err.action, "failed");
+
+    // Matching session token resumes, clears marker, and records best-effort sync_time.
+    let resumed_ok = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Ok(()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(resumed_ok.action, "resumed");
+    assert_eq!(resumed_ok.detail.as_deref(), Some("Guest clock synced."));
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Sync time failure does not fail resume.
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resumed_nosync = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Ok(()),
+        || Err("no agent".into()),
+    )
+    .unwrap();
+    assert_eq!(resumed_nosync.action, "resumed");
+    assert_eq!(resumed_nosync.detail, None);
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
+fn serial_socket_is_not_listening_with_only_a_stale_socket_or_live_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lab.json");
+    let mut manager = Manager::open(Some(lib.clone())).unwrap();
+    let id = manager
+        .create(crate::Definition {
+            name: "SerialLab".into(),
+            cpus: 1,
+            memory_mib: 512,
+            disk_gib: 1,
+            firmware: crate::Firmware::Bios,
+            architecture: crate::Architecture::X86_64,
+            serial: crate::Serial::Socket,
+            ..Default::default()
+        })
+        .unwrap();
+    // Attach a synthetic disk record so serial_socket() resolves the private machine folder without qemu-img.
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&lib).unwrap()).unwrap();
+    saved["library"]["machines"][0]["disk"] =
+        serde_json::json!({"id": id, "gib": 1, "architecture": "x86_64", "firmware": "bios"});
+    std::fs::write(&lib, serde_json::to_vec(&saved).unwrap()).unwrap();
+    manager.reload().unwrap();
+
+    let disk_dir = manager.disk_dir(id).unwrap();
+    for part in [disk_dir.parent().unwrap(), &disk_dir] {
+        std::fs::create_dir(part).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    std::fs::write(disk_dir.join("spec.json"), b"{}").unwrap();
+
+    let socket = manager.serial_socket(id).unwrap();
+    // Stale socket file left behind after an earlier disk run must not report listening when no disk session runs.
+    std::fs::write(&socket, b"").unwrap();
+    assert!(!manager.serial_socket_listening(id));
+
+    // Even when a live ISO session folder exists beside the disk folder, only the disk instance counts.
+    let live_dir = disk_dir.with_file_name(format!("{id}.live"));
+    std::fs::create_dir(&live_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        live_dir.join("runtime.json"),
+        serde_json::json!({"id": id, "token": crate::MachineId::new_v4(), "guided": false, "optical": true})
+            .to_string(),
+    )
+    .unwrap();
+    assert!(!manager.serial_socket_listening(id));
+    assert!(manager.serial_send(id, "hi", std::time::Duration::from_millis(50)).is_err());
 }

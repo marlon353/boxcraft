@@ -17,15 +17,11 @@ pub use direct_iso::{download_iso, iso_filename};
 mod rate;
 mod refusal;
 mod resume;
+mod rolling;
 pub use rate::TransferRate;
+pub use rolling::{ROLLING_INSTALLERS, RollingImage, RollingSource};
 mod restore;
 pub use restore::{download_restore, restore_filename, restore_size};
-
-/// Publisher URLs for rolling images without an immutable checksum pin.
-pub const ROLLING_INSTALLERS: &[(&str, Architecture, &str)] = &[
-    ("GNOME OS Nightly", Architecture::X86_64, "https://os.gnome.org/download/latest/gnome_os_x86_64.iso"),
-    ("GNOME OS Nightly", Architecture::Aarch64, "https://os.gnome.org/download/latest/gnome_os_aarch64.iso"),
-];
 
 #[derive(Serialize, Debug)]
 pub struct Image {
@@ -124,7 +120,7 @@ pub(crate) fn partial(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile>
 }
 
 /// Hold `dir/NAME.boxcraft-lock` while the download of `name` runs. It is removed when dropped.
-fn claim(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
+pub(super) fn claim(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
     locked(dir.join(format!("{name}{LOCK_SUFFIX}")))
 }
 
@@ -178,6 +174,10 @@ pub fn verify_cached(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Resul
 }
 
 fn verify_file(image: &Image, path: &Path, progress: &mut Progress<'_>) -> Result<bool> {
+    verify_path(path, image.iso_size, image.iso_sha256, progress)
+}
+
+pub(super) fn verify_path(path: &Path, size: u64, sha256: &str, progress: &mut Progress<'_>) -> Result<bool> {
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err("Destination must be a regular file".into()),
@@ -189,30 +189,29 @@ fn verify_file(image: &Image, path: &Path, progress: &mut Progress<'_>) -> Resul
     if !metadata.is_file() {
         return Err("Destination must be a regular file".into());
     }
-    if metadata.len() != image.iso_size {
+    if metadata.len() != size {
         return Err(MISMATCH.into());
     }
-    transfer(
-        file.take(image.iso_size.saturating_add(1)),
-        io::sink(),
-        image.iso_size,
-        image.iso_sha256,
-        "Checking existing image",
-        progress,
-    )?;
+    transfer(file.take(size.saturating_add(1)), io::sink(), size, sha256, "Checking existing image", progress)?;
     Ok(true)
 }
 
-/// Download the catalog image `id` into `dir`, or keep the copy already there when it matches its pin. An
-/// interrupted download resumes where it stopped, in this run or the next.
+/// Download the catalog image `id` into `dir`, or keep the copy already there when it matches its checksum.
+/// Pinned images verify against BoxCraft's bundled digest; rolling entries resolve their current publisher
+/// build on demand. An interrupted resumable download continues where it stopped, in this run or the next.
 pub fn download(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Result<PathBuf> {
-    let image = image_for(id)?;
-    let path = dir.join(image.filename);
-    fs::create_dir_all(dir)?;
-    if verify_file(image, &path, progress)? {
-        return Ok(path);
+    if let Ok(image) = image_for(id) {
+        let path = dir.join(image.filename);
+        fs::create_dir_all(dir)?;
+        if verify_file(image, &path, progress)? {
+            return Ok(path);
+        }
+        return fetch(image, dir, progress);
     }
-    fetch(image, dir, progress)
+    if let Some(rolling) = rolling::image_for(id) {
+        return rolling::download(rolling, dir, progress);
+    }
+    Err("Unknown catalog ID".into())
 }
 
 /// Fetch `image` into `dir` through craft-update's resumable downloader, then extract its ISO if it is zipped.
@@ -496,6 +495,9 @@ mod tests {
             std::fs::write(&path, b"existing").unwrap();
             assert!(download(i.id, dir.path(), &mut |_, _, _| true).is_err());
             assert_eq!(std::fs::read(path).unwrap(), b"existing");
+        }
+        for rolling in ROLLING_INSTALLERS {
+            assert!(ids.insert(rolling.id) && rolling.url.starts_with("https://"), "{}", rolling.id);
         }
         assert!(download("https://example.org", dir.path(), &mut |_, _, _| true).is_err());
     }

@@ -1,5 +1,7 @@
 //! `craft-ui` interface for the remote-server-only BoxCraft browser client.
-use crate::state::{AppState, ConnectedHost, Outgoing, RemoteInput, describe_backend, egui_key_to_guest_key};
+use crate::state::{
+    AppState, ConnectedHost, MAX_RECONNECT_ATTEMPTS, Outgoing, RemoteInput, describe_backend, egui_key_to_guest_key,
+};
 use boxcraft_model::MachineId;
 use boxcraft_remote::RemotePointerButton;
 use craft_behavior::IconId;
@@ -87,6 +89,30 @@ fn header(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
     });
 }
 
+fn connect_field(
+    ui: &mut Ui,
+    label: &'static str,
+    value: &mut String,
+    widget_id: &'static str,
+    placeholder: &'static str,
+    masked: bool,
+    busy: bool,
+) -> bool {
+    ui.allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
+        let mut field = TextField::new(label, Bind::bound(value))
+            .id_salt(widget_id)
+            .placeholder(placeholder)
+            .sizing(Sizing::Fill)
+            .enabled(!busy)
+            .submits();
+        if masked {
+            field = field.masked();
+        }
+        field.show(ui).submitted
+    })
+    .inner
+}
+
 fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
     Text::new("Connect to a remote BoxCraft server").role(TypeRole::Title).show(ui);
     ui.add_space(4.0);
@@ -98,38 +124,84 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
     ui.add_space(14.0);
 
     let busy = state.busy;
-    let url_submit = ui
-        .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-            TextField::new("Server URL", Bind::bound(&mut state.server_input))
-                .id_salt("server_url")
-                .placeholder("http://127.0.0.1:8698 or https://vm-host.example.com")
-                .sizing(Sizing::Fill)
-                .enabled(!busy)
-                .submits()
-                .show(ui)
-                .submitted
-        })
-        .inner;
+    ui.horizontal_wrapped(|ui| {
+        let token_variant = if !state.pair_mode { Variant::PRIMARY } else { Variant::SECONDARY };
+        let pair_variant = if state.pair_mode { Variant::PRIMARY } else { Variant::SECONDARY };
+        if Button::new("Bearer token").variant(token_variant).enabled(!busy).show(ui).clicked() {
+            state.pair_mode = false;
+            state.error = None;
+        }
+        if Button::new("Pair with one-time code").variant(pair_variant).enabled(!busy).show(ui).clicked() {
+            state.pair_mode = true;
+            state.error = None;
+        }
+    });
+    ui.add_space(10.0);
+
+    let url_submit = connect_field(
+        ui,
+        "Server URL",
+        &mut state.server_input,
+        "server_url",
+        "http://127.0.0.1:8698 or https://vm-host.example.com",
+        false,
+        busy,
+    );
     ui.add_space(8.0);
-    let token_submit = ui
-        .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-            TextField::new("Bearer token", Bind::bound(&mut *state.token_input))
-                .id_salt("bearer_token")
-                .placeholder("Paste the token from --token-file (kept in memory only)")
-                .masked()
-                .sizing(Sizing::Fill)
-                .enabled(!busy)
-                .submits()
-                .show(ui)
-                .submitted
-        })
-        .inner;
-    ui.add_space(12.0);
-    let clicked = Button::new("Connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
-    if (clicked || url_submit || token_submit)
-        && let Some(req) = state.request_connect()
-    {
-        outgoing.push(req);
+    if state.pair_mode {
+        let fingerprint_submit = connect_field(
+            ui,
+            "Host fingerprint (required)",
+            &mut state.fingerprint_input,
+            "pair_host_fingerprint",
+            "sha256:... from boxcraft-server pair create",
+            false,
+            busy,
+        );
+        ui.add_space(8.0);
+        let code_submit = connect_field(
+            ui,
+            "One-time pairing code",
+            &mut state.pair_code_input,
+            "pair_code",
+            "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX (single-use, expires in minutes)",
+            true,
+            busy,
+        );
+        ui.add_space(12.0);
+        let clicked = Button::new("Pair and connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
+        if (clicked || url_submit || fingerprint_submit || code_submit)
+            && let Some(req) = state.request_pair()
+        {
+            outgoing.push(req);
+        }
+    } else {
+        let token_submit = connect_field(
+            ui,
+            "Bearer token",
+            &mut state.token_input,
+            "bearer_token",
+            "Paste the token from --token-file or grant create (kept in memory only)",
+            true,
+            busy,
+        );
+        ui.add_space(8.0);
+        let fingerprint_submit = connect_field(
+            ui,
+            "Host fingerprint (optional)",
+            &mut state.fingerprint_input,
+            "host_fingerprint",
+            "sha256:... from boxcraft-server grant fingerprint",
+            false,
+            busy,
+        );
+        ui.add_space(12.0);
+        let clicked = Button::new("Connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
+        if (clicked || url_submit || token_submit || fingerprint_submit)
+            && let Some(req) = state.request_connect()
+        {
+            outgoing.push(req);
+        }
     }
 
     ui.add_space(18.0);
@@ -141,17 +213,17 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
     });
     ui.add_space(4.0);
     Text::new(
-        "Serve both the RPC API and this browser app on the same origin (no CORS needed), or pass --allow-origin for a separately hosted page:",
+        "Serve both the RPC API and this browser app on the same origin (no CORS needed), or pass --allow-origin for a separately hosted page. Use --grants-file and `pair create` for short-lived scoped pairing codes:",
     )
     .role(TypeRole::Caption)
     .show(ui);
     ui.add_space(6.0);
-    SelectableText::new(
-        "Server command",
-        "boxcraft-server web --token-file ~/.config/boxcraft-web.token --static-dir ./boxcraft-web --allow-power",
-    )
-    .mono()
-    .show(ui);
+    let command = if state.pair_mode {
+        "boxcraft-server pair create --grants-file ~/.config/boxcraft-grants.json --label \"Browser\" --allow-preview --allow-input"
+    } else {
+        "boxcraft-server web --grants-file ~/.config/boxcraft-grants.json --static-dir ./boxcraft-web --allow-power --allow-preview --allow-input"
+    };
+    SelectableText::new("Server command", command).mono().show(ui);
 }
 
 fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &mut Vec<Outgoing>) {
@@ -177,9 +249,7 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
     let mut preview_req: Option<MachineId> = None;
     let mut start_live_req: Option<MachineId> = None;
     let mut stop_live_req = false;
-    let mut arm_change: Option<bool> = None;
-    let mut submit_text = false;
-    let mut queued_inputs: Vec<RemoteInput> = Vec::new();
+    let mut live_actions = LiveActions::default();
 
     for machine in &host.machines {
         let id = machine.id;
@@ -250,9 +320,7 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                         state.live.as_mut(),
                         state.preview.as_mut().filter(|frame| frame.id == id),
                         interactive_console,
-                        &mut arm_change,
-                        &mut submit_text,
-                        &mut queued_inputs,
+                        &mut live_actions,
                     );
                 } else if let Some(frame) = state.preview.as_mut().filter(|frame| frame.id == id && is_selected) {
                     Text::new("Guest screen preview").role(TypeRole::Title).show(ui);
@@ -312,20 +380,42 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
         if let Some(req) = state.stop_live() {
             outgoing.push(req);
         }
+    } else if live_actions.retry_live {
+        if let Some(req) = state.retry_live_now(now_secs) {
+            outgoing.push(req);
+        }
     } else {
-        if let Some(armed) = arm_change
+        if let Some(armed) = live_actions.arm_change
             && let Some(req) = state.set_input_armed(armed)
         {
             outgoing.push(req);
         }
-        if submit_text && let Some(req) = state.submit_type_buffer() {
+        if live_actions.submit_text
+            && let Some(req) = state.submit_type_buffer()
+        {
             outgoing.push(req);
         }
-        for input in queued_inputs {
+        for input in live_actions.queued_inputs {
             if let Some(req) = state.queue_input(input) {
                 outgoing.push(req);
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct LiveActions {
+    arm_change: Option<bool>,
+    retry_live: bool,
+    submit_text: bool,
+    queued_inputs: Vec<RemoteInput>,
+}
+
+fn finish_pointer_drag(origin: (u16, u16), target: (u16, u16)) -> RemoteInput {
+    if origin != target {
+        RemoteInput::Drag { from_x: origin.0, from_y: origin.1, to_x: target.0, to_y: target.1 }
+    } else {
+        RemoteInput::Click { x: target.0, y: target.1, button: RemotePointerButton::Left, count: 1 }
     }
 }
 
@@ -334,24 +424,38 @@ fn live_console_section(
     live: Option<&mut crate::state::LiveConsole>,
     preview: Option<&mut crate::state::PreviewFrame>,
     interactive_console: bool,
-    arm_change: &mut Option<bool>,
-    submit_text: &mut bool,
-    queued_inputs: &mut Vec<RemoteInput>,
+    actions: &mut LiveActions,
 ) {
     let Some(live) = live else { return };
     ui.add_space(6.0);
     Text::new("Live guest console").role(TypeRole::Title).show(ui);
+    if let Some(reason) = &live.reconnecting_reason {
+        ui.add_space(4.0);
+        Notice::new(
+            Tone::Warn,
+            format!(
+                "Connection interrupted ({reason}). Reconnecting (attempt {}/{MAX_RECONNECT_ATTEMPTS})… Guest input is paused.",
+                live.reconnect_attempts
+            ),
+        )
+        .show(ui);
+        ui.add_space(4.0);
+        if Button::new("Retry now").variant(Variant::SECONDARY).enabled(!live.in_flight).show(ui).clicked() {
+            actions.retry_live = true;
+        }
+        ui.add_space(4.0);
+    }
     if interactive_console {
         let mut armed = live.input_armed;
         Checkbox::new(Bind::bound(&mut armed))
             .label("Allow guest keyboard and pointer input")
-            .enabled(live.can_accept_input)
+            .enabled(live.can_accept_input && live.reconnecting_reason.is_none())
             .show(ui);
         if armed != live.input_armed {
-            *arm_change = Some(armed);
+            actions.arm_change = Some(armed);
         }
         if live.input_armed {
-            Text::new("Guest input is armed. Click the screen to click the guest, type keys when no field is focused, or turn this off to release held keys.")
+            Text::new("Guest input is armed. Click or drag on the screen, scroll, type keys when no field is focused, or turn this off to release held keys.")
                 .role(TypeRole::Caption)
                 .show(ui);
         } else {
@@ -387,7 +491,7 @@ fn live_console_section(
         let height = (frame.height as f32 * scale).max(1.0);
         let response = ui.add(
             egui::Image::new((texture.id(), egui::vec2(width, height)))
-                .sense(egui::Sense::click())
+                .sense(egui::Sense::click_and_drag())
                 .alt_text("Live guest console screen"),
         );
         screen_id = Some(response.id);
@@ -397,6 +501,22 @@ fn live_console_section(
                 let ny = (pos.y - response.rect.top()) / response.rect.height();
                 frame.map_point(nx, ny)
             };
+            if response.drag_started_by(egui::PointerButton::Primary)
+                && let Some(pos) =
+                    ui.ctx().input(|input| input.pointer.press_origin()).or_else(|| response.interact_pointer_pos())
+                && let Some(origin) = map_pos(pos)
+            {
+                response.request_focus();
+                live.drag_origin = Some(origin);
+            }
+            if response.drag_stopped_by(egui::PointerButton::Primary)
+                && let Some(origin) = live.drag_origin.take()
+                && let Some(pos) =
+                    response.interact_pointer_pos().or_else(|| ui.ctx().input(|input| input.pointer.latest_pos()))
+                && let Some(target) = map_pos(pos)
+            {
+                actions.queued_inputs.push(finish_pointer_drag(origin, target));
+            }
             if let Some(pos) = response.interact_pointer_pos()
                 && let Some((x, y)) = map_pos(pos)
             {
@@ -413,7 +533,7 @@ fn live_console_section(
                 };
                 if let Some(button) = button {
                     response.request_focus();
-                    queued_inputs.push(RemoteInput::Click { x, y, button, count: 1 });
+                    actions.queued_inputs.push(RemoteInput::Click { x, y, button, count: 1 });
                 }
             }
             if response.hovered()
@@ -426,12 +546,14 @@ fn live_console_section(
                     let notches = (live.scroll_accum / 40.0).trunc().clamp(-10.0, 10.0) as i8;
                     if notches != 0 {
                         live.scroll_accum -= f32::from(notches) * 40.0;
-                        queued_inputs.push(RemoteInput::Scroll { x, y, notches });
+                        actions.queued_inputs.push(RemoteInput::Scroll { x, y, notches });
                     }
                 }
             } else {
                 live.scroll_accum = 0.0;
             }
+        } else {
+            live.drag_origin = None;
         }
     } else {
         Text::new("Waiting for first guest frame…").role(TypeRole::Caption).show(ui);
@@ -448,11 +570,11 @@ fn live_console_section(
                 ("Ctrl+Alt+Backspace", "ctrl+alt+backspace"),
             ] {
                 if Button::new(label).variant(Variant::SECONDARY).show(ui).clicked() {
-                    queued_inputs.push(RemoteInput::Key { key: key.into(), confirm: false });
+                    actions.queued_inputs.push(RemoteInput::Key { key: key.into(), confirm: false });
                 }
             }
             if Button::new("Release keys").variant(Variant::GHOST).show(ui).clicked() {
-                queued_inputs.push(RemoteInput::ReleaseKeys);
+                actions.queued_inputs.push(RemoteInput::ReleaseKeys);
             }
         });
         ui.add_space(6.0);
@@ -473,7 +595,7 @@ fn live_console_section(
             .show(ui)
             .clicked();
         if (submitted || send_clicked) && !live.type_buffer.is_empty() {
-            *submit_text = true;
+            actions.submit_text = true;
         }
 
         // Capture direct keyboard input when either nothing or the guest screen itself owns focus,
@@ -485,11 +607,11 @@ fn live_console_section(
             for event in events {
                 match event {
                     egui::Event::Text(text) if !text.is_empty() => {
-                        queued_inputs.push(RemoteInput::TypeText { text });
+                        actions.queued_inputs.push(RemoteInput::TypeText { text });
                     }
                     egui::Event::Key { key, pressed: true, modifiers, .. } => {
                         if let Some(guest_key) = egui_key_to_guest_key(key, modifiers) {
-                            queued_inputs.push(RemoteInput::Key { key: guest_key, confirm: false });
+                            actions.queued_inputs.push(RemoteInput::Key { key: guest_key, confirm: false });
                         }
                     }
                     _ => {}
@@ -519,7 +641,15 @@ fn host_summary(ui: &mut Ui, host: &ConnectedHost) {
             "Input disabled"
         })
         .show(ui);
+        if host.host_fingerprint.is_some() {
+            Badge::new(if host.pinned_fingerprint.is_some() { "Fingerprint verified" } else { "Fingerprint unpinned" })
+                .show(ui);
+        }
     });
+    if let Some(fingerprint) = &host.host_fingerprint {
+        ui.add_space(6.0);
+        SelectableText::new("Host fingerprint", fingerprint.as_str()).mono().show(ui);
+    }
 }
 
 #[cfg(test)]
@@ -618,6 +748,8 @@ mod tests {
                     status: MachineStatus { id, state: Some("running".into()), disk },
                     checked_at_secs: 100.0,
                 }),
+                host_fingerprint: None,
+                pinned_fingerprint: None,
             });
         }
         let emitted = Rc::new(RefCell::new(None));
@@ -670,6 +802,8 @@ mod tests {
                     status: MachineStatus { id, state: Some("running".into()), disk },
                     checked_at_secs: 100.0,
                 }),
+                host_fingerprint: None,
+                pinned_fingerprint: None,
             });
         }
         let emitted: Rc<RefCell<Vec<Outgoing>>> = Rc::new(RefCell::new(Vec::new()));
@@ -721,6 +855,67 @@ mod tests {
     }
 
     #[test]
+    fn live_console_reconnecting_banner_disables_input_and_supports_manual_retry() {
+        let machine = sample_machine("Reconnect VM", "Debian", true);
+        let id = machine.id;
+        let disk = machine.disk.clone();
+        let state = Rc::new(RefCell::new(AppState::new("https://vm-host.example.com".into())));
+        {
+            let mut s = state.borrow_mut();
+            let mut report = sample_report(true, false);
+            report.operations.preview = true;
+            report.operations.live_preview = true;
+            report.operations.input = true;
+            report.operations.interactive_console = true;
+            s.connected = Some(ConnectedHost {
+                server: ServerUrl::parse("https://vm-host.example.com").unwrap(),
+                report,
+                machines: vec![machine],
+                selected: Some(id),
+                checked: Some(CheckedStatus {
+                    status: MachineStatus { id, state: Some("running".into()), disk },
+                    checked_at_secs: 100.0,
+                }),
+                host_fingerprint: None,
+                pinned_fingerprint: None,
+            });
+            let Some(Outgoing::Preview { generation, live_session: Some(session), .. }) = s.start_live(id, 100.0)
+            else {
+                panic!("expected live start");
+            };
+            s.apply(crate::state::Incoming::Preview {
+                generation,
+                id,
+                live_session: Some(session),
+                now_secs: 100.2,
+                result: Err(crate::state::RpcError::Transport("server restarting".into())),
+            });
+        }
+        let emitted: Rc<RefCell<Vec<Outgoing>>> = Rc::new(RefCell::new(Vec::new()));
+        let state_ref = Rc::clone(&state);
+        let emitted_ref = Rc::clone(&emitted);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            emitted_ref.borrow_mut().extend(show(ui, &mut state_ref.borrow_mut(), 100.3));
+        });
+        fixture.window(egui::vec2(960., 760.));
+        fixture.settle();
+
+        let retry = fixture.by_label("Retry now").expect("Retry now button");
+        fixture.click(&retry);
+        fixture.settle();
+        let sent = emitted.borrow_mut().drain(..).collect::<Vec<_>>();
+        assert!(sent.iter().any(|out| matches!(out, Outgoing::Preview { live_session: Some(_), .. })));
+        assert_eq!(
+            finish_pointer_drag((10, 20), (80, 90)),
+            RemoteInput::Drag { from_x: 10, from_y: 20, to_x: 80, to_y: 90 }
+        );
+        assert_eq!(
+            finish_pointer_drag((10, 20), (10, 20)),
+            RemoteInput::Click { x: 10, y: 20, button: RemotePointerButton::Left, count: 1 }
+        );
+    }
+
+    #[test]
     fn connected_empty_view_supports_refresh_and_disconnect() {
         let state = Rc::new(RefCell::new(AppState::new("http://127.0.0.1:8698".into())));
         {
@@ -732,6 +927,8 @@ mod tests {
                 machines: Vec::new(),
                 selected: None,
                 checked: None,
+                host_fingerprint: Some(format!("sha256:{}", "ef".repeat(32))),
+                pinned_fingerprint: Some(format!("sha256:{}", "ef".repeat(32))),
             });
         }
         let emitted: Rc<RefCell<Option<Outgoing>>> = Rc::new(RefCell::new(None));
@@ -745,6 +942,7 @@ mod tests {
         });
         fixture.window(egui::vec2(960., 760.));
         fixture.settle();
+        assert!(fixture.by_label("Fingerprint verified").is_some());
 
         let refresh = fixture.by_label("Refresh").expect("Refresh button");
         fixture.click(&refresh);
@@ -777,6 +975,8 @@ mod tests {
                     status: MachineStatus { id, state: Some("running".into()), disk: disk.clone() },
                     checked_at_secs: 100.0,
                 }),
+                host_fingerprint: Some(format!("sha256:{}", "12".repeat(32))),
+                pinned_fingerprint: None,
             });
         }
         let now = Rc::new(RefCell::new(105.0_f64));
@@ -793,6 +993,7 @@ mod tests {
         });
         fixture.window(egui::vec2(960., 760.));
         fixture.settle();
+        assert!(fixture.by_label("Fingerprint unpinned").is_some());
 
         // Click a fresh power control ("Pause").
         let pause = fixture.by_label("Pause").expect("Pause button");
@@ -817,5 +1018,41 @@ mod tests {
         fixture.click(&check);
         fixture.settle();
         assert!(matches!(*emitted.borrow(), Some(Outgoing::CheckStatus { id: got, .. }) if got == id));
+    }
+
+    #[test]
+    fn connect_view_switches_to_pairing_mode_and_emits_pair_request() {
+        let fp = format!("sha256:{}", "ab".repeat(32));
+        let state = Rc::new(RefCell::new(AppState::new("http://127.0.0.1:8698".into())));
+        let emitted: Rc<RefCell<Option<Outgoing>>> = Rc::new(RefCell::new(None));
+        let state_ref = Rc::clone(&state);
+        let emitted_ref = Rc::clone(&emitted);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let mut s = state_ref.borrow_mut();
+            if let Some(out) = show(ui, &mut s, 10.0).into_iter().next() {
+                *emitted_ref.borrow_mut() = Some(out);
+            }
+        });
+        fixture.window(egui::vec2(960., 760.));
+        fixture.settle();
+
+        let toggle = fixture.by_label("Pair with one-time code").expect("Pair toggle");
+        fixture.click(&toggle);
+        fixture.settle();
+        assert!(state.borrow().pair_mode);
+
+        {
+            let mut s = state.borrow_mut();
+            s.fingerprint_input = fp.clone();
+            s.pair_code_input = Zeroizing::new("2345-6789-ABCD-EFGH-JKLM-NPQR".into());
+        }
+        fixture.settle();
+        let pair_btn = fixture.by_label("Pair and connect").expect("Pair and connect button");
+        fixture.click(&pair_btn);
+        fixture.settle();
+        assert!(matches!(
+            *emitted.borrow(),
+            Some(Outgoing::Pair { ref expected_fingerprint, .. }) if *expected_fingerprint == fp
+        ));
     }
 }

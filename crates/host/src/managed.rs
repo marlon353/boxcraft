@@ -6,7 +6,9 @@ use crate::{
     live::{Process, add_devices},
 };
 use boxcraft_model::tools::{self, Tool};
-use boxcraft_model::{Architecture, Clipboard, Clock, Definition, DiskController, Forward, MachineId, Network, Share};
+use boxcraft_model::{
+    Architecture, BootOrder, Clipboard, Clock, Definition, DiskController, Forward, MachineId, Network, Share,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -63,6 +65,8 @@ pub struct Boot<'a> {
     /// The image in drive A: and whether the guest may write to it. A floppy boots before the disk and the disc.
     pub floppy: Option<(&'a Path, bool)>,
     pub setup: Option<Setup<'a>>,
+    /// The library's virtual network when `config.network == Network::Named`.
+    pub virtual_network: Option<&'a boxcraft_model::VirtualNetwork>,
 }
 
 /// The guided install's serial port log, where the guest writes its completion line.
@@ -156,10 +160,16 @@ fn expected(md: &fs::Metadata, socket: bool, _: &Path) -> io::Result<bool> {
 }
 
 fn lock(dir: &Path, name: &str) -> Result<File, String> {
+    lock_with(dir, name, true)
+}
+
+fn lock_with(dir: &Path, name: &str, create: bool) -> Result<File, String> {
     let mut options = File::options();
-    options.write(true).create(true).truncate(false);
+    options.write(true).create(create).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600);
+    if create {
+        options.mode(0o600);
+    }
     let file = options.open(checked_path(dir, name, false).map_err(text)?).map_err(text)?;
     // A periodic activity sample should not make a simultaneous power request fail.
     // Only wait for the short command channel, never the interactive console.
@@ -467,6 +477,11 @@ fn serial_port(plan: &Boot<'_>) -> boxcraft_model::Serial {
 }
 
 impl Instance {
+    /// Unique identifier for this running QEMU session (distinguishes restarts from the same run).
+    pub fn session_token(&self) -> MachineId {
+        self.token
+    }
+
     pub fn load(dir: &Path, id: MachineId) -> Result<Self, String> {
         let path = dir.join("runtime.json");
         regular(&path).map_err(|_| "No managed session found")?;
@@ -533,6 +548,17 @@ impl Instance {
         regular(&path).ok()?;
         fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
     }
+    fn verified_pid(&self) -> Option<u32> {
+        let pid = self.pid()?;
+        #[cfg(unix)]
+        {
+            let name = self.name();
+            if !arguments(pid).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes())) {
+                return None;
+            }
+        }
+        Some(pid)
+    }
     pub fn running(&self) -> bool {
         // Windows shows no other process's arguments. QEMU answering on this private folder's display
         // socket shows it runs, and every control request then checks the session name over QMP.
@@ -540,8 +566,7 @@ impl Instance {
         return self.pid().is_some() && socket(&self.dir, "display").is_ok();
         #[cfg(unix)]
         {
-            let name = self.name();
-            self.pid().and_then(arguments).is_some_and(|args| args.iter().any(|arg| arg == name.as_bytes()))
+            self.verified_pid().is_some()
         }
     }
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
@@ -708,6 +733,9 @@ impl Instance {
             }
         };
         execute(&mut stream, value).map_err(channel)?;
+        if matches!(action, Control::Eject) {
+            suspend::block(&self.dir, suspend::OPTICAL_EJECTED);
+        }
         if matches!(action, Control::Shutdown | Control::Reset | Control::PowerOff) {
             log::record(&self.dir, &[], &format!("{action:?} requested."));
         }
@@ -748,8 +776,20 @@ impl Instance {
         Ok(())
     }
     pub fn activity(&self) -> Result<crate::Activity, String> {
-        let _lock = lock(&self.dir, "command.lock")?;
-        let mut stream = self.monitor("commands").map_err(|e| self.unanswered(e))?;
+        self.activity_inner(true, true)
+    }
+    /// Read live activity counters only while this session is running and serving its command
+    /// socket with an existing command lock, without creating files or writing log lines.
+    pub fn peek_activity(&self) -> Result<crate::Activity, String> {
+        if !self.running() || !self.dir.join("commands").exists() {
+            return Err("Machine is not running".into());
+        }
+        self.activity_inner(false, false)
+    }
+    fn activity_inner(&self, create_lock: bool, log_errors: bool) -> Result<crate::Activity, String> {
+        let _lock = lock_with(&self.dir, "command.lock", create_lock)?;
+        let mut stream =
+            self.monitor("commands").map_err(|e| if log_errors { self.unanswered(e) } else { channel(e) })?;
         let mut query = |name| request(&mut stream, name).map_err(channel);
         let status = query("query-status")?;
         let cpus = query("query-cpus-fast")?;
@@ -763,11 +803,14 @@ impl Instance {
         } else {
             None
         };
-        let mut activity = sample(self.network, &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
+        let mut activity =
+            sample((self.network, self.token), &status, &cpus, &memory, &blocks, &counters, balloon.as_ref())?;
         activity.remote_display = remote.map(|address| address.to_string());
+        let pid = self.verified_pid();
+        activity.host_rss_bytes = pid.and_then(host_rss_bytes);
         #[cfg(target_os = "linux")]
         if activity.state == "running" {
-            activity.vcpu_time_ns = self.pid().and_then(|pid| linux_vcpu_time(Path::new("/proc"), pid, &cpus));
+            activity.vcpu_time_ns = pid.and_then(|pid| linux_vcpu_time(Path::new("/proc"), pid, &cpus));
             activity.vcpu_session = activity.vcpu_time_ns.map(|_| self.token);
         }
         Ok(activity)
@@ -793,6 +836,12 @@ impl Instance {
         let actual = request(&mut stream, "query-balloon").map_err(channel)?["actual"].as_u64();
         Ok(actual.ok_or("QEMU did not report the balloon size")? >> 20)
     }
+    /// Hold one live snapshot edit across the disk job and its separate metadata updates.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn lock_live_snapshots(&self) -> Result<File, String> {
+        lock(&self.dir, "snapshot.lock")
+    }
+
     /// Snapshots on the running guest's system disk, and whether each also holds memory.
     pub fn snapshots(&self) -> Result<Vec<(String, bool)>, String> {
         let _lock = lock(&self.dir, "command.lock")?;
@@ -879,6 +928,15 @@ impl Instance {
     }
     /// Copies one host file to a new guest path through the QEMU guest agent.
     pub fn send_file(&self, source: &Path, guest: &str) -> Result<u64, String> {
+        self.send_file_with_progress(source, guest, &mut |_, _| true)
+    }
+    /// Copies one host file to a new guest path with chunk progress and cancellation support.
+    pub fn send_file_with_progress(
+        &self,
+        source: &Path,
+        guest: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64, String> {
         guest_path(guest)?;
         if !source.metadata().map_err(text)?.is_file() {
             return Err("Choose a regular file to send".into());
@@ -889,7 +947,24 @@ impl Instance {
             return Err(format!("Files over {} MiB cannot be sent", SEND_FILE_LIMIT >> 20));
         }
         let (_lock, mut stream) = self.agent_channel()?;
-        transfer(&mut stream, &data, guest)
+        transfer_with_progress(&mut stream, &data, guest, progress)
+    }
+    /// Copies one host directory (up to 64 MiB, 256 files, depth 16, rejecting all symlinks)
+    /// into a new POSIX guest directory through the QEMU guest agent.
+    pub fn send_dir(&self, source: &Path, guest_dir: &str) -> Result<crate::DirectoryTransfer, String> {
+        self.send_dir_with_progress(source, guest_dir, &mut |_, _| true)
+    }
+    /// Copies one host directory into a guest directory with cumulative byte progress and cancellation.
+    pub fn send_dir_with_progress(
+        &self,
+        source: &Path,
+        guest_dir: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<crate::DirectoryTransfer, String> {
+        let base = guest_dir_path(guest_dir)?;
+        let tree = collect_directory_tree(source)?;
+        let (_lock, mut stream) = self.agent_channel()?;
+        transfer_directory_with_progress(&mut stream, &tree, &base, progress)
     }
     fn agent_channel(&self) -> Result<(File, Monitor), String> {
         let lock = lock(&self.dir, "agent.lock")?;
@@ -913,27 +988,72 @@ impl Instance {
         let Ok(mut stream) = self.monitor("commands") else { return false };
         request(&mut stream, "query-chardev").is_ok_and(|devices| agent_port(&devices))
     }
-    /// Asks the guest agent for the guest's OS, hostname and addresses. An answer also proves the agent runs.
+    /// Asks the guest agent for the guest's OS, hostname, addresses, version, and capabilities.
+    /// An answer also proves the agent runs.
     pub fn guest_info(&self) -> Result<crate::GuestInfo, String> {
         let (_lock, mut stream) = self.agent_channel()?;
         info(&mut stream)
     }
+    /// Probes only the path-free, hostname-free guest agent version and capabilities of an actively
+    /// running QEMU guest, using a short bounded timeout so a silent guest never stalls diagnostics.
+    pub fn peek_guest_agent(&self) -> Option<crate::GuestAgentStatus> {
+        if !self.running() || !self.dir.join("agent").exists() {
+            return None;
+        }
+        let _lock = lock_with(&self.dir, "agent.lock", true).ok()?;
+        let stream = socket(&self.dir, "agent").ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let mut reader = BufReader::new(stream);
+        let status = agent_status(&mut reader).ok()?;
+        (status.version.is_some() || status.capabilities.is_some()).then_some(status)
+    }
     /// Copies one guest file of up to 64 MiB to a new host path through the QEMU guest agent.
     pub fn fetch_file(&self, guest: &str, dest: &Path) -> Result<u64, String> {
+        self.fetch_file_with_progress(guest, dest, &mut |_, _| true)
+    }
+    /// Copies one guest file of up to 64 MiB to a new host path with chunk progress, cancellation,
+    /// and durable host sync.
+    pub fn fetch_file_with_progress(
+        &self,
+        guest: &str,
+        dest: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<u64, String> {
         guest_path(guest)?;
         if dest.symlink_metadata().is_ok() {
             return Err("That host path already exists. Choose a new name.".into());
         }
         let data = {
             let (_lock, mut stream) = self.agent_channel()?;
-            fetch(&mut stream, guest)?
+            fetch_with_progress(&mut stream, guest, progress)?
         };
         let mut file = File::options().write(true).create_new(true).open(dest).map_err(text)?;
-        file.write_all(&data).map_err(|e| {
+        file.write_all(&data).and_then(|()| file.sync_all()).map_err(|e| {
             let _ = fs::remove_file(dest);
             text(e)
         })?;
         Ok(data.len() as u64)
+    }
+    /// Copies one guest directory (up to 64 MiB, 256 files, depth 16, rejecting symbolic links)
+    /// from a running disk guest to a new host directory through qemu-guest-agent.
+    pub fn fetch_dir(&self, guest_dir: &str, dest: &Path) -> Result<crate::DirectoryTransfer, String> {
+        self.fetch_dir_with_progress(guest_dir, dest, &mut |_, _| true)
+    }
+    /// Copies one guest directory to a new host directory with cumulative byte progress,
+    /// cancellation, durable host file sync, and full cleanup on failure or cancellation.
+    pub fn fetch_dir_with_progress(
+        &self,
+        guest_dir: &str,
+        dest: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<crate::DirectoryTransfer, String> {
+        let base = guest_dir_path(guest_dir)?;
+        if dest.symlink_metadata().is_ok() {
+            return Err("That host path already exists. Choose a new name.".into());
+        }
+        let (_lock, mut stream) = self.agent_channel()?;
+        fetch_directory_with_progress(&mut stream, &base, dest, progress)
     }
     /// Runs one command as the guest agent's user, usually root, and waits up to a minute for it.
     pub fn guest_exec(&self, command: &[String]) -> Result<crate::GuestExec, String> {
@@ -1002,11 +1122,103 @@ fn only_a_qemu_started_with_the_agent_port_counts_as_having_the_channel() {
 }
 const UNREADABLE: &str = "The guest agent sent an unreadable answer";
 
+const DIR_MAX_DEPTH: usize = 16;
+const DIR_MAX_FILES: usize = 256;
+const DIR_MAX_DIRS: usize = 256;
+const TRANSFER_CANCELLED: &str = "File transfer cancelled.";
+
 fn guest_path(guest: &str) -> Result<(), String> {
     if guest.is_empty() || guest.len() > 4096 || guest.chars().any(char::is_control) {
         return Err("Enter the guest path for the file".into());
     }
+    if guest.split(['/', '\\']).any(|part| part == "..") {
+        return Err("Guest path must not contain '..' parent-directory traversal.".into());
+    }
     Ok(())
+}
+
+fn guest_dir_path(guest_dir: &str) -> Result<String, String> {
+    guest_path(guest_dir)?;
+    if !guest_dir.starts_with('/') {
+        return Err("Directory transfer expects an absolute POSIX guest path starting with '/'.".into());
+    }
+    if guest_dir.contains('\\') {
+        return Err("Directory transfer expects a POSIX guest path without backslashes.".into());
+    }
+    let trimmed = guest_dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Choose a subdirectory inside the guest rather than '/'.".into());
+    }
+    if trimmed[1..].split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err("Guest directory path must not contain empty, '.', or '..' components.".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug)]
+struct DirectoryTree {
+    dirs: Vec<String>,
+    files: Vec<(String, PathBuf, u64)>,
+    total_bytes: u64,
+}
+
+fn collect_directory_tree(root: &Path) -> Result<DirectoryTree, String> {
+    let root_meta = root.symlink_metadata().map_err(text)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("Choose a regular directory (not a symbolic link) to send.".into());
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((current, prefix, depth)) = stack.pop() {
+        let mut entries: Vec<_> =
+            fs::read_dir(&current).map_err(text)?.collect::<io::Result<Vec<_>>>().map_err(text)?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let ft = entry.file_type().map_err(text)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "Directory contains a non-UTF-8 file name, which cannot be sent.".to_owned())?;
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control)
+            {
+                return Err(format!("Refusing unsafe file name {name:?} inside the directory."));
+            }
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if ft.is_symlink() {
+                return Err(format!("Refusing to transfer symbolic link {rel:?} inside the directory."));
+            }
+            if ft.is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > DIR_MAX_DEPTH {
+                    return Err(format!("Directory exceeds the maximum nesting depth of {DIR_MAX_DEPTH}."));
+                }
+                if dirs.len() >= DIR_MAX_DIRS {
+                    return Err(format!("Directory exceeds the maximum of {DIR_MAX_DIRS} subdirectories."));
+                }
+                dirs.push(rel.clone());
+                stack.push((entry.path(), rel, next_depth));
+            } else if ft.is_file() {
+                if files.len() >= DIR_MAX_FILES {
+                    return Err(format!("Directory exceeds the maximum of {DIR_MAX_FILES} files."));
+                }
+                let size = entry.metadata().map_err(text)?.len();
+                total_bytes = total_bytes.checked_add(size).filter(|&sum| sum <= SEND_FILE_LIMIT).ok_or_else(|| {
+                    format!("Directory contents exceed the {} MiB transfer limit.", SEND_FILE_LIMIT >> 20)
+                })?;
+                files.push((rel, entry.path(), size));
+            } else {
+                return Err(format!("Refusing to transfer special file {rel:?} inside the directory."));
+            }
+        }
+    }
+    dirs.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(DirectoryTree { dirs, files, total_bytes })
 }
 
 fn unbase64(text: &str) -> Option<Vec<u8>> {
@@ -1084,6 +1296,42 @@ fn sync(stream: &mut Monitor) -> Result<(), String> {
     if answered { Ok(()) } else { Err(NO_AGENT.into()) }
 }
 
+fn parse_guest_agent_info(value: &Value) -> crate::GuestAgentStatus {
+    let version = value["version"]
+        .as_str()
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let capabilities = value["supported_commands"].as_array().map(|commands| {
+        let mut enabled = std::collections::HashSet::new();
+        for entry in commands.iter().take(512) {
+            if entry["enabled"].as_bool() == Some(true)
+                && let Some(name) = entry["name"].as_str()
+            {
+                enabled.insert(name);
+            }
+        }
+        crate::GuestAgentCapabilities {
+            file_transfer: ["guest-file-open", "guest-file-read", "guest-file-write", "guest-file-close"]
+                .into_iter()
+                .all(|cmd| enabled.contains(cmd)),
+            exec: enabled.contains("guest-exec") && enabled.contains("guest-exec-status"),
+            time_sync: enabled.contains("guest-set-time"),
+            shutdown: enabled.contains("guest-shutdown"),
+        }
+    });
+    crate::GuestAgentStatus { version, capabilities }
+}
+
+fn agent_status(stream: &mut Monitor) -> Result<crate::GuestAgentStatus, String> {
+    sync(stream)?;
+    let answer = match agent(stream, "guest-info", json!({})) {
+        Err(silent) if silent == NO_AGENT => return Err(silent),
+        answer => answer.unwrap_or_default(),
+    };
+    Ok(parse_guest_agent_info(&answer))
+}
+
 fn info(stream: &mut Monitor) -> Result<crate::GuestInfo, String> {
     sync(stream)?;
     // An agent may lack or block any one of these, which leaves that field empty.
@@ -1110,10 +1358,36 @@ fn info(stream: &mut Monitor) -> Result<crate::GuestInfo, String> {
         .take(16)
         .map(|ip| ip.to_string())
         .collect();
-    Ok(crate::GuestInfo { os, hostname, addresses })
+    let status = parse_guest_agent_info(&ask(stream, "guest-info")?);
+    Ok(crate::GuestInfo {
+        os,
+        hostname,
+        addresses,
+        agent_version: status.version,
+        agent_capabilities: status.capabilities,
+    })
 }
 
+#[cfg(test)]
 fn fetch(stream: &mut Monitor, guest: &str) -> Result<Vec<u8>, String> {
+    fetch_with_progress(stream, guest, &mut |_, _| true)
+}
+
+fn fetch_with_progress(
+    stream: &mut Monitor,
+    guest: &str,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Vec<u8>, String> {
+    fetch_with_progress_limit(stream, guest, SEND_FILE_LIMIT, progress)
+}
+
+fn fetch_with_progress_limit(
+    stream: &mut Monitor,
+    guest: &str,
+    limit: u64,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<Vec<u8>, String> {
+    guest_path(guest)?;
     sync(stream)?;
     stream.get_ref().set_read_timeout(Some(Duration::from_secs(30))).map_err(text)?;
     let handle = agent(stream, "guest-file-open", json!({"path":guest,"mode":"rb"}))?;
@@ -1125,8 +1399,11 @@ fn fetch(stream: &mut Monitor, guest: &str) -> Result<Vec<u8>, String> {
         };
         let Some(bytes) = part["buf-b64"].as_str().and_then(unbase64) else { break Err(UNREADABLE.to_owned()) };
         data.extend_from_slice(&bytes);
-        if data.len() as u64 > SEND_FILE_LIMIT {
+        if data.len() as u64 > limit {
             break Err(format!("Files over {} MiB cannot be copied", SEND_FILE_LIMIT >> 20));
+        }
+        if !progress(data.len() as u64, 0) {
+            break Err(TRANSFER_CANCELLED.to_owned());
         }
         if part["eof"] == true || bytes.is_empty() {
             break Ok(());
@@ -1136,9 +1413,221 @@ fn fetch(stream: &mut Monitor, guest: &str) -> Result<Vec<u8>, String> {
     read.map(|()| data)
 }
 
+/// POSIX `sh` directory walker executed inside the guest with the target path passed as `$1`.
+/// Uses subshell recursion (`walk() ( ... )`) so variables stay local on dash, BusyBox ash,
+/// bash and FreeBSD sh without GNU extensions.
+const GUEST_DIR_WALK_SCRIPT: &str = r#"set -eu
+root=$1
+[ ! -L "$root" ] || { printf 'SYMLINK_ROOT\n' >&2; exit 2; }
+[ -d "$root" ] || { printf 'NOT_A_DIR\n' >&2; exit 3; }
+walk() (
+  dir=$1
+  rel=$2
+  depth=$3
+  [ "$depth" -le 16 ] || { printf 'TOO_DEEP\n' >&2; exit 4; }
+  [ -r "$dir" ] && [ -x "$dir" ] && ls -a -- "$dir" >/dev/null 2>&1 || { printf 'UNREADABLE_DIR\n' >&2; exit 5; }
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name=${entry##*/}
+    if [ -n "$rel" ]; then r="$rel/$name"; else r="$name"; fi
+    if [ -L "$entry" ]; then
+      printf 'L\0%s\0' "$r"
+    elif [ -d "$entry" ]; then
+      printf 'D\0%s\0' "$r"
+      walk "$entry" "$r" $((depth + 1))
+    elif [ -f "$entry" ]; then
+      printf 'F\0%s\0' "$r"
+    else
+      printf 'S\0%s\0' "$r"
+    fi
+  done
+)
+walk "$root" "" 0
+"#;
+
+struct RawGuestExec {
+    exit_code: Option<i64>,
+    signal: Option<i64>,
+    stdout: Vec<u8>,
+    stderr: String,
+    truncated: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GuestDirectoryListing {
+    dirs: Vec<String>,
+    files: Vec<String>,
+}
+
+fn validate_guest_relative_path(rel: &str) -> Result<usize, String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') || rel.contains('\\') || rel.contains(':') {
+        return Err(format!("Refusing unsafe relative path {rel:?} returned by the guest."));
+    }
+    let mut depth = 0usize;
+    for part in rel.split('/') {
+        if part.is_empty() || matches!(part, "." | "..") || part.chars().any(char::is_control) {
+            return Err(format!("Refusing unsafe relative path {rel:?} returned by the guest."));
+        }
+        depth += 1;
+    }
+    Ok(depth)
+}
+
+fn parse_guest_directory_listing(outcome: &RawGuestExec) -> Result<GuestDirectoryListing, String> {
+    if outcome.truncated {
+        return Err("Guest directory listing exceeded the transfer limit.".into());
+    }
+    match outcome.exit_code {
+        Some(0) => {}
+        Some(2) => return Err("Choose a regular guest directory (not a symbolic link) to copy.".into()),
+        Some(3) => return Err("Choose an existing regular directory inside the guest.".into()),
+        Some(4) => return Err(format!("Directory exceeds the maximum nesting depth of {DIR_MAX_DEPTH}.")),
+        Some(5) => return Err("Cannot read a directory inside the guest (permission denied or unreadable).".into()),
+        _ => {
+            let detail = outcome.stderr.trim();
+            return Err(if detail.is_empty() {
+                "Could not read the target directory inside the guest.".to_owned()
+            } else {
+                format!("Could not read the target directory inside the guest: {detail}")
+            });
+        }
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if !outcome.stdout.is_empty() {
+        let Some(trimmed) = outcome.stdout.strip_suffix(b"\0") else {
+            return Err("The guest returned a malformed directory listing.".into());
+        };
+        let mut fields = trimmed.split(|&b| b == 0);
+        while let Some(kind_bytes) = fields.next() {
+            let Some(rel_bytes) = fields.next() else {
+                return Err("The guest returned a malformed directory listing.".into());
+            };
+            let rel = std::str::from_utf8(rel_bytes).map_err(|_| {
+                "The guest directory contains a non-UTF-8 file name, which cannot be copied.".to_owned()
+            })?;
+            let depth = validate_guest_relative_path(rel)?;
+            if !seen.insert(rel.to_owned()) {
+                return Err(format!("The guest returned a duplicate directory entry {rel:?}."));
+            }
+            match kind_bytes {
+                b"L" => return Err(format!("Refusing to copy symbolic link {rel:?} from the guest.")),
+                b"S" => return Err(format!("Refusing to copy special file {rel:?} from the guest.")),
+                b"D" => {
+                    if depth > DIR_MAX_DEPTH {
+                        return Err(format!("Directory exceeds the maximum nesting depth of {DIR_MAX_DEPTH}."));
+                    }
+                    if dirs.len() >= DIR_MAX_DIRS {
+                        return Err(format!("Directory exceeds the maximum of {DIR_MAX_DIRS} subdirectories."));
+                    }
+                    dirs.push(rel.to_owned());
+                }
+                b"F" => {
+                    if depth > DIR_MAX_DEPTH + 1 {
+                        return Err(format!("Directory exceeds the maximum nesting depth of {DIR_MAX_DEPTH}."));
+                    }
+                    if files.len() >= DIR_MAX_FILES {
+                        return Err(format!("Directory exceeds the maximum of {DIR_MAX_FILES} files."));
+                    }
+                    files.push(rel.to_owned());
+                }
+                _ => return Err("The guest returned an unknown directory entry type.".into()),
+            }
+        }
+    }
+    dirs.sort();
+    files.sort();
+    let dir_set: std::collections::BTreeSet<&str> = dirs.iter().map(String::as_str).collect();
+    for rel in dirs.iter().chain(&files) {
+        if let Some((parent, _)) = rel.rsplit_once('/')
+            && !dir_set.contains(parent)
+        {
+            return Err(format!("The guest directory listing is missing parent folder {parent:?}."));
+        }
+    }
+    Ok(GuestDirectoryListing { dirs, files })
+}
+
+fn create_private_staging_dir(dest: &Path) -> Result<PathBuf, String> {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let stage =
+        parent.join(format!(".boxcraft-fetch-{}-{}", std::process::id(), boxcraft_model::MachineId::new_v4().simple()));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&stage).map_err(text)?;
+    Ok(stage)
+}
+
+fn fetch_directory_with_progress(
+    stream: &mut Monitor,
+    guest_base: &str,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<crate::DirectoryTransfer, String> {
+    if dest.symlink_metadata().is_ok() {
+        return Err("That host path already exists. Choose a new name.".into());
+    }
+    let cmd = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        GUEST_DIR_WALK_SCRIPT.to_owned(),
+        "boxcraft-fetch-dir".to_owned(),
+        guest_base.to_owned(),
+    ];
+    let outcome = exec_raw(stream, &cmd, Duration::from_secs(30))?;
+    let listing = parse_guest_directory_listing(&outcome)?;
+    let stage = create_private_staging_dir(dest)?;
+    let result = (|| -> Result<crate::DirectoryTransfer, String> {
+        for rel in &listing.dirs {
+            fs::create_dir(stage.join(rel)).map_err(text)?;
+        }
+        let mut transferred_bytes = 0u64;
+        for rel in &listing.files {
+            let remaining = SEND_FILE_LIMIT.saturating_sub(transferred_bytes);
+            let guest_file = format!("{guest_base}/{rel}");
+            let base_done = transferred_bytes;
+            let data =
+                fetch_with_progress_limit(stream, &guest_file, remaining, &mut |done, _| progress(base_done + done, 0))
+                    .map_err(|err| {
+                        if err.starts_with("Files over") {
+                            format!("Directory contents exceed the {} MiB transfer limit.", SEND_FILE_LIMIT >> 20)
+                        } else {
+                            err
+                        }
+                    })?;
+            let host_file = stage.join(rel);
+            let mut file = File::options().write(true).create_new(true).open(&host_file).map_err(text)?;
+            file.write_all(&data).and_then(|()| file.sync_all()).map_err(text)?;
+            transferred_bytes += data.len() as u64;
+        }
+        if listing.files.is_empty() && !progress(0, 0) {
+            return Err(TRANSFER_CANCELLED.to_owned());
+        }
+        if dest.symlink_metadata().is_ok() {
+            return Err("That host path already exists. Choose a new name.".into());
+        }
+        fs::rename(&stage, dest).map_err(text)?;
+        Ok(crate::DirectoryTransfer {
+            files: listing.files.len(),
+            directories: 1 + listing.dirs.len(),
+            bytes: transferred_bytes,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
 const EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
 
-fn exec(stream: &mut Monitor, command: &[String], wait: Duration) -> Result<crate::GuestExec, String> {
+fn exec_raw(stream: &mut Monitor, command: &[String], wait: Duration) -> Result<RawGuestExec, String> {
     let [path, args @ ..] = command else { return Err("Enter the command to run in the guest".into()) };
     sync(stream)?;
     let started = agent(stream, "guest-exec", json!({"path":path,"arg":args,"capture-output":true}))?;
@@ -1149,16 +1638,17 @@ fn exec(stream: &mut Monitor, command: &[String], wait: Duration) -> Result<crat
         let status = agent_limited(stream, "guest-exec-status", json!({"pid":pid}), 48 * 1024 * 1024)?;
         if status["exited"] == true {
             let mut truncated = status["out-truncated"] == true || status["err-truncated"] == true;
-            let mut output = |key: &str| {
+            let mut take_bytes = |key: &str| {
                 let mut bytes = status[key].as_str().and_then(unbase64).unwrap_or_default();
                 if bytes.len() > EXEC_OUTPUT_LIMIT {
                     bytes.truncate(EXEC_OUTPUT_LIMIT);
                     truncated = true;
                 }
-                String::from_utf8_lossy(&bytes).into_owned()
+                bytes
             };
-            let (stdout, stderr) = (output("out-data"), output("err-data"));
-            return Ok(crate::GuestExec {
+            let stdout = take_bytes("out-data");
+            let stderr = String::from_utf8_lossy(&take_bytes("err-data")).into_owned();
+            return Ok(RawGuestExec {
                 exit_code: status["exitcode"].as_i64(),
                 signal: status["signal"].as_i64(),
                 stdout,
@@ -1176,7 +1666,29 @@ fn exec(stream: &mut Monitor, command: &[String], wait: Duration) -> Result<crat
     }
 }
 
+fn exec(stream: &mut Monitor, command: &[String], wait: Duration) -> Result<crate::GuestExec, String> {
+    let raw = exec_raw(stream, command, wait)?;
+    Ok(crate::GuestExec {
+        exit_code: raw.exit_code,
+        signal: raw.signal,
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: raw.stderr,
+        truncated: raw.truncated,
+    })
+}
+
+#[cfg(test)]
 fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, String> {
+    transfer_with_progress(stream, data, guest, &mut |_, _| true)
+}
+
+fn transfer_with_progress(
+    stream: &mut Monitor,
+    data: &[u8],
+    guest: &str,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<u64, String> {
+    guest_path(guest)?;
     sync(stream)?;
     // A guest may take a while to flush a chunk to a slow disk.
     stream.get_ref().set_read_timeout(Some(Duration::from_secs(30))).map_err(text)?;
@@ -1185,17 +1697,79 @@ fn transfer(stream: &mut Monitor, data: &[u8], guest: &str) -> Result<u64, Strin
         return Err("That guest path already exists. Choose a new name.".into());
     }
     let handle = agent(stream, "guest-file-open", json!({"path":guest,"mode":"wb"}))?;
-    let written = data.chunks(48 * 1024).try_for_each(|chunk| {
-        let done = agent(stream, "guest-file-write", json!({"handle":handle,"buf-b64":base64(chunk)}))?;
-        if done["count"].as_u64() != Some(chunk.len() as u64) {
-            return Err("The guest stored only part of the file. Check free space in the guest.".to_owned());
-        }
-        Ok(())
-    });
+    let total = data.len() as u64;
+    let mut sent = 0u64;
+    let written = if data.is_empty() {
+        if !progress(0, 0) { Err(TRANSFER_CANCELLED.to_owned()) } else { Ok(()) }
+    } else {
+        data.chunks(48 * 1024).try_for_each(|chunk| {
+            let done = agent(stream, "guest-file-write", json!({"handle":handle,"buf-b64":base64(chunk)}))?;
+            if done["count"].as_u64() != Some(chunk.len() as u64) {
+                return Err("The guest stored only part of the file. Check free space in the guest.".to_owned());
+            }
+            sent += chunk.len() as u64;
+            if !progress(sent, total) {
+                return Err(TRANSFER_CANCELLED.to_owned());
+            }
+            Ok(())
+        })
+    };
+    let flushed =
+        if written.is_ok() { agent(stream, "guest-file-flush", json!({"handle":handle})).map(drop) } else { Ok(()) };
     let closed = agent(stream, "guest-file-close", json!({"handle":handle}));
     written?;
+    flushed?;
     closed?;
-    Ok(data.len() as u64)
+    Ok(total)
+}
+
+fn transfer_directory_with_progress(
+    stream: &mut Monitor,
+    tree: &DirectoryTree,
+    guest_base: &str,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<crate::DirectoryTransfer, String> {
+    let mut targets = Vec::with_capacity(1 + tree.dirs.len());
+    targets.push(guest_base.to_owned());
+    for rel in &tree.dirs {
+        targets.push(format!("{guest_base}/{rel}"));
+    }
+    for batch in targets.chunks(64) {
+        let mut cmd = Vec::with_capacity(batch.len() + 3);
+        cmd.push("mkdir".to_owned());
+        cmd.push("-p".to_owned());
+        cmd.push("--".to_owned());
+        cmd.extend(batch.iter().cloned());
+        let outcome = exec(stream, &cmd, Duration::from_secs(30))?;
+        if outcome.exit_code != Some(0) {
+            let detail = outcome.stderr.trim();
+            return Err(if detail.is_empty() {
+                "Could not create the target directory inside the guest.".to_owned()
+            } else {
+                format!("Could not create the target directory inside the guest: {detail}")
+            });
+        }
+    }
+    let mut transferred_bytes = 0u64;
+    let total = tree.total_bytes;
+    for (rel, host_path, _planned_size) in &tree.files {
+        // Re-verify right before reading so a concurrent symlink swap cannot escape the directory.
+        let meta = host_path.symlink_metadata().map_err(text)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("Refusing to transfer changed or symbolic-link entry {rel:?}."));
+        }
+        let remaining = SEND_FILE_LIMIT.saturating_sub(transferred_bytes);
+        let mut data = Vec::new();
+        File::open(host_path).map_err(text)?.take(remaining + 1).read_to_end(&mut data).map_err(text)?;
+        if data.len() as u64 > remaining {
+            return Err(format!("Directory contents exceed the {} MiB transfer limit.", SEND_FILE_LIMIT >> 20));
+        }
+        let target = format!("{guest_base}/{rel}");
+        let base_done = transferred_bytes;
+        let written = transfer_with_progress(stream, &data, &target, &mut |done, _| progress(base_done + done, total))?;
+        transferred_bytes += written;
+    }
+    Ok(crate::DirectoryTransfer { files: tree.files.len(), directories: targets.len(), bytes: transferred_bytes })
 }
 
 #[test]
@@ -1233,6 +1807,7 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
             "guest-file-open /tmp/a",
             "guest-file-open /tmp/a",
             "guest-file-write YWJj",
+            "guest-file-flush ",
             "guest-file-close "
         ]
     );
@@ -1263,6 +1838,507 @@ fn a_file_reaches_the_guest_agent_and_a_silent_guest_is_reported() {
 }
 
 #[test]
+fn guest_paths_reject_traversal_and_directory_transfers_enforce_symlinks_progress_and_cancellation() {
+    // Traversal rejection on POSIX and Windows paths.
+    for bad in ["", "../etc/passwd", "/tmp/../etc/shadow", r"C:\Users\..\Windows\win.ini", "/tmp/a\nb"] {
+        assert!(guest_path(bad).is_err(), "{bad:?}");
+    }
+    for ok in ["/tmp/file.txt", "sub/file.txt", r"C:\Users\demo\file.txt", "/tmp/a..b"] {
+        assert!(guest_path(ok).is_ok(), "{ok:?}");
+    }
+    for bad_dir in
+        ["/", "///", "relative/dir", "/tmp/../escape", "/tmp//dup", "/tmp/./dot", r"\windows\path", r"/tmp\bad"]
+    {
+        assert!(guest_dir_path(bad_dir).is_err(), "{bad_dir:?}");
+    }
+    assert_eq!(guest_dir_path("/tmp/drop/").unwrap(), "/tmp/drop");
+
+    // Host directory walk enforces regular tree, bounds (depth, dir count, file count), and rejects symlinks.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bundle");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("a.txt"), b"hello").unwrap();
+    fs::write(root.join("nested/b.txt"), b"world!").unwrap();
+    assert!(collect_directory_tree(&root.join("a.txt")).unwrap_err().contains("regular directory"));
+    let tree = collect_directory_tree(&root).unwrap();
+    assert_eq!(tree.dirs, ["nested"]);
+    assert_eq!(tree.files.len(), 2);
+    assert_eq!(tree.total_bytes, 11);
+
+    let deep_root = dir.path().join("too-deep");
+    let mut deep = deep_root.clone();
+    for i in 0..=DIR_MAX_DEPTH {
+        deep = deep.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    assert!(collect_directory_tree(&deep_root).unwrap_err().contains("nesting depth"));
+
+    let many_dirs = dir.path().join("too-many-dirs");
+    fs::create_dir(&many_dirs).unwrap();
+    for i in 0..=DIR_MAX_DIRS {
+        fs::create_dir(many_dirs.join(format!("d{i}"))).unwrap();
+    }
+    assert!(collect_directory_tree(&many_dirs).unwrap_err().contains("subdirectories"));
+
+    let many_files = dir.path().join("too-many-files");
+    fs::create_dir(&many_files).unwrap();
+    for i in 0..=DIR_MAX_FILES {
+        fs::write(many_files.join(format!("f{i}.txt")), b"").unwrap();
+    }
+    assert!(collect_directory_tree(&many_files).unwrap_err().contains("files"));
+
+    #[cfg(unix)]
+    {
+        let link_root = dir.path().join("link-root");
+        std::os::unix::fs::symlink(&root, &link_root).unwrap();
+        assert!(collect_directory_tree(&link_root).unwrap_err().contains("symbolic link"));
+
+        let poisoned = dir.path().join("with-symlink");
+        fs::create_dir_all(&poisoned).unwrap();
+        std::os::unix::fs::symlink(root.join("a.txt"), poisoned.join("escape.txt")).unwrap();
+        assert!(collect_directory_tree(&poisoned).unwrap_err().contains("symbolic link"));
+
+        let ctrl_dir = dir.path().join("with-ctrl");
+        fs::create_dir_all(&ctrl_dir).unwrap();
+        fs::write(ctrl_dir.join("bad\nname"), b"x").unwrap();
+        assert!(collect_directory_tree(&ctrl_dir).unwrap_err().contains("unsafe file name"));
+    }
+
+    // Mock guest-agent round-trip for directory upload: creates directories via mkdir -p --,
+    // writes + flushes each file, and reports cumulative byte progress.
+    let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+    host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+    let fake = std::thread::spawn(move || {
+        let mut created_dirs = Vec::new();
+        let mut written_paths = Vec::new();
+        let mut flushes = 0usize;
+        while let Ok(call) = read_message(&mut guest) {
+            let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+            let answer = match name {
+                "guest-sync" => json!({"return": args["id"]}),
+                "guest-exec" => {
+                    created_dirs.push((args["path"].clone(), args["arg"].clone()));
+                    json!({"return": {"pid": 9}})
+                }
+                "guest-exec-status" => json!({"return": {"exited": true, "exitcode": 0}}),
+                "guest-file-open" if args["mode"] == "r" => {
+                    json!({"error": {"class": "GenericError", "desc": "missing"}})
+                }
+                "guest-file-open" => {
+                    written_paths.push(args["path"].as_str().unwrap().to_owned());
+                    json!({"return": 12})
+                }
+                "guest-file-write" => {
+                    let bytes = unbase64(args["buf-b64"].as_str().unwrap()).unwrap();
+                    json!({"return": {"count": bytes.len(), "eof": false}})
+                }
+                "guest-file-flush" => {
+                    flushes += 1;
+                    json!({"return": {}})
+                }
+                _ => json!({"return": {}}),
+            };
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        (created_dirs, written_paths, flushes)
+    });
+    let mut progress_points = Vec::new();
+    let summary = transfer_directory_with_progress(&mut host, &tree, "/tmp/drop", &mut |done, total| {
+        progress_points.push((done, total));
+        true
+    })
+    .unwrap();
+    // Empty file transfer succeeds and reports (0, 0), and refuses when cancelled.
+    let mut empty_progress = Vec::new();
+    assert_eq!(
+        transfer_with_progress(&mut host, &[], "/tmp/empty", &mut |done, total| {
+            empty_progress.push((done, total));
+            true
+        })
+        .unwrap(),
+        0
+    );
+    assert_eq!(empty_progress, [(0, 0)]);
+    assert!(
+        transfer_with_progress(&mut host, &[], "/tmp/empty-cancel", &mut |_, _| false)
+            .unwrap_err()
+            .contains("cancelled")
+    );
+    drop(host);
+    let (created_dirs, written_paths, flushes) = fake.join().unwrap();
+    assert_eq!(summary, crate::DirectoryTransfer { files: 2, directories: 2, bytes: 11 });
+    assert_eq!(created_dirs, vec![(json!("mkdir"), json!(["-p", "--", "/tmp/drop", "/tmp/drop/nested"]))]);
+    assert_eq!(written_paths, ["/tmp/drop/a.txt", "/tmp/drop/nested/b.txt", "/tmp/empty", "/tmp/empty-cancel"]);
+    assert_eq!(flushes, 3);
+    assert_eq!(progress_points, [(5, 11), (11, 11)]);
+
+    // Guest mkdir failure reports stderr detail when present and a generic message when absent.
+    for (stderr_b64, expected_msg) in
+        [(Some(base64(b"permission denied\n")), "permission denied"), (None, "Could not create")]
+    {
+        let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+        let fake_mkdir = std::thread::spawn(move || {
+            while let Ok(call) = read_message(&mut guest) {
+                let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+                let answer = match name {
+                    "guest-sync" => json!({"return": args["id"]}),
+                    "guest-exec" => json!({"return": {"pid": 10}}),
+                    "guest-exec-status" => match &stderr_b64 {
+                        Some(err) => json!({"return": {"exited": true, "exitcode": 1, "err-data": err}}),
+                        None => json!({"return": {"exited": true, "exitcode": 1}}),
+                    },
+                    _ => json!({"return": {}}),
+                };
+                writeln!(guest.get_mut(), "{answer}").unwrap();
+            }
+        });
+        let err = transfer_directory_with_progress(&mut host, &tree, "/tmp/fail", &mut |_, _| true).unwrap_err();
+        assert!(err.contains(expected_msg), "{err}");
+        drop(host);
+        fake_mkdir.join().unwrap();
+    }
+
+    // TOCTOU symlink swap after tree collection is refused before reading the file.
+    #[cfg(unix)]
+    {
+        let swap_dir = dir.path().join("toctou");
+        fs::create_dir(&swap_dir).unwrap();
+        let victim = swap_dir.join("x.txt");
+        fs::write(&victim, b"ok").unwrap();
+        let swap_tree = collect_directory_tree(&swap_dir).unwrap();
+        fs::remove_file(&victim).unwrap();
+        std::os::unix::fs::symlink(root.join("a.txt"), &victim).unwrap();
+
+        let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+        let fake_ok_mkdir = std::thread::spawn(move || {
+            while let Ok(call) = read_message(&mut guest) {
+                let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+                let answer = match name {
+                    "guest-sync" => json!({"return": args["id"]}),
+                    "guest-exec" => json!({"return": {"pid": 11}}),
+                    "guest-exec-status" => json!({"return": {"exited": true, "exitcode": 0}}),
+                    _ => json!({"return": {}}),
+                };
+                writeln!(guest.get_mut(), "{answer}").unwrap();
+            }
+        });
+        let err = transfer_directory_with_progress(&mut host, &swap_tree, "/tmp/toctou", &mut |_, _| true).unwrap_err();
+        assert!(err.contains("symbolic-link"), "{err}");
+        drop(host);
+        fake_ok_mkdir.join().unwrap();
+    }
+
+    // Instance wrapper methods validate paths, sources, destinations, and running state before opening the channel.
+    let id = MachineId::new_v4();
+    let stopped = Instance {
+        dir: dir.path().to_path_buf(),
+        ..serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":false})).unwrap()
+    };
+    assert!(stopped.send_file(&root.join("a.txt"), "/tmp/../bad").unwrap_err().contains(".."));
+    assert!(stopped.send_file(&root, "/tmp/ok").unwrap_err().contains("regular file"));
+    assert!(
+        stopped
+            .send_file_with_progress(&root.join("a.txt"), "/tmp/ok", &mut |_, _| true)
+            .unwrap_err()
+            .contains("not running")
+    );
+    assert!(stopped.send_dir(&root, "/tmp/../bad").unwrap_err().contains(".."));
+    assert!(stopped.send_dir(&root.join("a.txt"), "/tmp/ok").unwrap_err().contains("regular directory"));
+    assert!(stopped.send_dir_with_progress(&root, "/tmp/ok", &mut |_, _| true).unwrap_err().contains("not running"));
+    assert!(stopped.fetch_file("/tmp/../bad", &dir.path().join("out")).unwrap_err().contains(".."));
+    assert!(stopped.fetch_file("/tmp/ok", &root.join("a.txt")).unwrap_err().contains("already exists"));
+    assert!(
+        stopped
+            .fetch_file_with_progress("/tmp/ok", &dir.path().join("new-out"), &mut |_, _| true)
+            .unwrap_err()
+            .contains("not running")
+    );
+    assert!(stopped.fetch_dir("/tmp/../bad", &dir.path().join("fetched")).unwrap_err().contains(".."));
+    assert!(stopped.fetch_dir("/tmp/ok", &root).unwrap_err().contains("already exists"));
+    assert!(
+        stopped
+            .fetch_dir_with_progress("/tmp/ok", &dir.path().join("fetched"), &mut |_, _| true)
+            .unwrap_err()
+            .contains("not running")
+    );
+
+    // Cancellation stops transfer immediately and closes the open guest handle without flushing.
+    let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+    host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+    let fake_cancel = std::thread::spawn(move || {
+        let mut ops = Vec::new();
+        while let Ok(call) = read_message(&mut guest) {
+            let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+            ops.push(name.to_owned());
+            let answer = match name {
+                "guest-sync" => json!({"return": args["id"]}),
+                "guest-file-open" if args["mode"] == "r" => {
+                    json!({"error": {"class": "GenericError", "desc": "missing"}})
+                }
+                "guest-file-open" => json!({"return": 13}),
+                "guest-file-write" => {
+                    let bytes = unbase64(args["buf-b64"].as_str().unwrap()).unwrap();
+                    json!({"return": {"count": bytes.len(), "eof": false}})
+                }
+                "guest-file-read" => json!({"return": {"count": 4, "buf-b64": base64(b"abcd"), "eof": false}}),
+                _ => json!({"return": {}}),
+            };
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        ops
+    });
+    let big_payload = vec![0x41u8; 96 * 1024];
+    let cancelled = transfer_with_progress(&mut host, &big_payload, "/tmp/cancel", &mut |_, _| false).unwrap_err();
+    assert!(cancelled.contains("cancelled"), "{cancelled}");
+    let fetch_cancelled = fetch_with_progress(&mut host, "/tmp/remote", &mut |_, _| false).unwrap_err();
+    assert!(fetch_cancelled.contains("cancelled"), "{fetch_cancelled}");
+    drop(host);
+    let ops = fake_cancel.join().unwrap();
+    assert!(ops.iter().filter(|op| op.as_str() == "guest-file-close").count() == 2, "{ops:?}");
+    assert!(!ops.iter().any(|op| op == "guest-file-flush"), "{ops:?}");
+}
+
+#[test]
+fn fetch_directory_validates_guest_listings_walks_posix_trees_and_cleans_up_on_cancel() {
+    let ok = |stdout: &[u8]| RawGuestExec {
+        exit_code: Some(0),
+        signal: None,
+        stdout: stdout.to_vec(),
+        stderr: String::new(),
+        truncated: false,
+    };
+
+    // Valid nested listing parses cleanly.
+    let parsed = parse_guest_directory_listing(&ok(b"D\0sub\0F\0a.txt\0F\0sub/b.txt\0")).unwrap();
+    assert_eq!(
+        parsed,
+        GuestDirectoryListing { dirs: vec!["sub".into()], files: vec!["a.txt".into(), "sub/b.txt".into()] }
+    );
+    assert_eq!(parse_guest_directory_listing(&ok(b"")).unwrap(), GuestDirectoryListing { dirs: vec![], files: vec![] });
+
+    // Truncated, non-zero exit codes, non-UTF-8 names, malformed records, traversal, symlinks, special files, duplicates and missing parents are rejected.
+    assert!(
+        parse_guest_directory_listing(&RawGuestExec { truncated: true, ..ok(b"") })
+            .unwrap_err()
+            .contains("transfer limit")
+    );
+    for (code, stderr, expect) in [
+        (2, "SYMLINK_ROOT\n", "symbolic link"),
+        (3, "NOT_A_DIR\n", "existing regular directory"),
+        (4, "TOO_DEEP\n", "nesting depth"),
+        (5, "UNREADABLE_DIR\n", "permission denied"),
+        (1, "other error\n", "other error"),
+        (1, "", "Could not read"),
+    ] {
+        let err =
+            parse_guest_directory_listing(&RawGuestExec { exit_code: Some(code), stderr: stderr.into(), ..ok(b"") })
+                .unwrap_err();
+        assert!(err.contains(expect), "{code}: {err}");
+    }
+    for (bad, expect) in [
+        (&b"F\0no-trailing-nul"[..], "malformed"),
+        (&b"F\0"[..], "malformed"),
+        (&b"F\0bad\xff\0"[..], "non-UTF-8"),
+        (&b"X\0a.txt\0"[..], "unknown"),
+        (&b"L\0escape\0"[..], "symbolic link"),
+        (&b"S\0fifo\0"[..], "special file"),
+        (&b"F\0../escape\0"[..], "unsafe relative path"),
+        (&b"F\0/abs\0"[..], "unsafe relative path"),
+        (&b"F\0a\\b\0"[..], "unsafe relative path"),
+        (&b"F\0C:ads\0"[..], "unsafe relative path"),
+        (&b"F\0bad\nname\0"[..], "unsafe relative path"),
+        (&b"F\0a.txt\0F\0a.txt\0"[..], "duplicate"),
+        (&b"F\0missing/b.txt\0"[..], "missing parent"),
+    ] {
+        let err = parse_guest_directory_listing(&ok(bad)).unwrap_err();
+        assert!(err.contains(expect), "{bad:?}: {err}");
+    }
+    let mut too_many_files = Vec::new();
+    for i in 0..=DIR_MAX_FILES {
+        too_many_files.extend_from_slice(format!("F\0f{i}.txt\0").as_bytes());
+    }
+    assert!(parse_guest_directory_listing(&ok(&too_many_files)).unwrap_err().contains("files"));
+    let mut too_many_dirs = Vec::new();
+    for i in 0..=DIR_MAX_DIRS {
+        too_many_dirs.extend_from_slice(format!("D\0d{i}\0").as_bytes());
+    }
+    assert!(parse_guest_directory_listing(&ok(&too_many_dirs)).unwrap_err().contains("subdirectories"));
+
+    // Verify the actual POSIX `sh` walk script locally against a real temp tree (including dotfiles, unreadable dirs & symlinks).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("a.txt"), b"hello").unwrap();
+        fs::write(src.join(".hidden"), b"dot").unwrap();
+        fs::write(src.join("nested/b.txt"), b"world").unwrap();
+        let out = Command::new("/bin/sh")
+            .args(["-c", GUEST_DIR_WALK_SCRIPT, "boxcraft-fetch-dir"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let listing = parse_guest_directory_listing(&RawGuestExec {
+            exit_code: out.status.code().map(i64::from),
+            signal: None,
+            stdout: out.stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            truncated: false,
+        })
+        .unwrap();
+        assert_eq!(listing.dirs, ["nested"]);
+        assert_eq!(listing.files, [".hidden", "a.txt", "nested/b.txt"]);
+
+        // An unreadable subdirectory must fail loudly instead of silently looking empty.
+        let locked = src.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = fs::read_dir(&locked).is_err();
+        if enforced {
+            let out_locked = Command::new("/bin/sh")
+                .args(["-c", GUEST_DIR_WALK_SCRIPT, "boxcraft-fetch-dir"])
+                .arg(&src)
+                .output()
+                .unwrap();
+            assert_eq!(out_locked.status.code(), Some(5));
+            let err = parse_guest_directory_listing(&RawGuestExec {
+                exit_code: out_locked.status.code().map(i64::from),
+                signal: None,
+                stdout: out_locked.stdout,
+                stderr: String::from_utf8_lossy(&out_locked.stderr).into_owned(),
+                truncated: false,
+            })
+            .unwrap_err();
+            assert!(err.contains("permission denied"), "{err}");
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(&locked).unwrap();
+
+        std::os::unix::fs::symlink(src.join("a.txt"), src.join("link")).unwrap();
+        let out_sym = Command::new("/bin/sh")
+            .args(["-c", GUEST_DIR_WALK_SCRIPT, "boxcraft-fetch-dir"])
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out_sym.status.success());
+        let err = parse_guest_directory_listing(&RawGuestExec {
+            exit_code: out_sym.status.code().map(i64::from),
+            signal: None,
+            stdout: out_sym.stdout,
+            stderr: String::from_utf8_lossy(&out_sym.stderr).into_owned(),
+            truncated: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+    }
+
+    // Mock guest-agent end-to-end fetch-dir: stages privately before publishing, writes nested files
+    // durably, invokes progress for directory-only trees, and removes staging cleanly on cancel.
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("out");
+    let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+    host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let (mut host, mut guest) = (BufReader::new(host_sock), BufReader::new(guest_sock));
+    let fake = std::thread::spawn(move || {
+        let mut opened = Vec::new();
+        let mut current = String::new();
+        let mut listing_call = 0usize;
+        while let Ok(call) = read_message(&mut guest) {
+            let (name, args) = (call["execute"].as_str().unwrap(), &call["arguments"]);
+            let answer = match name {
+                "guest-sync" => json!({"return": args["id"]}),
+                "guest-exec" => {
+                    listing_call += 1;
+                    json!({"return": {"pid": 42}})
+                }
+                "guest-exec-status" => {
+                    let payload: &[u8] =
+                        if listing_call == 3 { b"D\0empty-sub\0" } else { b"D\0sub\0F\0a.txt\0F\0sub/b.txt\0" };
+                    json!({
+                        "return": {
+                            "exited": true,
+                            "exitcode": 0,
+                            "out-data": base64(payload)
+                        }
+                    })
+                }
+                "guest-file-open" => {
+                    current = args["path"].as_str().unwrap().to_owned();
+                    opened.push(current.clone());
+                    json!({"return": 21})
+                }
+                "guest-file-read" => {
+                    let payload: &[u8] = if current.ends_with("a.txt") { b"hello" } else { b"world!" };
+                    json!({"return": {"count": payload.len(), "buf-b64": base64(payload), "eof": true}})
+                }
+                _ => json!({"return": {}}),
+            };
+            writeln!(guest.get_mut(), "{answer}").unwrap();
+        }
+        opened
+    });
+    let mut progress = Vec::new();
+    let summary = fetch_directory_with_progress(&mut host, "/var/data", &dest, &mut |done, total| {
+        progress.push((done, total));
+        true
+    })
+    .unwrap();
+    assert_eq!(summary, crate::DirectoryTransfer { files: 2, directories: 2, bytes: 11 });
+    assert_eq!(progress, [(5, 0), (11, 0)]);
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(dest.join("sub/b.txt")).unwrap(), b"world!");
+
+    // Refuses to overwrite an existing destination directory.
+    assert!(
+        fetch_directory_with_progress(&mut host, "/var/data", &dest, &mut |_, _| true)
+            .unwrap_err()
+            .contains("already exists")
+    );
+
+    // Cancelling after the first file removes staging cleanly and never publishes the destination.
+    let cancelled_dest = temp.path().join("cancelled");
+    let mut chunks = 0usize;
+    let err = fetch_directory_with_progress(&mut host, "/var/data", &cancelled_dest, &mut |_, _| {
+        chunks += 1;
+        chunks < 2
+    })
+    .unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(!cancelled_dest.exists(), "partial directory must not be published on cancel");
+
+    // Cancelling a directory-only tree (no files) still invokes progress(0, 0) and cleans up staging.
+    let dir_only_dest = temp.path().join("dir-only-cancelled");
+    let mut dir_only_progress = Vec::new();
+    let err = fetch_directory_with_progress(&mut host, "/var/empty", &dir_only_dest, &mut |done, total| {
+        dir_only_progress.push((done, total));
+        false
+    })
+    .unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
+    assert_eq!(dir_only_progress, [(0, 0)]);
+    assert!(!dir_only_dest.exists());
+
+    // No `.boxcraft-fetch-*` staging directories remain behind.
+    let entries: Vec<_> = fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, ["out"]);
+    drop(host);
+    let opened = fake.join().unwrap();
+    assert_eq!(opened, ["/var/data/a.txt", "/var/data/sub/b.txt", "/var/data/a.txt", "/var/data/sub/b.txt"]);
+}
+
+#[test]
 fn guest_information_a_guest_file_and_a_command_come_back_through_the_agent() {
     for data in [&b""[..], b"f", b"fo", b"foo", b"\0\xff\xfe bytes"] {
         assert_eq!(unbase64(&base64(data)).unwrap(), data);
@@ -1278,6 +2354,19 @@ fn guest_information_a_guest_file_and_a_command_come_back_through_the_agent() {
             let args = &call["arguments"];
             let answer = match call["execute"].as_str().unwrap() {
                 "guest-sync" => json!({"return":args["id"]}),
+                "guest-info" => json!({"return":{
+                    "version":"9.1.0\u{7}",
+                    "supported_commands":[
+                        {"name":"guest-file-open","enabled":true},
+                        {"name":"guest-file-read","enabled":true},
+                        {"name":"guest-file-write","enabled":true},
+                        {"name":"guest-file-close","enabled":true},
+                        {"name":"guest-exec","enabled":true},
+                        {"name":"guest-exec-status","enabled":true},
+                        {"name":"guest-set-time","enabled":true},
+                        {"name":"guest-shutdown","enabled":false}
+                    ]
+                }}),
                 "guest-get-osinfo" => json!({"return":{"pretty-name":"Test\u{7} Linux 1","name":"ignored"}}),
                 "guest-get-host-name" => json!({"error":{"class":"CommandNotFound","desc":"blocked"}}),
                 "guest-network-get-interfaces" => json!({"return":[
@@ -1309,6 +2398,32 @@ fn guest_information_a_guest_file_and_a_command_come_back_through_the_agent() {
     let seen = info(&mut host).unwrap();
     assert_eq!((seen.os.as_str(), seen.hostname.as_str()), ("Test Linux 1", ""));
     assert_eq!(seen.addresses, ["10.0.2.15", "fec0::5054:ff:fe12:3456"]);
+    assert_eq!(seen.agent_version.as_deref(), Some("9.1.0"));
+    assert_eq!(
+        seen.agent_capabilities,
+        Some(crate::GuestAgentCapabilities { file_transfer: true, exec: true, time_sync: true, shutdown: false })
+    );
+    let status = agent_status(&mut host).unwrap();
+    assert_eq!(status.version.as_deref(), Some("9.1.0"));
+    assert_eq!(status.capabilities, seen.agent_capabilities);
+
+    // Partial or blocked guest-info responses leave missing fields absent without inventing false flags.
+    let empty = parse_guest_agent_info(&json!({}));
+    assert_eq!(empty, crate::GuestAgentStatus { version: None, capabilities: None });
+    let policy_restricted = parse_guest_agent_info(&json!({
+        "version": "  8.2.0  ",
+        "supported_commands": [
+            {"name": "guest-file-open", "enabled": false},
+            {"name": "guest-exec", "enabled": false},
+            {"name": "guest-set-time", "enabled": true},
+            {"name": "guest-shutdown", "enabled": true}
+        ]
+    }));
+    assert_eq!(policy_restricted.version.as_deref(), Some("8.2.0"));
+    assert_eq!(
+        policy_restricted.capabilities,
+        Some(crate::GuestAgentCapabilities { file_transfer: false, exec: false, time_sync: true, shutdown: true })
+    );
     assert_eq!(fetch(&mut host, "/etc/hostname").unwrap(), b"abcabc");
     assert_eq!(fetch(&mut host, "/missing").unwrap_err(), "Guest agent: no such file");
     let done = exec(&mut host, &["/bin/false".into(), "x".into()], Duration::from_secs(5)).unwrap();
@@ -1368,6 +2483,9 @@ pub fn preflight(cfg: &Definition, guided: bool) -> Result<(), String> {
     }
     crate::secure_boot_available(cfg.secure_boot, cfg.architecture)?;
     super::live::nested_allowed(cfg)?;
+    if !guided {
+        check_cpu_placement(cfg)?;
+    }
     // Off Linux, `qemu_disk` has checked the accelerator. What the saved settings ask for that this host
     // cannot give is refused here as `create` and `edit` refuse it. A manual installer start is told apart
     // by `unavailable_here`, which has the plan.
@@ -1428,9 +2546,11 @@ fn a_guest_larger_than_available_host_memory_is_refused_unless_allowed() {
     assert_eq!(crate::meminfo(meminfo).total_mib, Some(15625));
 }
 
-// Playback only: the codec has no input and `in.voices=0` keeps QEMU from opening a capture stream.
+// Playback-only keeps `in.voices=0` and uses `hda-output` so QEMU never opens a capture stream.
+// Opt-in microphone switches to `hda-micro` with `in.voices=1`.
 // PipeWire hosts serve the same PulseAudio socket through pipewire-pulse.
-const SOUND: [&str; 4] = ["-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+const SOUND_PLAYBACK: [&str; 4] = ["-device", "intel-hda", "-device", "hda-output,audiodev=sound"];
+const SOUND_DUPLEX: [&str; 4] = ["-device", "intel-hda", "-device", "hda-micro,audiodev=sound"];
 
 /// AC97 is a PCI device on the QEMU PC boards; the Arm board does not offer it.
 pub fn ac97_supported(cfg: &Definition) -> Result<(), String> {
@@ -1440,20 +2560,28 @@ pub fn ac97_supported(cfg: &Definition) -> Result<(), String> {
     Ok(())
 }
 
-/// AC97 has input pins, but no host capture is enabled by `sound_arg`.
+/// AC97 has input pins, but host capture stays off (`in.voices=0`) unless `microphone` is opted in.
 fn sound_devices(cfg: &Definition, guided: bool) -> Result<&'static [&'static str], String> {
     if !cfg.sound || guided {
         return Ok(&[]);
     }
     ac97_supported(cfg)?;
-    Ok(if cfg.wants_ac97() { &["-device", "AC97,audiodev=sound"] } else { &SOUND })
+    Ok(if cfg.wants_ac97() {
+        &["-device", "AC97,audiodev=sound"]
+    } else if cfg.microphone {
+        &SOUND_DUPLEX
+    } else {
+        &SOUND_PLAYBACK
+    })
 }
 
 #[test]
 fn only_an_enabled_pc_disk_sound_choice_adds_ac97() {
     use boxcraft_model::SoundModel;
     let mut pc = Definition { sound: true, architecture: Architecture::X86_64, ..Default::default() };
-    assert_eq!(sound_devices(&pc, false).unwrap(), SOUND);
+    assert_eq!(sound_devices(&pc, false).unwrap(), SOUND_PLAYBACK);
+    pc.microphone = true;
+    assert_eq!(sound_devices(&pc, false).unwrap(), SOUND_DUPLEX);
     pc.sound_model = SoundModel::Ac97;
     for arch in [Architecture::X86, Architecture::X86_64] {
         pc.architecture = arch;
@@ -1466,34 +2594,40 @@ fn only_an_enabled_pc_disk_sound_choice_adds_ac97() {
     assert!(sound_devices(&pc, false).unwrap().is_empty());
 }
 
-/// QEMU's PulseAudio output. Unless it is told the server, QEMU refuses to start when
+/// QEMU's PulseAudio backend. Unless it is told the server, QEMU refuses to start when
 /// `$XDG_RUNTIME_DIR/pulse/pid` is missing, as it is in a Flatpak sandbox, so `PULSE_SERVER` is passed on.
-fn audiodev(server: Option<&str>) -> String {
+fn audiodev(server: Option<&str>, microphone: bool) -> String {
+    let voices = u8::from(microphone);
     match server.filter(|server| !server.is_empty()) {
-        Some(server) => format!("pa,id=sound,in.voices=0,server={}", server.replace(',', ",,")),
-        None => "pa,id=sound,in.voices=0".into(),
+        Some(server) => format!("pa,id=sound,in.voices={voices},server={}", server.replace(',', ",,")),
+        None => format!("pa,id=sound,in.voices={voices}"),
     }
 }
 
 #[test]
 fn the_sound_server_of_the_environment_is_named_to_qemu() {
-    assert_eq!(audiodev(None), "pa,id=sound,in.voices=0");
-    assert_eq!(audiodev(Some("")), "pa,id=sound,in.voices=0");
+    assert_eq!(audiodev(None, false), "pa,id=sound,in.voices=0");
+    assert_eq!(audiodev(Some(""), false), "pa,id=sound,in.voices=0");
+    assert_eq!(audiodev(None, true), "pa,id=sound,in.voices=1");
     assert_eq!(
-        audiodev(Some("unix:/run/flatpak/pulse/native")),
+        audiodev(Some("unix:/run/flatpak/pulse/native"), false),
         "pa,id=sound,in.voices=0,server=unix:/run/flatpak/pulse/native"
     );
-    assert_eq!(audiodev(Some("a,b")), "pa,id=sound,in.voices=0,server=a,,b");
+    assert_eq!(
+        audiodev(Some("unix:/run/flatpak/pulse/native"), true),
+        "pa,id=sound,in.voices=1,server=unix:/run/flatpak/pulse/native"
+    );
+    assert_eq!(audiodev(Some("a,b"), false), "pa,id=sound,in.voices=0,server=a,,b");
 }
 
 /// The `-audiodev` option of a QEMU disk boot: CoreAudio on a Mac and PulseAudio (or PipeWire's
-/// PulseAudio socket) elsewhere, always playback-only with `in.voices=0`.
-fn sound_arg(server: Option<&str>) -> String {
-    sound_arg_for(cfg!(target_os = "macos"), server)
+/// PulseAudio socket) elsewhere. Capture stays off (`in.voices=0`) unless `microphone` is opted in.
+fn sound_arg(server: Option<&str>, microphone: bool) -> String {
+    sound_arg_for(cfg!(target_os = "macos"), server, microphone)
 }
 
-fn sound_arg_for(macos: bool, server: Option<&str>) -> String {
-    if macos { "coreaudio,id=sound,in.voices=0".into() } else { audiodev(server) }
+fn sound_arg_for(macos: bool, server: Option<&str>, microphone: bool) -> String {
+    if macos { format!("coreaudio,id=sound,in.voices={}", u8::from(microphone)) } else { audiodev(server, microphone) }
 }
 
 fn preflight_coreaudio(
@@ -1543,9 +2677,16 @@ fn sound_preflight_names_the_missing_backend() {
     );
     assert_eq!(coreaudio_backend("Available audio drivers:\nnone\ncoreaudio\nwav\n"), Ok(()));
     assert!(coreaudio_backend("Available audio drivers:\nnone\nwav\n").unwrap_err().contains("CoreAudio output"));
-    assert_eq!(sound_arg_for(true, Some("unix:/tmp/pulse")), "coreaudio,id=sound,in.voices=0");
-    assert_eq!(sound_arg_for(false, None), "pa,id=sound,in.voices=0");
-    assert_eq!(sound_arg(None), sound_arg_for(cfg!(target_os = "macos"), None));
+    assert_eq!(sound_arg_for(true, Some("unix:/tmp/pulse"), false), "coreaudio,id=sound,in.voices=0");
+    assert_eq!(sound_arg_for(true, Some("unix:/tmp/pulse"), true), "coreaudio,id=sound,in.voices=1");
+    assert_eq!(sound_arg_for(false, None, false), "pa,id=sound,in.voices=0");
+    assert_eq!(sound_arg_for(false, None, true), "pa,id=sound,in.voices=1");
+    assert_eq!(sound_arg(None, false), sound_arg_for(cfg!(target_os = "macos"), None, false));
+    assert_eq!(sound_arg(None, true), sound_arg_for(cfg!(target_os = "macos"), None, true));
+    assert!(unsupported_microphone(false, false, true).is_some());
+    assert!(unsupported_microphone(true, false, true).is_none());
+    assert!(unsupported_microphone(false, true, true).is_none());
+    assert!(unsupported_microphone(false, false, false).is_none());
 
     let arm_sound = Definition { architecture: Architecture::Aarch64, sound: true, ..Default::default() };
     let x86_sound = Definition { architecture: Architecture::X86_64, sound: true, ..Default::default() };
@@ -1598,16 +2739,21 @@ fn floppy_image(path: &Path) -> Result<String, String> {
 /// its disc drives and disks can fill the IDE ports. It has no boot index, so firmware never tries it.
 fn driver_drive(cmd: &mut Command, path: &Path) -> Result<(), String> {
     let mut disc = Command::new("");
-    optical(&mut disc, path, 4, Some((4, true)))?;
+    optical(&mut disc, path, 4, OpticalBus::Scsi { boot: 4, usb: true })?;
     for arg in disc.get_args() {
         cmd.arg(arg.to_string_lossy().trim_end_matches(",bootindex=4"));
     }
     Ok(())
 }
 
-/// `scsi` is the boot index of a disc on the Arm board, with the device that carries it: a drive on the
-/// SCSI controller, or a USB drive for Windows, whose installer has no VirtIO driver. A PC has the disc on IDE.
-fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) -> Result<(), String> {
+/// Arm uses SCSI, or USB for a Windows installer without VirtIO drivers. A PC uses IDE or SATA.
+enum OpticalBus {
+    Pc,
+    PcFirst { legacy: bool },
+    Scsi { boot: u8, usb: bool },
+}
+
+fn optical(cmd: &mut Command, path: &Path, index: u8, bus: OpticalBus) -> Result<(), String> {
     let file = path.canonicalize().map_err(text)?;
     regular(&file).map_err(text)?;
     if !file.extension().is_some_and(|s| s.eq_ignore_ascii_case("iso")) {
@@ -1617,12 +2763,21 @@ fn optical(cmd: &mut Command, path: &Path, index: u8, scsi: Option<(u8, bool)>) 
     // Windows gives the resolved path a prefix QEMU does not take.
     let name = name.strip_prefix(r"\\?\").unwrap_or(&name);
     let lock = crate::portal_lock(name);
-    if let Some((boot, usb)) = scsi {
-        let device = if usb {
-            format!("usb-storage,drive=optical{index},bus=pointer.0,removable=on,bootindex={boot}")
-        } else {
-            format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}")
-        };
+    let device = match bus {
+        OpticalBus::Pc => None,
+        OpticalBus::PcFirst { legacy } => {
+            // The first optical drive occupies port 2 on Q35, or the secondary master on the legacy PC.
+            let bus = if legacy { 1 } else { 2 };
+            Some(format!("ide-cd,drive=optical{index},bus=ide.{bus},unit=0,bootindex=0"))
+        }
+        OpticalBus::Scsi { boot, usb: true } => {
+            Some(format!("usb-storage,drive=optical{index},bus=pointer.0,removable=on,bootindex={boot}"))
+        }
+        OpticalBus::Scsi { boot, usb: false } => {
+            Some(format!("scsi-cd,drive=optical{index},bus=scsi.0,bootindex={boot}"))
+        }
+    };
+    if let Some(device) = device {
         cmd.arg("-drive")
             .arg(format!("if=none,id=optical{index},media=cdrom,readonly=on,format=raw,file={name}{lock}"))
             .arg("-device")
@@ -1673,7 +2828,9 @@ pub fn start_disposable<'a>(
 /// Until the state is loaded and deleted the guest does not run, so a failure leaves both as they were.
 pub fn resume(plan: Boot<'_>) -> Result<LiveSession, String> {
     let saved = suspend::Saved::load(plan.dir)?;
+    let config = saved.launch.agent_kept(plan.config);
     let plan = Boot {
+        config: &config,
         optical: saved.launch.optical.as_deref(),
         installer: saved.launch.installer,
         disc_prompt: saved.launch.disc_prompt,
@@ -1785,12 +2942,356 @@ fn unsupported_sound(linux: bool, macos: bool, sound: bool) -> Option<(&'static 
     })
 }
 
+fn unsupported_microphone(linux: bool, macos: bool, microphone: bool) -> Option<(&'static str, String)> {
+    (microphone && !linux && !macos).then(|| {
+        (
+            "microphone",
+            "Microphone input for a QEMU disk guest needs a Linux or macOS host so far. Turn Microphone off in Settings → Sound."
+                .into(),
+        )
+    })
+}
+
+fn unsupported_priority(
+    linux: bool,
+    macos: bool,
+    priority: boxcraft_model::CpuPriority,
+) -> Option<(&'static str, String)> {
+    (!priority.is_normal() && !linux && !macos).then(|| {
+        (
+            "cpu_priority",
+            "CPU scheduling priority for a QEMU disk guest needs a Linux or macOS host so far. Set CPU scheduling priority to Normal in Settings → System."
+                .into(),
+        )
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn find_system_binary(name: &str) -> Option<PathBuf> {
+    for dir in ["/usr/bin", "/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(name)).find(|candidate| candidate.is_file()))
+}
+
+/// Parse a kernel CPU list such as `0-511` or `0-3,6,256-300` without the 256-CPU affinity cap.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_host_cpu_list(text: &str) -> Option<Vec<u16>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut cpus = std::collections::BTreeSet::new();
+    for item in trimmed.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        if let Some((start, end)) = item.split_once('-') {
+            let start: u16 = start.trim().parse().ok()?;
+            let end: u16 = end.trim().parse().ok()?;
+            if start > end {
+                return None;
+            }
+            for cpu in start..=end {
+                cpus.insert(cpu);
+            }
+        } else {
+            let cpu: u16 = item.parse().ok()?;
+            cpus.insert(cpu);
+        }
+    }
+    (!cpus.is_empty()).then(|| cpus.into_iter().collect())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn online_cpus_from(root: &Path) -> Option<Vec<u16>> {
+    fs::read_to_string(root.join("sys/devices/system/cpu/online")).ok().and_then(|text| parse_host_cpu_list(&text))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_cpus_allowed_list(status: &str) -> Option<Vec<u16>> {
+    status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).and_then(parse_host_cpu_list)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn allowed_cpus_from(root: &Path) -> Option<Vec<u16>> {
+    fs::read_to_string(root.join("proc/self/status")).ok().and_then(|text| parse_cpus_allowed_list(&text))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn check_affinity_against(affinity: &[u16], online: &[u16]) -> Result<(), String> {
+    if let Some(&missing) = affinity.iter().find(|cpu| !online.contains(cpu)) {
+        return Err(format!(
+            "Host CPU {missing} is not online on this computer (online CPUs: {}). Update Host CPU affinity in Settings → System.",
+            boxcraft_model::format_cpu_affinity(online)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn check_affinity_allowed(affinity: &[u16], allowed: &[u16]) -> Result<(), String> {
+    if let Some(&blocked) = affinity.iter().find(|cpu| !allowed.contains(cpu)) {
+        return Err(format!(
+            "Host CPU {blocked} is outside this process's allowed CPU set (allowed CPUs: {}). Update Host CPU affinity in Settings → System.",
+            boxcraft_model::format_cpu_affinity(allowed)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn check_cpu_placement_with(cfg: &Definition, root: &Path, has_bin: impl Fn(&str) -> bool) -> Result<(), String> {
+    #[cfg(any(test, target_os = "linux"))]
+    if cfg!(target_os = "linux") && !cfg.cpu_affinity.is_empty() {
+        if let Some(online) = online_cpus_from(root) {
+            check_affinity_against(&cfg.cpu_affinity, &online)?;
+        }
+        if let Some(allowed) = allowed_cpus_from(root) {
+            check_affinity_allowed(&cfg.cpu_affinity, &allowed)?;
+        }
+        if !has_bin("taskset") {
+            return Err(
+                "Host CPU affinity requires `taskset` (util-linux), which was not found on this host. Install util-linux or clear Host CPU affinity."
+                    .into(),
+            );
+        }
+    }
+    #[cfg(not(any(test, target_os = "linux")))]
+    let _ = root;
+    if !cfg.cpu_priority.is_normal() && !has_bin("nice") {
+        return Err(
+            "CPU scheduling priority requires `nice`, which was not found on this host. Set CPU scheduling priority to Normal."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Check host support for saved CPU affinity and scheduling priority before starting QEMU.
+pub fn check_cpu_placement(cfg: &Definition) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        check_cpu_placement_with(cfg, Path::new("/"), |name| find_system_binary(name).is_some())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = cfg;
+        Ok(())
+    }
+}
+
+/// Wrap `cmd` with unprivileged `nice` and/or `taskset` before `exec`, preserving working directory and env.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn build_cpu_placement_command(
+    cmd: Command,
+    nice_bin: Option<&Path>,
+    taskset_bin: Option<&Path>,
+    priority: boxcraft_model::CpuPriority,
+    affinity: &[u16],
+) -> Command {
+    let want_nice = priority.nice_increment().zip(nice_bin);
+    let want_taskset = (!affinity.is_empty()).then_some(taskset_bin).flatten();
+    if want_nice.is_none() && want_taskset.is_none() {
+        return cmd;
+    }
+    let mut wrapped = match (want_nice, want_taskset) {
+        (Some((inc, nice)), Some(taskset)) => {
+            let mut outer = Command::new(nice);
+            outer
+                .args(["-n", &inc.to_string()])
+                .arg(taskset)
+                .args(["-c", &boxcraft_model::format_cpu_affinity(affinity)])
+                .arg(cmd.get_program())
+                .args(cmd.get_args());
+            outer
+        }
+        (Some((inc, nice)), None) => {
+            let mut outer = Command::new(nice);
+            outer.args(["-n", &inc.to_string()]).arg(cmd.get_program()).args(cmd.get_args());
+            outer
+        }
+        (None, Some(taskset)) => {
+            let mut outer = Command::new(taskset);
+            outer
+                .args(["-c", &boxcraft_model::format_cpu_affinity(affinity)])
+                .arg(cmd.get_program())
+                .args(cmd.get_args());
+            outer
+        }
+        (None, None) => return cmd,
+    };
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                wrapped.env(key, value);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    wrapped
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wrap_cpu_placement(cmd: Command, cfg: &Definition) -> Result<Command, String> {
+    let nice_bin = if !cfg.cpu_priority.is_normal() {
+        Some(find_system_binary("nice").ok_or_else(|| {
+            "CPU scheduling priority requires `nice`, which was not found on this host. Set CPU scheduling priority to Normal."
+                .to_owned()
+        })?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let taskset_bin = if !cfg.cpu_affinity.is_empty() {
+        Some(find_system_binary("taskset").ok_or_else(|| {
+            "Host CPU affinity requires `taskset` (util-linux), which was not found on this host. Install util-linux or clear Host CPU affinity."
+                .to_owned()
+        })?)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let taskset_bin: Option<PathBuf> = None;
+    Ok(build_cpu_placement_command(
+        cmd,
+        nice_bin.as_deref(),
+        taskset_bin.as_deref(),
+        cfg.cpu_priority,
+        if cfg!(target_os = "linux") { &cfg.cpu_affinity } else { &[] },
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_placement_checks_online_cpus_and_wraps_commands_without_losing_env_or_cwd() {
+    use boxcraft_model::CpuPriority;
+
+    assert_eq!(parse_host_cpu_list("0-3,6\n"), Some(vec![0, 1, 2, 3, 6]));
+    assert_eq!(parse_host_cpu_list("0-511\n").unwrap().len(), 512);
+    assert_eq!(parse_host_cpu_list(""), None);
+    assert_eq!(parse_host_cpu_list("5-2"), None);
+    assert_eq!(parse_cpus_allowed_list("Name:\tboxcraft\nCpus_allowed_list:\t0-1,4\n"), Some(vec![0, 1, 4]));
+
+    let sysroot = tempfile::tempdir().unwrap();
+    let cpu_dir = sysroot.path().join("sys/devices/system/cpu");
+    fs::create_dir_all(&cpu_dir).unwrap();
+    fs::write(cpu_dir.join("online"), "0-3,6,256-300\n").unwrap();
+    let proc_dir = sysroot.path().join("proc/self");
+    fs::create_dir_all(&proc_dir).unwrap();
+    fs::write(proc_dir.join("status"), "Name:\tboxcraft\nCpus_allowed_list:\t0-2,300\n").unwrap();
+
+    let online = online_cpus_from(sysroot.path()).unwrap();
+    assert!(online.contains(&300));
+    assert_eq!(allowed_cpus_from(sysroot.path()), Some(vec![0, 1, 2, 300]));
+    assert!(check_affinity_against(&[0, 300], &online).is_ok());
+    let err = check_affinity_against(&[0, 7], &[0, 1, 2, 3]).unwrap_err();
+    assert!(err.contains("Host CPU 7") && err.contains("0-3"), "{err}");
+    let cpuset_err = check_affinity_allowed(&[0, 3], &[0, 1, 2, 300]).unwrap_err();
+    assert!(cpuset_err.contains("Host CPU 3") && cpuset_err.contains("allowed CPU set"), "{cpuset_err}");
+
+    assert!(unsupported_priority(false, false, CpuPriority::Low).is_some());
+    assert!(unsupported_priority(true, false, CpuPriority::Idle).is_none());
+    assert!(unsupported_priority(false, true, CpuPriority::Low).is_none());
+
+    let mut base = Command::new("/usr/bin/qemu-system-x86_64");
+    base.args(["-smp", "2"]).current_dir("/tmp").env("BOXCRAFT_TEST", "1").env_remove("BOXCRAFT_REMOVED");
+    let wrapped = build_cpu_placement_command(
+        base,
+        Some(Path::new("/usr/bin/nice")),
+        Some(Path::new("/usr/bin/taskset")),
+        CpuPriority::Low,
+        &[0, 1],
+    );
+    assert_eq!(wrapped.get_program(), "/usr/bin/nice");
+    let args: Vec<_> = wrapped.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args, ["-n", "10", "/usr/bin/taskset", "-c", "0-1", "/usr/bin/qemu-system-x86_64", "-smp", "2"]);
+    assert_eq!(wrapped.get_current_dir(), Some(Path::new("/tmp")));
+    assert!(wrapped.get_envs().any(|(k, v)| k == "BOXCRAFT_TEST" && v == Some(std::ffi::OsStr::new("1"))));
+    assert!(wrapped.get_envs().any(|(k, v)| k == "BOXCRAFT_REMOVED" && v.is_none()));
+
+    // Nice-only and taskset-only wrapper arms.
+    let nice_only = build_cpu_placement_command(
+        Command::new("/usr/bin/qemu-system-x86_64"),
+        Some(Path::new("/usr/bin/nice")),
+        None,
+        CpuPriority::Idle,
+        &[],
+    );
+    assert_eq!(nice_only.get_program(), "/usr/bin/nice");
+    let nice_args: Vec<_> = nice_only.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(nice_args, ["-n", "19", "/usr/bin/qemu-system-x86_64"]);
+
+    let pin_only = build_cpu_placement_command(
+        Command::new("/usr/bin/qemu-system-x86_64"),
+        None,
+        Some(Path::new("/usr/bin/taskset")),
+        CpuPriority::Normal,
+        &[0, 2],
+    );
+    assert_eq!(pin_only.get_program(), "/usr/bin/taskset");
+    let pin_args: Vec<_> = pin_only.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(pin_args, ["-c", "0,2", "/usr/bin/qemu-system-x86_64"]);
+
+    let mut plain = Command::new("/usr/bin/qemu-system-x86_64");
+    plain.arg("-smp").arg("2");
+    let unchanged = build_cpu_placement_command(plain, None, None, CpuPriority::Normal, &[]);
+    assert_eq!(unchanged.get_program(), "/usr/bin/qemu-system-x86_64");
+
+    // Empty sysroot does not fabricate fake CPU IDs from cpu_count().
+    let empty_root = tempfile::tempdir().unwrap();
+    assert_eq!(online_cpus_from(empty_root.path()), None);
+    assert_eq!(allowed_cpus_from(empty_root.path()), None);
+
+    // Synthetic placement preflight checks (independent of test-host CPU count).
+    assert!(check_cpu_placement(&Definition::default()).is_ok());
+    let low_only = Definition { cpu_priority: CpuPriority::Low, ..Default::default() };
+    assert!(check_cpu_placement_with(&low_only, sysroot.path(), |_| false).unwrap_err().contains("`nice`"));
+    assert!(check_cpu_placement_with(&low_only, sysroot.path(), |b| b == "nice").is_ok());
+    #[cfg(target_os = "linux")]
+    {
+        assert!(find_system_binary("no-such-boxcraft-binary-xyz").is_none());
+        let offline = Definition { cpu_affinity: vec![7], ..Default::default() };
+        assert!(check_cpu_placement_with(&offline, sysroot.path(), |_| true).unwrap_err().contains("Host CPU 7"));
+        let outside_cpuset = Definition { cpu_affinity: vec![3], ..Default::default() };
+        assert!(
+            check_cpu_placement_with(&outside_cpuset, sysroot.path(), |_| true)
+                .unwrap_err()
+                .contains("allowed CPU set")
+        );
+        let valid_high = Definition { cpu_affinity: vec![300], ..Default::default() };
+        assert!(check_cpu_placement_with(&valid_high, sysroot.path(), |_| false).unwrap_err().contains("`taskset`"));
+        assert!(check_cpu_placement_with(&valid_high, sysroot.path(), |b| b == "taskset").is_ok());
+        let good_pin = Definition { cpu_priority: CpuPriority::Low, cpu_affinity: vec![0], ..Default::default() };
+        if find_system_binary("nice").is_some() && find_system_binary("taskset").is_some() {
+            let wrapped = wrap_cpu_placement(Command::new("/usr/bin/qemu-system-x86_64"), &good_pin).unwrap();
+            assert!(wrapped.get_program().to_string_lossy().ends_with("nice"));
+        }
+        let plain_wrapped =
+            wrap_cpu_placement(Command::new("/usr/bin/qemu-system-x86_64"), &Definition::default()).unwrap();
+        assert_eq!(plain_wrapped.get_program(), "/usr/bin/qemu-system-x86_64");
+    }
+}
+
 /// The saved settings a start from a QEMU disk refuses on this host, each with the member of the definition
 /// it is about and the reason. `create`, `edit` and the raw configuration refuse them with the same reason
 /// before they are saved, and every start refuses them again. What a start finds missing on the host,
 /// such as swtpm, is not here: installing it fixes the start.
 pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     let mut refused = Vec::new();
+    if cfg.watchdog && cfg.architecture.resolved() == Architecture::Aarch64 {
+        refused.push(("watchdog", boxcraft_model::Invalid::WatchdogArchitecture.to_string()));
+    }
     if cfg.tpm
         && let Err(why) = crate::tpm_offered(cfg.architecture)
     {
@@ -1802,12 +3303,19 @@ pub fn unsupported(cfg: &Definition) -> Vec<(&'static str, String)> {
     if cfg!(target_os = "linux") {
         return refused;
     }
-    // Sound has no checked backend on Windows QEMU yet.
+    // Sound, microphone and CPU scheduling priority have no checked backend on Windows QEMU yet.
     if let Some(entry) = unsupported_sound(false, cfg!(target_os = "macos"), cfg.sound) {
+        refused.push(entry);
+    }
+    if let Some(entry) = unsupported_microphone(false, cfg!(target_os = "macos"), cfg.microphone) {
+        refused.push(entry);
+    }
+    if let Some(entry) = unsupported_priority(false, cfg!(target_os = "macos"), cfg.cpu_priority) {
         refused.push(entry);
     }
     let linux_only = [
         (cfg.monitors == 2 && super::live::display_device(cfg) == "virtio-vga", "monitors", "A second monitor"),
+        (!cfg.cpu_affinity.is_empty(), "cpu_affinity", "Host CPU affinity"),
         // A Mac's QEMU relays it over the display connection as on Linux. QEMU for Windows is untried.
         (!cfg.clipboard.is_off() && !cfg!(target_os = "macos"), "clipboard", "Clipboard sharing"),
         (cfg.balloon, "balloon", "The memory balloon"),
@@ -1848,6 +3356,12 @@ fn unavailable_here(plan: &Boot<'_>, run: &Instance) -> Result<(), String> {
         (run.floppy && !cfg!(target_os = "macos"), "A floppy drive"),
         // Guided setup starts without most saved settings. These it keeps.
         (guided && wants_tpm(plan) && crate::tpm_for(cfg).is_err(), "A TPM"),
+        (
+            !guided
+                && cfg.network == Network::Named
+                && plan.virtual_network.is_some_and(|n| n.mode == boxcraft_model::VirtualNetworkMode::Internal),
+            "An Internal virtual network",
+        ),
         (guided && run.network && cfg.network == Network::Internal, "The Internal network"),
         (guided && cfg.network_delay_ms > 0, "A network delay"),
         // Guided setup here is on the Arm board: Windows from its disc, or Linux from the installer's
@@ -1921,15 +3435,18 @@ impl DiskBus {
     /// a VirtIO or NVMe disk has a fixed PCI slot, and when it is to boot first it is named to the firmware,
     /// so that OVMF tries it before the network once a change of controller has put its entry last. A start
     /// that boots a floppy or an installer first leaves the order to `-boot`, as a SATA disk does.
-    fn system(self, pc: bool, first: bool) -> String {
-        let index = if first { ",bootindex=1" } else { "" };
+    fn system(self, pc: bool, first: bool, explicit_order: bool) -> String {
+        let index = if first || explicit_order { ",bootindex=1" } else { "" };
         let addr = slot::SYSTEM_DISK;
         match (self, pc) {
             (Self::Nvme, false) => "nvme,drive=system,serial=boxcraft-system,bootindex=1".into(),
             (Self::VirtioBlock, false) => "virtio-blk-pci,drive=system,bootindex=1".into(),
             (Self::Nvme, true) => format!("nvme,drive=system,serial=boxcraft-system,addr={addr:#04x}{index}"),
             (Self::VirtioBlock, true) => format!("{VIRTIO_BLOCK},drive=system,addr={addr:#04x}{index}"),
-            (Self::Sata | Self::Ide, _) => "ide-hd,bus=ide.0,unit=0,drive=system".into(),
+            (Self::Sata | Self::Ide, _) => {
+                let index = if explicit_order { index } else { "" };
+                format!("ide-hd,bus=ide.0,unit=0,drive=system{index}")
+            }
         }
     }
 
@@ -1958,6 +3475,8 @@ pub mod slot {
     pub const RNG: u8 = 0x04;
     /// A VirtIO or NVMe system disk on the PC. Its data disks follow in the next three slots.
     pub const SYSTEM_DISK: u8 = 0x05;
+    /// The opt-in guest watchdog, away from the low addresses used for automatic assignment.
+    pub const WATCHDOG: u8 = 0x1e;
 }
 
 // The VirtIO devices added since the PC got a fixed layout are VirtIO 1.0 only, with the device IDs the
@@ -2006,11 +3525,14 @@ pub enum LinuxOnly {
     InternalNetwork,
     NetworkDelay,
     Sound,
+    Microphone,
     SecureBoot,
+    CpuAffinity,
+    CpuPriority,
 }
 
 impl LinuxOnly {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::SecondMonitor,
         Self::Tpm,
         Self::Clipboard,
@@ -2020,7 +3542,10 @@ impl LinuxOnly {
         Self::InternalNetwork,
         Self::NetworkDelay,
         Self::Sound,
+        Self::Microphone,
         Self::SecureBoot,
+        Self::CpuAffinity,
+        Self::CpuPriority,
     ];
 
     /// Its name at the start of a refusal.
@@ -2035,7 +3560,10 @@ impl LinuxOnly {
             Self::InternalNetwork => "The Internal network",
             Self::NetworkDelay => "A network delay",
             Self::Sound => "Sound",
+            Self::Microphone => "Microphone input",
             Self::SecureBoot => "Secure Boot",
+            Self::CpuAffinity => "Host CPU affinity",
+            Self::CpuPriority => "CPU scheduling priority",
         }
     }
 
@@ -2051,7 +3579,10 @@ impl LinuxOnly {
             Self::InternalNetwork => "config.network",
             Self::NetworkDelay => "config.network_delay_ms",
             Self::Sound => "config.sound",
+            Self::Microphone => "config.microphone",
             Self::SecureBoot => "config.secure_boot",
+            Self::CpuAffinity => "config.cpu_affinity",
+            Self::CpuPriority => "config.cpu_priority",
         }
     }
 
@@ -2092,6 +3623,14 @@ impl LinuxOnly {
             Self::InternalNetwork => asking.network = Network::Internal,
             Self::NetworkDelay if asking.network_delay_ms == 0 => asking.network_delay_ms = 20,
             Self::Sound => asking.sound = true,
+            Self::Microphone => {
+                asking.sound = true;
+                asking.microphone = true;
+            }
+            Self::CpuAffinity if asking.cpu_affinity.is_empty() => asking.cpu_affinity = vec![0],
+            Self::CpuPriority if asking.cpu_priority.is_normal() => {
+                asking.cpu_priority = boxcraft_model::CpuPriority::Low;
+            }
             _ => {}
         }
         asking
@@ -2109,7 +3648,10 @@ impl LinuxOnly {
             Self::InternalNetwork => cfg.network == Network::Internal,
             Self::NetworkDelay => cfg.network_delay_ms > 0,
             Self::Sound => cfg.sound,
+            Self::Microphone => cfg.microphone,
             Self::SecureBoot => !cfg.secure_boot.is_off(),
+            Self::CpuAffinity => !cfg.cpu_affinity.is_empty(),
+            Self::CpuPriority => !cfg.cpu_priority.is_normal(),
         }
     }
 }
@@ -2153,6 +3695,16 @@ fn command_with_backing(
     if cfg.rng {
         cmd.args(rng_args());
     }
+    if cfg.watchdog && plan.setup.is_none() && !plan.installer {
+        if arm {
+            return Err(boxcraft_model::Invalid::WatchdogArchitecture.to_string());
+        }
+        if cfg.guest_reset != boxcraft_model::GuestReset::Restart {
+            return Err(boxcraft_model::Invalid::WatchdogReset.to_string());
+        }
+        cmd.arg("-device").arg(format!("i6300esb,addr={:#04x}", slot::WATCHDOG));
+        cmd.args(["-action", "watchdog=reset"]);
+    }
     // A detached QEMU is a forked process that never ran exec. Saving the state of Apple's interrupt
     // controller there first uses a system class, which the Objective-C runtime answers by ending the
     // process unless this is set. Without it a suspend to disk would cut the guest's power.
@@ -2179,13 +3731,16 @@ fn command_with_backing(
         "-display",
         gl.as_ref().map_or("none", |gl| gl.display.as_str()),
         "-device",
-        match (arm, two_monitors(plan), &gl) {
-            (_, _, Some(gl)) => gl.device.as_str(),
+        &match (arm, two_monitors(plan), &gl) {
+            (_, _, Some(gl)) => gl.device.clone(),
             // Windows Setup brings no VirtIO graphics driver. Guided setup adds it for the starts from disk.
-            (true, ..) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb",
-            (true, ..) => super::emulation::arm_display(cfg),
-            (false, true, _) => TWO_HEADS,
-            (false, false, _) => super::live::display_device(cfg),
+            (true, ..) if plan.setup.is_some() && cfg.guest.starts_with("Windows") => "ramfb".to_owned(),
+            (true, ..) => super::emulation::arm_display_arg(cfg),
+            (false, true, _) => match cfg.vram_mib {
+                Some(mib) => format!("{TWO_HEADS},max_hostmem={mib}M"),
+                None => TWO_HEADS.to_owned(),
+            },
+            (false, false, _) => super::live::display_device_arg(cfg),
         },
         "-qmp",
         "unix:monitor,server=on,wait=off",
@@ -2201,7 +3756,14 @@ fn command_with_backing(
     if cfg.agent_channel() || !run.clipboard.is_off() {
         cmd.args(AGENT);
     }
-    // The Arm board has no boot order: its firmware follows each drive's boot index instead.
+    // A floppy or an installer retains its existing one-shot behavior. A normal x86 boot with an
+    // explicit order uses indices for both devices, including on firmware that ignores legacy order.
+    let optical_first = !arm
+        && !run.floppy
+        && !plan.installer
+        && plan.setup.is_none()
+        && plan.optical.is_some()
+        && cfg.boot_order == BootOrder::Optical;
     if !arm {
         let order = match (run.floppy, plan.optical.is_some() && plan.installer) {
             // A floppy in the drive boots first and falls through to disk when ejected.
@@ -2214,7 +3776,7 @@ fn command_with_backing(
         } else {
             "on"
         };
-        cmd.arg("-boot").arg(format!("{order},menu={menu}"));
+        cmd.arg("-boot").arg(if optical_first { format!("menu={menu}") } else { format!("{order},menu={menu}") });
     }
     // QEMU locks the image against a second writer, except on Windows, where it cannot: there the
     // client that started the guest keeps the disk's lease for as long as QEMU runs.
@@ -2240,7 +3802,7 @@ fn command_with_backing(
     }
     let bus = DiskBus::of(cfg);
     let (pc, first) = (!arm, !run.floppy && !(plan.optical.is_some() && plan.installer));
-    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first));
+    cmd.arg("-blockdev").arg(system.to_string()).arg("-device").arg(bus.system(pc, first, optical_first));
     // Q35 has six one-drive ports and the optical drives use ports 2 and 3. A legacy PC has two
     // two-drive channels, and the optical drives fill the second.
     let slots: &[(u8, u8)] = if ide { &[(0, 1)] } else { &[(1, 0), (4, 0), (5, 0)] };
@@ -2286,7 +3848,14 @@ fn command_with_backing(
         ));
     }
     if let Some(path) = plan.optical {
-        optical(&mut cmd, path, 2, arm.then_some((if plan.installer { 0 } else { 2 }, windows_arm)))?;
+        let bus = if arm {
+            OpticalBus::Scsi { boot: if plan.installer { 0 } else { 2 }, usb: windows_arm }
+        } else if optical_first {
+            OpticalBus::PcFirst { legacy: ide }
+        } else {
+            OpticalBus::Pc
+        };
+        optical(&mut cmd, path, 2, bus)?;
     }
     // QEMU's own default is base=utc, so an untouched machine keeps the arguments it always had.
     if cfg.clock == Clock::Local {
@@ -2312,7 +3881,7 @@ fn command_with_backing(
     }
     let sound = sound_devices(cfg, plan.setup.is_some())?;
     if !sound.is_empty() {
-        cmd.arg("-audiodev").arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref())).args(sound);
+        cmd.arg("-audiodev").arg(sound_arg(std::env::var("PULSE_SERVER").ok().as_deref(), cfg.microphone)).args(sound);
     }
     if run.balloon {
         cmd.args(BALLOON);
@@ -2325,6 +3894,7 @@ fn command_with_backing(
             (false, Network::Nat) => nat(plan.forwards, false)?,
             (false, Network::HostOnly) => nat(plan.forwards, true)?,
             (false, Network::Bridged) => bridged(cfg)?,
+            (false, Network::Named) => named_network(plan)?,
             (false, Network::Disconnected) => return Err("A disconnected guest has no network adapter".into()),
         };
         uses_bridge_helper = netdev.starts_with("bridge,");
@@ -2360,14 +3930,19 @@ fn command_with_backing(
     if let Some(setup) = &plan.setup {
         if let Some(seed) = setup.seed {
             // The answer disc is never booted. On the Arm board it comes after the installer and the disk.
-            optical(&mut cmd, seed, 3, arm.then_some((3, windows_arm)))?;
+            optical(
+                &mut cmd,
+                seed,
+                3,
+                if arm { OpticalBus::Scsi { boot: 3, usb: windows_arm } } else { OpticalBus::Pc },
+            )?;
         }
         if let Some(drivers) = setup.drivers {
             if arm && !windows_arm {
                 return Err("A driver disc is attached only for Windows.".into());
             }
             if arm {
-                optical(&mut cmd, drivers, 4, Some((4, true)))?;
+                optical(&mut cmd, drivers, 4, OpticalBus::Scsi { boot: 4, usb: true })?;
                 // Windows reports the end of setup here once the disc's VirtIO serial driver is in it.
                 if !cmd.get_args().any(|arg| arg == "virtio-serial-pci") {
                     cmd.args(["-device", "virtio-serial-pci"]);
@@ -2395,7 +3970,37 @@ fn command_with_backing(
 /// The arguments `start` would pass for the saved definition, without installer media or
 /// passthrough devices. The session token in `-name` is new on every start, so it is a placeholder.
 pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
-    let run = Instance {
+    let run = unstarted(plan);
+    let cmd = command(plan, &run)?;
+    let token = run.name();
+    Ok(std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|arg| arg.to_string_lossy().replace(&token, "BoxCraft-SESSION"))
+        .collect())
+}
+
+/// Whether `start` would refuse this plan of a saved machine before it runs QEMU. Nothing is created or started.
+pub fn check(plan: &Boot<'_>) -> Result<(), String> {
+    preflight(plan.config, false)?;
+    let run = unstarted(plan);
+    if !cfg!(target_os = "linux") {
+        unavailable_here(plan, &run)?;
+    }
+    command(plan, &run)?;
+    let checks_forwards = match plan.config.network {
+        Network::Nat | Network::HostOnly => true,
+        Network::Named => plan.virtual_network.is_some_and(|n| n.mode != boxcraft_model::VirtualNetworkMode::Internal),
+        _ => false,
+    };
+    if run.network && checks_forwards {
+        check_forward_ports(plan.forwards)?;
+    }
+    Ok(())
+}
+
+/// The session `plan` would start, without a token of its own.
+fn unstarted(plan: &Boot<'_>) -> Instance {
+    Instance {
         dir: plan.dir.into(),
         token: MachineId::nil(),
         id: plan.id,
@@ -2408,13 +4013,42 @@ pub fn preview(plan: &Boot<'_>) -> Result<Vec<String>, String> {
         disposable: false,
         emulated: false,
         balloon: plan.config.balloon,
-    };
-    let cmd = command(plan, &run)?;
-    let token = run.name();
-    Ok(std::iter::once(cmd.get_program())
-        .chain(cmd.get_args())
-        .map(|arg| arg.to_string_lossy().replace(&token, "BoxCraft-SESSION"))
-        .collect())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn managed_fs_policy(plan: &Boot<'_>, run: &Instance, cmd: &Command) -> Option<crate::sandbox::FsPolicy> {
+    let cfg = plan.config;
+    let uses_bridge_helper = cmd.get_args().any(|arg| arg.to_str().is_some_and(|text| text.starts_with("bridge,")));
+    let tap_bridged = run.network && plan.setup.is_none() && cfg.network == Network::Bridged && !uses_bridge_helper;
+    if !crate::sandbox::managed_fs_eligible(
+        uses_bridge_helper,
+        run.floppy,
+        !plan.devices.is_empty(),
+        cfg.sound && plan.setup.is_none(),
+        cfg.display.is_3d(),
+    ) {
+        return None;
+    }
+    let mut setup_files: Vec<&Path> = Vec::new();
+    if let Some(setup) = &plan.setup {
+        setup_files.extend(setup.seed);
+        setup_files.extend(setup.drivers);
+        setup_files.extend(setup.kernel);
+        setup_files.extend(setup.initrd);
+    }
+    let data_paths: Vec<&Path> = plan.data.iter().map(PathBuf::as_path).collect();
+    Some(crate::sandbox::FsPolicy::for_managed(
+        Path::new(cmd.get_program()),
+        plan.dir,
+        plan.image,
+        &data_paths,
+        plan.efi.map(|(code, vars)| (code.as_path(), vars.as_path())),
+        plan.optical,
+        if plan.setup.is_none() { plan.shares } else { &[] },
+        &setup_files,
+        tap_bridged,
+    ))
 }
 
 fn launch(
@@ -2458,6 +4092,13 @@ fn launch(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::vnc_probe::require(cmd.get_program())?;
+    #[cfg(target_os = "linux")]
+    let cmd = match managed_fs_policy(&plan, &run, &cmd) {
+        Some(policy) => crate::sandbox::wrap_command(cmd, &policy, Some(plan.dir))?,
+        None => cmd,
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut cmd = if !run.guided { wrap_cpu_placement(cmd, cfg)? } else { cmd };
     let _guard = register(&run)?;
     let serial_pipe = if run.guided { None } else { serial::prepare(plan.dir, serial_port(&plan))? };
     if wants_tpm(&plan) {
@@ -2610,6 +4251,7 @@ fn every_linux_only_setting_the_definition_asks_for_is_refused_off_linux_under_i
             key: None,
             floppy: None,
             disc_prompt: false,
+            virtual_network: None,
         };
         let run = Instance {
             dir: dir.into(),
@@ -2676,6 +4318,7 @@ fn a_second_monitor_gets_its_own_private_socket_on_a_disk_boot_only() {
         setup,
         key: None,
         floppy: None,
+        virtual_network: None,
     };
     let args = preview(&boot(&two, None)).unwrap();
     let has = |a: &str, b: &str| args.windows(2).any(|pair| pair[0] == a && pair[1] == b);
@@ -2727,6 +4370,7 @@ fn a_3d_display_is_refused_off_linux_instead_of_starting_without_it() {
             key: None,
             floppy: None,
             disc_prompt: false,
+            virtual_network: None,
         };
         let refused = preview(&plan).unwrap_err();
         assert!(refused.contains("Linux host") && refused.contains("Choose VirtIO"), "{refused}");
@@ -2796,19 +4440,24 @@ fn start_tpm_in(dir: &Path, state_dir: &str) -> Result<(), String> {
     if !md.is_dir() || md.uid() != dir.metadata().map_err(text)?.uid() || md.mode() & 0o077 != 0 {
         return Err("Unexpected TPM state entry. Check the machine directory.".into());
     }
+    let swtpm_path = tools::find(Tool::Swtpm).ok_or_else(crate::no_swtpm)?.path;
     // Relative paths: swtpm keeps this working directory, and its options split on commas.
-    let output = tools::command(Tool::Swtpm)
-        .current_dir(dir)
+    let mut cmd = Command::new(&swtpm_path);
+    cmd.current_dir(dir)
         .args(["socket", "--tpm2", "--daemon", "--tpmstate"])
         .arg(format!("dir={state_dir},mode=0600"))
         .arg("--ctrl")
         .arg(format!("type=unixio,path={TPM_SOCKET},mode=0600,terminate"))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => crate::no_swtpm(),
-            _ => format!("Cannot start swtpm ({e})"),
-        })?;
+        .stdin(Stdio::null());
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let policy = crate::sandbox::FsPolicy::for_swtpm(&swtpm_path, dir);
+        crate::sandbox::wrap_command(cmd, &policy, Some(dir))?
+    };
+    let output = cmd.output().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => crate::no_swtpm(),
+        _ => format!("Cannot start swtpm ({e})"),
+    })?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(format!("swtpm startup failed. {}", error.trim().chars().take(400).collect::<String>()));
@@ -2839,6 +4488,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
         disc_prompt: false,
         floppy: None,
         setup,
+        virtual_network: None,
     };
     let setup = Setup {
         kernel: None,
@@ -2906,6 +4556,7 @@ fn a_tpm_is_attached_to_disk_boots_only_and_its_state_folder_must_be_private() {
 /// Take the startup lease, check the session entries QEMU will replace and record the new identity.
 fn register(run: &Instance) -> Result<File, String> {
     let guard = lock(&run.dir, "startup.lock")?;
+    let _command = lock(&run.dir, "command.lock")?;
     for name in ["display", SECOND_DISPLAY, "commands", "monitor", "agent", TPM_SOCKET, serial::SOCKET] {
         checked_path(&run.dir, name, true).map_err(text)?;
     }
@@ -2935,7 +4586,13 @@ fn session_args(cmd: &mut Command, run: &Instance) {
 /// Run a disposable guest as a child of this process, with no window and no console attached here.
 /// It ends with the caller's terminal session, unlike a detached disk guest. `cmd` holds the
 /// machine and media; `dir` is a private folder for this machine's live session.
-pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bool) -> Result<LiveSession, String> {
+pub(crate) fn headless(
+    mut cmd: Command,
+    dir: &Path,
+    id: MachineId,
+    emulated: bool,
+    fs_policy: Option<&crate::sandbox::FsPolicy>,
+) -> Result<LiveSession, String> {
     if Instance::load(dir, id).is_ok_and(|run| run.running()) {
         return Err("This machine already has a live session. Reconnect to its console or power it off.".into());
     }
@@ -2954,19 +4611,27 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
         balloon: false,
     };
     session_args(&mut cmd, &run);
+    #[cfg(target_os = "linux")]
+    if let Some(policy) = fs_policy {
+        cmd = crate::sandbox::wrap_command(cmd, policy, Some(dir))?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = fs_policy;
     let _guard = register(&run)?;
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::windows::CREATE_NO_WINDOW);
     let mut child = cmd.spawn().map_err(|e| format!("Cannot start QEMU. Install qemu-system-x86_64 ({e})"))?;
-    // Like a Linux child, QEMU ends with this process, however this process ends.
+    // On Windows, a job object ends QEMU with this process; on Unix, the caller stops it on exit or signal.
     #[cfg(windows)]
     if let Err(e) = crate::windows::job(&child).map(std::mem::forget) {
         let _ = child.kill();
         return Err(format!("Cannot tie QEMU to this process ({e})"));
     }
-    // Hold the startup lease until the pid file names this QEMU, so a second start cannot replace its sockets.
+    // Hold the startup lease until the pid file names this QEMU and its display socket answers,
+    // so a second start cannot replace its sockets and an immediate display call does not race startup.
     for _ in 0..500 {
-        if run.running() {
+        if live_startup_ready(&run) {
             break;
         }
         if let Some(status) = child.try_wait().map_err(text)? {
@@ -2977,6 +4642,30 @@ pub(crate) fn headless(mut cmd: Command, dir: &Path, id: MachineId, emulated: bo
     let mut session = LiveSession::local(child, None);
     session.emulated = emulated;
     Ok(session)
+}
+
+fn live_startup_ready(run: &Instance) -> bool {
+    run.running() && socket(&run.dir, "display").is_ok()
+}
+
+#[test]
+fn live_startup_ready_requires_both_running_process_and_answering_display_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = Instance {
+        dir: dir.path().to_path_buf(),
+        token: MachineId::new_v4(),
+        id: MachineId::new_v4(),
+        guided: false,
+        optical: false,
+        floppy: false,
+        network: false,
+        clipboard: Default::default(),
+        live: true,
+        disposable: false,
+        emulated: false,
+        balloon: false,
+    };
+    assert!(!live_startup_ready(&run));
 }
 
 #[test]
@@ -3031,29 +4720,150 @@ fn nat(forwards: &[Forward], host_only: bool) -> Result<String, String> {
     Ok(options)
 }
 
+fn port_in_use_message(rule: &Forward) -> String {
+    let protocol = rule.protocol.to_string().to_uppercase();
+    format!(
+        "{protocol} port {} on this computer is already in use, by another program or another guest, so the machine was not started. Stop what uses it, or choose another host port for the rule to guest port {} in Port forwarding.",
+        rule.host_port, rule.guest_port
+    )
+}
+
+/// Probe whether any configured loopback forward port is already occupied before automatic snapshots run.
+fn check_forward_ports(forwards: &[Forward]) -> Result<(), String> {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    for rule in forwards {
+        let addr = (Ipv4Addr::LOCALHOST, rule.host_port);
+        let bound = match rule.protocol {
+            boxcraft_model::Transport::Tcp => TcpListener::bind(addr).map(drop),
+            boxcraft_model::Transport::Udp => UdpSocket::bind(addr).map(drop),
+        };
+        if let Err(err) = bound
+            && err.kind() == io::ErrorKind::AddrInUse
+        {
+            return Err(port_in_use_message(rule));
+        }
+    }
+    Ok(())
+}
+
 /// QEMU cannot listen on a forwarded host port that another program, or another guest, already has.
 fn taken_port(error: &str, forwards: &[Forward]) -> Option<String> {
     let rule = forwards.iter().find(|rule| {
         let hostfwd = format!("{}:127.0.0.1:{}-:{}", rule.protocol, rule.host_port, rule.guest_port);
         error.contains(&format!("Could not set up host forwarding rule '{hostfwd}'"))
     })?;
-    let protocol = rule.protocol.to_string().to_uppercase();
-    Some(format!(
-        "{protocol} port {} on this computer is already in use, by another program or another guest, so the machine was not started. Stop what uses it, or choose another host port for the rule to guest port {} in Port forwarding.",
-        rule.host_port, rule.guest_port
-    ))
+    Some(port_in_use_message(rule))
+}
+
+#[test]
+fn check_forward_ports_rejects_busy_tcp_and_udp_loopback_ports() {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    // Sibling tests in this binary spawn child processes (`fork` + `exec`) in parallel; a child
+    // forked while our listener was open can briefly hold a duplicate fd until `exec` closes it.
+    let wait_free = |rule: Forward| {
+        let mut last = Ok(());
+        for _ in 0..50 {
+            match check_forward_ports(&[rule]) {
+                Ok(()) => return,
+                Err(err) => {
+                    last = Err(err);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        last.unwrap();
+    };
+
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tcp_port = tcp.local_addr().unwrap().port();
+    let tcp_rule = Forward { protocol: boxcraft_model::Transport::Tcp, host_port: tcp_port, guest_port: 22 };
+    let err = check_forward_ports(&[tcp_rule]).unwrap_err();
+    assert!(err.contains(&format!("TCP port {tcp_port}")) && err.contains("already in use"), "{err}");
+    drop(tcp);
+    wait_free(tcp_rule);
+
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let udp_rule = Forward { protocol: boxcraft_model::Transport::Udp, host_port: udp_port, guest_port: 53 };
+    let err = check_forward_ports(&[udp_rule]).unwrap_err();
+    assert!(err.contains(&format!("UDP port {udp_port}")) && err.contains("already in use"), "{err}");
+    drop(udp);
+    wait_free(udp_rule);
+}
+
+/// Build the QEMU `-netdev` argument for a library-defined virtual network.
+fn named_network(plan: &Boot<'_>) -> Result<String, String> {
+    use boxcraft_model::VirtualNetworkMode;
+    let net = plan
+        .virtual_network
+        .ok_or_else(|| format!("Virtual network {} was not found in this library.", plan.config.virtual_network))?;
+    net.validate().map_err(text)?;
+    if !net.active {
+        return Err(format!("Virtual network {} is stopped. Start it before starting this machine.", net.name));
+    }
+    match net.mode {
+        VirtualNetworkMode::Nat => named_user_net(net, plan.forwards, false),
+        VirtualNetworkMode::Isolated => named_user_net(net, plan.forwards, true),
+        VirtualNetworkMode::Internal => {
+            if !cfg!(target_os = "linux") {
+                return Err(linux_only_here("An Internal virtual network"));
+            }
+            Ok(internal_segment(plan.dir.parent().unwrap_or(plan.dir), Some(&net.name)))
+        }
+    }
+}
+
+fn named_user_net(
+    net: &boxcraft_model::VirtualNetwork,
+    forwards: &[Forward],
+    isolated: bool,
+) -> Result<String, String> {
+    let mut options = String::from(if isolated { "user,id=nat0,restrict=on,ipv4=on" } else { "user,id=nat0,ipv4=on" });
+    if let Some(subnet) = &net.ipv4_subnet {
+        options.push_str(&format!(",net={subnet}"));
+    }
+    if let Some(start) = &net.dhcp_start {
+        options.push_str(&format!(",dhcpstart={start}"));
+    } else if let Ok(Some((bits, prefix))) = net.ipv4_cidr()
+        && prefix >= 28
+    {
+        // QEMU's default `.15` offset lands on the broadcast address of a `/28` subnet; start at `.4`.
+        options.push_str(&format!(",dhcpstart={}", std::net::Ipv4Addr::from(bits + 4)));
+    }
+    if let Some(v6) = &net.ipv6_subnet {
+        options.push_str(&format!(",ipv6=on,ipv6-net={v6}"));
+    }
+    if let Some(domain) = &net.dns_domain {
+        options.push_str(&format!(",dnssearch={domain},domainname={domain}"));
+    }
+    for rule in forwards {
+        rule.validate().map_err(text)?;
+        options.push_str(&format!(",hostfwd={}:127.0.0.1:{}-:{}", rule.protocol, rule.host_port, rule.guest_port));
+    }
+    Ok(options)
 }
 
 /// Internal guests of one library exchange Ethernet frames over a multicast group joined on the
 /// loopback interface only, so nothing leaves this computer and no host interface gets an address.
-/// The group and port come from the library's machine folder, so separate libraries do not meet.
+/// The group and port come from the library's machine folder (and optional named network), so
+/// separate libraries and separate named segments do not meet.
 // shortcut: other local programs can join the group, move to a private Unix socket switch if that matters.
 fn internal(library: &Path) -> String {
-    let hash = library
+    internal_segment(library, None)
+}
+
+fn internal_segment(library: &Path, name: Option<&str>) -> String {
+    let mut hash = library
         .as_os_str()
         .as_encoded_bytes()
         .iter()
         .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193));
+    if let Some(name) = name {
+        hash = (hash ^ 0xff).wrapping_mul(0x0100_0193);
+        for b in name.bytes().map(|b| b.to_ascii_lowercase()) {
+            hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+    }
     format!(
         "socket,id=nat0,mcast=239.255.{}.{}:{},localaddr=127.0.0.1",
         hash >> 8 & 255,
@@ -3129,6 +4939,87 @@ fn forwarding_only_listens_on_loopback() {
     assert!(segment.starts_with("socket,id=nat0,mcast=239.255.") && segment.ends_with(",localaddr=127.0.0.1"));
     assert_eq!(segment, internal(Path::new("/a/lab.json.machines")));
     assert_ne!(segment, internal(Path::new("/b/lab.json.machines")));
+    // Named internal segments isolate different lab networks within the same library.
+    let lab_a = internal_segment(Path::new("/a/lab.json.machines"), Some("lab-a"));
+    let lab_b = internal_segment(Path::new("/a/lab.json.machines"), Some("lab-b"));
+    assert_ne!(lab_a, segment);
+    assert_ne!(lab_a, lab_b);
+    assert_eq!(lab_a, internal_segment(Path::new("/a/lab.json.machines"), Some("LAB-A")));
+
+    // Named NAT and Isolated user-mode netdevs carry subnet, DHCP start, IPv6, DNS domain and forwards.
+    let vnet_nat = boxcraft_model::VirtualNetwork {
+        name: "lab-nat".into(),
+        mode: boxcraft_model::VirtualNetworkMode::Nat,
+        ipv4_subnet: Some("192.168.100.0/24".into()),
+        dhcp_start: Some("192.168.100.15".into()),
+        ipv6_subnet: Some("fd00:100::/64".into()),
+        dns_domain: Some("lab.internal".into()),
+        active: true,
+    };
+    assert_eq!(
+        named_user_net(&vnet_nat, &rules[..1], false).unwrap(),
+        "user,id=nat0,ipv4=on,net=192.168.100.0/24,dhcpstart=192.168.100.15,ipv6=on,ipv6-net=fd00:100::/64,dnssearch=lab.internal,domainname=lab.internal,hostfwd=tcp:127.0.0.1:2222-:22"
+    );
+    assert_eq!(
+        named_user_net(&vnet_nat, &[], true).unwrap(),
+        "user,id=nat0,restrict=on,ipv4=on,net=192.168.100.0/24,dhcpstart=192.168.100.15,ipv6=on,ipv6-net=fd00:100::/64,dnssearch=lab.internal,domainname=lab.internal"
+    );
+    let slash28 = boxcraft_model::VirtualNetwork {
+        name: "tiny".into(),
+        mode: boxcraft_model::VirtualNetworkMode::Nat,
+        ipv4_subnet: Some("192.168.100.128/28".into()),
+        dhcp_start: None,
+        ipv6_subnet: None,
+        dns_domain: None,
+        active: true,
+    };
+    assert_eq!(
+        named_user_net(&slash28, &[], false).unwrap(),
+        "user,id=nat0,ipv4=on,net=192.168.100.128/28,dhcpstart=192.168.100.132"
+    );
+    let stopped_cfg = Definition {
+        name: "Lab".into(),
+        network: Network::Named,
+        virtual_network: "lab-nat".into(),
+        ..Default::default()
+    };
+    let stopped_vnet = boxcraft_model::VirtualNetwork { active: false, ..vnet_nat.clone() };
+    let devices = Passthrough::default();
+    let boot = |vnet| Boot {
+        id: MachineId::nil(),
+        config: &stopped_cfg,
+        dir: Path::new("/a/lab.json.machines/vm"),
+        image: Path::new("/a/disk.qcow2"),
+        key: None,
+        data: &[],
+        forwards: &[],
+        shares: &[],
+        efi: None,
+        devices: &devices,
+        optical: None,
+        installer: false,
+        disc_prompt: false,
+        floppy: None,
+        setup: None,
+        virtual_network: vnet,
+    };
+    assert!(named_network(&boot(None)).unwrap_err().contains("not found"));
+    assert!(named_network(&boot(Some(&stopped_vnet))).unwrap_err().contains("stopped"));
+    assert!(named_network(&boot(Some(&vnet_nat))).unwrap().contains("net=192.168.100.0/24"));
+    let internal_vnet = boxcraft_model::VirtualNetwork {
+        name: "lab-a".into(),
+        mode: boxcraft_model::VirtualNetworkMode::Internal,
+        ipv4_subnet: None,
+        dhcp_start: None,
+        ipv6_subnet: None,
+        dns_domain: None,
+        active: true,
+    };
+    if cfg!(target_os = "linux") {
+        assert_eq!(named_network(&boot(Some(&internal_vnet))).unwrap(), lab_a);
+    } else {
+        assert!(named_network(&boot(Some(&internal_vnet))).unwrap_err().contains("Linux"));
+    }
     let port: u32 = segment.split([':', ',']).nth(3).unwrap().parse().unwrap();
     assert!((49152..65536).contains(&port));
     // Bridged without a usable bridge is refused before QEMU starts, with the reason.
@@ -3238,12 +5129,11 @@ fn stale_pid_is_not_an_orderly_exit_or_permission_to_control() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let id = MachineId::new_v4();
-    fs::write(
-        dir.join("runtime.json"),
-        json!({"id":id,"token":MachineId::new_v4(),"guided":false,"optical":false}).to_string(),
-    )
-    .unwrap();
+    let token = MachineId::new_v4();
+    fs::write(dir.join("runtime.json"), json!({"id":id,"token":token,"guided":false,"optical":false}).to_string())
+        .unwrap();
     let session = Instance::load(dir, id).unwrap();
+    assert_eq!(session.session_token(), token);
     assert_eq!(session.state().unwrap(), "off");
     assert_eq!(session.status_result(Err(io::ErrorKind::ConnectionReset.into())).unwrap(), "off");
     fs::write(dir.join("qemu.pid"), std::process::id().to_string()).unwrap();
@@ -3279,6 +5169,85 @@ fn live_snapshot_list_reads_only_the_system_disk_and_marks_saved_memory() {
     assert!(snapshot_list(&json!([{"node-name":"system","image":{"snapshots":[{"name":"Odd"}]}}])).is_err());
 }
 
+// Parse `VmRSS:   123456 kB` from Linux `/proc/<pid>/status`. Reject zero, other units and overflow.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_rss(text: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let mut parts = rest.split_whitespace();
+    let kib = parts.next()?.parse::<u64>().ok().filter(|&value| value > 0)?;
+    (parts.next() == Some("kB") && parts.next().is_none()).then(|| kib.checked_mul(1024))?
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_host_rss(proc: &Path, pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(proc.join(pid.to_string()).join("status")).ok()?;
+    parse_proc_status_rss(&text)
+}
+
+// Parse `/bin/ps -o rss= -p <pid>` output in KiB. Reject zero, extra tokens and overflow.
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_rss_bytes(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let kib = parts.next()?.parse::<u64>().ok().filter(|&value| value > 0)?;
+    parts.next().is_none().then(|| kib.checked_mul(1024))?
+}
+
+/// Resident host memory of the checked QEMU process, in bytes.
+fn host_rss_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_host_rss(Path::new("/proc"), pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/bin/ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
+        out.status.success().then(|| parse_ps_rss_bytes(&String::from_utf8_lossy(&out.stdout)))?
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+        let mut system = System::new_with_specifics(RefreshKind::nothing()).ok()?;
+        let target = Pid::from_u32(pid);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        let process = system.process(target)?;
+        if !process.name().to_string_lossy().to_ascii_lowercase().starts_with("qemu-system-") {
+            return None;
+        }
+        Some(process.memory()).filter(|&bytes| bytes > 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn host_rss_parsers_convert_kib_and_reject_malformed_or_zero_readings() {
+    let proc = tempfile::tempdir().unwrap();
+    let pid_dir = proc.path().join("42");
+    fs::create_dir_all(&pid_dir).unwrap();
+    fs::write(pid_dir.join("status"), "Name:\tqemu-system-x86_64\nVmSize:\t2097152 kB\nVmRSS:\t  524288 kB\n").unwrap();
+    assert_eq!(linux_host_rss(proc.path(), 42), Some(512 << 20));
+    assert_eq!(linux_host_rss(proc.path(), 99), None);
+    assert_eq!(parse_proc_status_rss("VmRSS:\t0 kB\n"), None);
+    assert_eq!(parse_proc_status_rss("VmRSS:\t100 MB\n"), None);
+    assert_eq!(parse_proc_status_rss("VmRSS:\t100 kB extra\n"), None);
+    assert_eq!(parse_proc_status_rss(&format!("VmRSS:\t{} kB\n", u64::MAX)), None);
+    assert_eq!(parse_proc_status_rss("Name:\tqemu\n"), None);
+
+    assert_eq!(parse_ps_rss_bytes("  262144 \n"), Some(256 << 20));
+    assert_eq!(parse_ps_rss_bytes("0\n"), None);
+    assert_eq!(parse_ps_rss_bytes("-5\n"), None);
+    assert_eq!(parse_ps_rss_bytes("12 34\n"), None);
+    assert_eq!(parse_ps_rss_bytes(&format!("{}\n", u64::MAX)), None);
+}
+
 // schedstat's first field is CPU execution time in nanoseconds. Read only threads of this
 // QEMU process, listed by its checked command channel, and never invent a zero if one disappears.
 #[cfg(target_os = "linux")]
@@ -3310,7 +5279,7 @@ fn vcpu_time_counts_only_complete_distinct_guest_threads() {
 }
 
 fn sample(
-    nat: bool,
+    (nat, token): (bool, boxcraft_model::MachineId),
     status: &Value,
     cpus: &Value,
     memory: &Value,
@@ -3330,6 +5299,7 @@ fn sample(
         vcpu_time_ns: None,
         vcpu_session: None,
         memory_bytes: memory["base-memory"].as_u64().ok_or(invalid)?,
+        host_rss_bytes: None,
         balloon_bytes: balloon.map(|(size, _)| size["actual"].as_u64().ok_or(invalid)).transpose()?,
         // QEMU reports all ones until the guest's driver sends its first statistics.
         guest_available_bytes: balloon
@@ -3339,15 +5309,17 @@ fn sample(
         optical_media,
         read_bytes: bytes("rd_bytes")?,
         written_bytes: bytes("wr_bytes")?,
+        disk_session: disk.map(|_| token),
         remote_display: None,
     })
 }
 
 #[test]
 fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
+    let token = boxcraft_model::MachineId::new_v4();
     let probe = |counters: &Value| {
         sample(
-            true,
+            (true, token),
             &json!({"status":"paused"}),
             &json!([{}, {}]),
             &json!({"base-memory": 536870912}),
@@ -3363,19 +5335,26 @@ fn activity_uses_only_the_system_disk_and_excludes_private_paths() {
     .unwrap();
     assert!(data.optical_media && data.nat);
     assert_eq!((data.cpus, data.read_bytes, data.written_bytes), (2, 5, 17));
+    assert_eq!(data.disk_session, Some(token));
     assert!(!serde_json::to_string(&data).unwrap().contains("private"));
+    assert!(!serde_json::to_string(&data).unwrap().contains("disk_session"));
     let live = probe(&json!([{"node-name":"cdrom","stats":{"rd_bytes":99,"wr_bytes":99}}])).unwrap();
     assert_eq!((live.read_bytes, live.written_bytes), (0, 0));
+    assert!(live.disk_session.is_none());
     assert!(probe(&json!([{"node-name":"system","stats":{"rd_bytes":1}}])).is_err());
-    // No balloon, no balloon fields: the sample of an untouched guest is unchanged.
-    assert!(!serde_json::to_string(&data).unwrap().contains("balloon"));
+    // No balloon, no balloon fields; absent host RSS stays omitted until populated.
+    let raw = serde_json::to_string(&data).unwrap();
+    assert!(!raw.contains("balloon") && !raw.contains("host_rss_bytes"));
+    let mut with_rss = data;
+    with_rss.host_rss_bytes = Some(128 << 20);
+    assert!(serde_json::to_string(&with_rss).unwrap().contains("\"host_rss_bytes\":134217728"));
 }
 
 #[test]
 fn activity_reports_the_balloon_and_guest_memory_only_once_the_driver_answers() {
     let probe = |balloon: &(Value, Value)| {
         sample(
-            false,
+            (false, boxcraft_model::MachineId::new_v4()),
             &json!({"status":"running"}),
             &json!([{}]),
             &json!({"base-memory": 2u64 << 30}),
@@ -3440,6 +5419,7 @@ fn a_disc_installer_boots_its_own_loader_and_may_restart() {
             disc_prompt: false,
             floppy: None,
             setup: Some(setup),
+            virtual_network: None,
         };
         let cmd = command(&plan, &run).unwrap();
         cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
@@ -3493,6 +5473,7 @@ fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
             disc_prompt: false,
             floppy: None,
             setup: None,
+            virtual_network: None,
         })
         .unwrap();
         args.windows(2).find(|pair| pair[0] == "-boot").unwrap()[1].clone()
@@ -3501,6 +5482,125 @@ fn qemu_pc_disk_boot_menu_leaves_default_order_and_installer_unchanged() {
     assert_eq!(options(BootMenu::Show, false), "order=c,menu=on");
     assert_eq!(options(BootMenu::Hide, false), "order=c,menu=off");
     assert_eq!(options(BootMenu::Hide, true), "order=c,menu=on");
+}
+
+#[test]
+fn optical_first_uses_explicit_firmware_order_only_for_attached_pc_disk_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    let iso = dir.path().join("boot.iso");
+    let floppy = dir.path().join("boot.img");
+    std::fs::write(&image, "").unwrap();
+    std::fs::write(&iso, "").unwrap();
+    File::create(&floppy).unwrap().set_len(1_474_560).unwrap();
+    let options = |boot_order, controller, optical, installer, floppy| {
+        let config = Definition {
+            architecture: Architecture::X86_64,
+            boot_order,
+            disk_controller: controller,
+            ..Default::default()
+        };
+        preview(&Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &Passthrough::default(),
+            optical,
+            installer,
+            disc_prompt: false,
+            floppy,
+            setup: None,
+            virtual_network: None,
+        })
+        .unwrap()
+    };
+    let has = |args: &[String], bit: &str| args.iter().any(|arg| arg.contains(bit));
+    for (controller, port) in [
+        (DiskController::Sata, "ide.2"),
+        (DiskController::Ide, "ide.1"),
+        (DiskController::Nvme, "ide.2"),
+        (DiskController::Virtio, "ide.2"),
+    ] {
+        let default = options(BootOrder::Default, controller, Some(&iso), false, None);
+        let preferred = options(BootOrder::Optical, controller, Some(&iso), false, None);
+        assert!(has(&default, "order=c,menu=on"));
+        assert!(!has(&preferred, "order=c"));
+        assert!(has(&preferred, &format!("ide-cd,drive=optical2,bus={port},unit=0,bootindex=0")));
+        assert!(preferred.iter().any(|arg| arg.contains("drive=system") && arg.ends_with("bootindex=1")));
+        for (media, install, floppy) in [
+            (None, false, None),
+            (Some(iso.as_path()), true, None),
+            (Some(iso.as_path()), false, Some((floppy.as_path(), false))),
+        ] {
+            assert_eq!(
+                options(BootOrder::Default, controller, media, install, floppy),
+                options(BootOrder::Optical, controller, media, install, floppy)
+            );
+        }
+    }
+}
+
+#[test]
+fn watchdog_is_opt_in_for_x86_disk_boot_and_does_not_move_other_devices() {
+    use boxcraft_model::GuestReset;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.qcow2");
+    std::fs::write(&image, "").unwrap();
+    let devices = Passthrough::default();
+    let boot = |arch, watchdog, installer, setup, guest_reset| {
+        let config = Definition { architecture: arch, watchdog, guest_reset, ..Default::default() };
+        preview(&Boot {
+            id: MachineId::nil(),
+            config: &config,
+            dir: dir.path(),
+            image: &image,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &devices,
+            optical: None,
+            installer,
+            disc_prompt: false,
+            floppy: None,
+            setup,
+            virtual_network: None,
+        })
+    };
+    let setup = || Setup {
+        kernel: None,
+        initrd: None,
+        restarts: false,
+        append: "",
+        seed: None,
+        drivers: None,
+        online: false,
+        tpm: false,
+    };
+    for arch in [Architecture::X86, Architecture::X86_64] {
+        let without = boot(arch, false, false, None, GuestReset::Restart).unwrap();
+        let with = boot(arch, true, false, None, GuestReset::Restart).unwrap();
+        let position = with
+            .windows(2)
+            .position(|args| args[0] == "-device" && args[1].starts_with("i6300esb,addr="))
+            .expect("only the opted-in disk boot gets a watchdog");
+        assert_eq!(&with[position + 2..position + 4], ["-action", "watchdog=reset"]);
+        assert_eq!([&with[..position], &with[position + 4..]].concat(), without);
+        for (installer, guided) in [(true, false), (false, true)] {
+            let with = boot(arch, true, installer, guided.then(setup), GuestReset::Restart).unwrap();
+            let without = boot(arch, false, installer, guided.then(setup), GuestReset::Restart).unwrap();
+            assert_eq!(with, without);
+        }
+    }
+    assert!(boot(Architecture::Aarch64, true, false, None, GuestReset::Restart).unwrap_err().contains("x86 QEMU"));
+    assert!(boot(Architecture::X86_64, true, false, None, GuestReset::Shutdown).unwrap_err().contains("Restart"));
 }
 
 #[test]
@@ -3528,6 +5628,7 @@ fn ordinary_qemu_disk_boot_can_power_off_on_guest_reset() {
             disc_prompt: false,
             floppy: None,
             setup,
+            virtual_network: None,
         })
         .unwrap()
         .iter()
@@ -3580,6 +5681,7 @@ fn data_disks_fill_the_free_drive_slots_and_a_saved_disc_is_inserted_without_boo
             disc_prompt: false,
             floppy: None,
             setup: None,
+            virtual_network: None,
         };
         command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
     };
@@ -3667,6 +5769,7 @@ fn virtio_and_nvme_disks_and_the_random_number_generator_keep_their_pci_slots() 
             disc_prompt: false,
             floppy: None,
             setup: None,
+            virtual_network: None,
         };
         let cmd = command(&plan, run).unwrap();
         cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
@@ -3786,6 +5889,7 @@ fn disposable_command_wires_read_only_backing_nodes_and_notice() {
         disc_prompt: false,
         floppy: None,
         setup: None,
+        virtual_network: None,
     };
     let cmd = command_with_backing(&plan, &run, Some((base_sys, &base_data))).unwrap();
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -3859,6 +5963,7 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
             disc_prompt: false,
             floppy: None,
             setup,
+            virtual_network: None,
         };
         let cmd = command(&plan, &run).unwrap();
         cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
@@ -3878,12 +5983,73 @@ fn guided_setup_reaches_the_network_only_for_an_online_recipe_and_never_forwards
     // A host-local clock is asked for by name.
     assert!(has(&disk, "-rtc", "base=localtime"));
     // A disk boot with sound plays through an output-only codec and opens no capture stream. An install has no card.
-    let expected_sound = sound_arg(None);
+    let expected_sound = sound_arg(None, false);
     assert!(
         disk.iter().any(|arg| arg.starts_with(&expected_sound)) && has(&disk, "-device", "hda-output,audiodev=sound")
     );
     assert!(!disk.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
+    // Opt-in microphone switches to hda-micro with one input voice on disk boots only, never on guided setup.
+    {
+        let mic_cfg = Definition { sound: true, microphone: true, ..Default::default() };
+        let path = Path::new("/nonexistent");
+        let run = Instance {
+            dir: path.into(),
+            token: MachineId::nil(),
+            id: MachineId::nil(),
+            guided: false,
+            optical: false,
+            floppy: false,
+            network: false,
+            clipboard: Default::default(),
+            live: false,
+            disposable: false,
+            emulated: false,
+            balloon: false,
+        };
+        let boot = Boot {
+            id: run.id,
+            config: &mic_cfg,
+            dir: path,
+            image: path,
+            key: None,
+            data: &[],
+            forwards: &[],
+            shares: &[],
+            efi: None,
+            devices: &devices,
+            optical: None,
+            installer: false,
+            disc_prompt: false,
+            floppy: None,
+            setup: None,
+            virtual_network: None,
+        };
+        let mic_args: Vec<_> =
+            command(&boot, &run).unwrap().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let expected_mic = sound_arg(None, true);
+        assert!(
+            mic_args.iter().any(|arg| arg.starts_with(&expected_mic))
+                && has(&mic_args, "-device", "hda-micro,audiodev=sound")
+        );
+        assert!(!mic_args.iter().any(|arg| arg.contains("hda-output")));
+        let setup_boot = Boot {
+            setup: Some(Setup {
+                kernel: Some(path),
+                initrd: Some(path),
+                restarts: false,
+                append: "---",
+                seed: None,
+                drivers: None,
+                online: false,
+                tpm: false,
+            }),
+            ..boot
+        };
+        let setup_args: Vec<_> =
+            command(&setup_boot, &run).unwrap().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(!setup_args.iter().any(|arg| arg.contains("audiodev") || arg.contains("hda")));
+    }
     // Only a session started with a balloon has the device.
     assert!(has(&disk, BALLOON[0], BALLOON[1]));
     assert!(!argv(Network::Nat, Some(true)).iter().any(|arg| arg.contains("balloon")));
@@ -3950,6 +6116,7 @@ fn a_floppy_is_drive_a_boots_first_and_is_write_protected_unless_asked() {
             floppy,
             setup: None,
             key: None,
+            virtual_network: None,
         };
         command(&plan, &run).map(|cmd| cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>())
     };
@@ -4013,6 +6180,7 @@ fn an_arm_disk_guest_gets_the_virt_board_with_virtio_drives_and_boot_indexes_and
         disc_prompt: false,
         floppy: None,
         setup: None,
+        virtual_network: None,
     };
     let args = |installer: bool| {
         let cmd = command(&plan(installer), &run).unwrap();
@@ -4261,4 +6429,78 @@ fn a_windows_guest_is_named_by_its_version_not_its_registry_name() {
     let linux = json!({"pretty-name":"Windows 10 lookalike","version-id":"11","id":"fedora"});
     assert_eq!(os_name(&linux, clean), "Windows 10 lookalike");
     assert_eq!(os_name(&json!({"name":"Alpine Linux","version":"3.25"}), clean), "Alpine Linux 3.25");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_fs_policy_covers_setup_shares_tap_and_opts_out_incompatible_modes() {
+    let dir = Path::new("/tmp/vm-dir");
+    let image = dir.join("disk.qcow2");
+    let extra = [PathBuf::from("/tmp/extra-data.qcow2")];
+    let efi = (PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"), dir.join("vars.fd"));
+    let shares = [
+        Share { tag: "ro".into(), path: "/srv/ro".into(), read_only: true },
+        Share { tag: "rw".into(), path: "/srv/rw".into(), read_only: false },
+    ];
+    let cfg = Definition { network: Network::Bridged, ..Default::default() };
+    let run = Instance {
+        dir: dir.to_path_buf(),
+        token: MachineId::nil(),
+        id: MachineId::nil(),
+        guided: false,
+        optical: true,
+        floppy: false,
+        network: true,
+        clipboard: Default::default(),
+        live: false,
+        disposable: false,
+        emulated: false,
+        balloon: false,
+    };
+    let plan = Boot {
+        id: MachineId::nil(),
+        config: &cfg,
+        dir,
+        image: &image,
+        data: &extra,
+        efi: Some(&efi),
+        optical: Some(Path::new("/srv/boot.iso")),
+        floppy: None,
+        installer: false,
+        disc_prompt: false,
+        forwards: &[],
+        shares: &shares,
+        devices: &Passthrough::default(),
+        setup: None,
+        key: None,
+        virtual_network: None,
+    };
+    let mut tap_cmd = Command::new("/usr/bin/qemu-system-x86_64");
+    tap_cmd.args(["-netdev", "tap,id=nat0,ifname=tap0"]);
+    let tap_policy = managed_fs_policy(&plan, &run, &tap_cmd).unwrap();
+    assert!(tap_policy.devices.contains(&PathBuf::from("/dev/net/tun")));
+    assert!(tap_policy.read_only.contains(&PathBuf::from("/srv/ro")));
+    assert!(tap_policy.read_write.contains(&PathBuf::from("/srv/rw")));
+    assert!(tap_policy.read_write.contains(&PathBuf::from("/tmp/extra-data.qcow2")));
+
+    let mut helper_cmd = Command::new("/usr/bin/qemu-system-x86_64");
+    helper_cmd.args(["-netdev", "bridge,id=nat0,br=br0"]);
+    assert!(managed_fs_policy(&plan, &run, &helper_cmd).is_none());
+
+    let setup = Setup {
+        seed: Some(Path::new("/dev/shm/seed.iso")),
+        drivers: Some(Path::new("/var/tmp/drivers.iso")),
+        kernel: Some(Path::new("/var/tmp/vmlinuz")),
+        initrd: Some(Path::new("/var/tmp/initrd")),
+        append: "console=ttyS0",
+        online: false,
+        restarts: false,
+        tpm: false,
+    };
+    let mut setup_plan = plan;
+    setup_plan.setup = Some(setup);
+    let setup_policy = managed_fs_policy(&setup_plan, &run, &tap_cmd).unwrap();
+    assert!(setup_policy.read_only.contains(&PathBuf::from("/dev/shm/seed.iso")));
+    assert!(setup_policy.read_only.contains(&PathBuf::from("/var/tmp/vmlinuz")));
+    assert!(!setup_policy.read_only.contains(&PathBuf::from("/srv/ro")));
 }

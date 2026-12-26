@@ -32,7 +32,12 @@ def main():
     args = parser.parse_args()
     cli, server_bin = args.cli.resolve(strict=True), args.server.resolve(strict=True)
     work = Path(tempfile.mkdtemp(prefix="boxcraft-remote-console-smoke-")).resolve(strict=True)
-    library, token_file, log = work / "library.json", work / "token", work / "server.log"
+    library, token_file, grants_file, log = (
+        work / "library.json",
+        work / "token",
+        work / "grants.json",
+        work / "server.log",
+    )
     started = False
     failed_to_stop = False
     machine = None
@@ -174,6 +179,7 @@ def main():
                 ("key", {"id": machine, "key": "f2", "confirm": False}),
                 ("type_text", {"id": machine, "text": "hi"}),
                 ("click", {"id": machine, "x": 1, "y": 1, "button": "left", "count": 1}),
+                ("drag", {"id": machine, "from_x": 1, "from_y": 1, "to_x": 20, "to_y": 20}),
                 ("scroll", {"id": machine, "x": 1, "y": 1, "notches": 1}),
                 ("release_keys", {"id": machine}),
             ]:
@@ -253,9 +259,12 @@ def main():
             assert banner is not None, "Guest boot banner never appeared in remote preview"
 
             # Deduplication: matching if_none_match skips resending unchanged pixel data.
-            # Retry once in case a VGA text cursor blink landed between the two captures.
+            # Retry a few times in case a VGA text cursor blink lands between captures
+            # (especially under software emulation on slower CI runners).
             dedup, dedup_wire = rpc("preview", id=machine, if_none_match=banner["frame_hash"])
-            if not dedup.get("unchanged", False):
+            for _ in range(8):
+                if dedup.get("unchanged", False):
+                    break
                 banner, banner_wire = dedup, dedup_wire
                 dedup, dedup_wire = rpc("preview", id=machine, if_none_match=banner["frame_hash"])
             assert dedup.get("unchanged", False) is True and dedup["rgb_base64"] == "", {
@@ -297,11 +306,127 @@ def main():
             assert changed is not None, "Remote F2 input did not produce the expected green guest cell"
             assert changed["frame_hash"] != banner["frame_hash"]
 
-            # Exercise in-bounds pointer click, scroll, and key-up recovery.
+            # Exercise in-bounds pointer click, drag, scroll, and key-up recovery.
             clicked, _ = rpc("click", id=machine, x=10, y=10, button="left", count=1)
             assert clicked["id"] == machine and clicked["count"] == 1
+            err, _ = rpc("drag", denied=True, id=machine, from_x=10, from_y=10, to_x=10, to_y=10)
+            assert "differ" in err.lower(), err
+            err, _ = rpc(
+                "drag",
+                denied=True,
+                id=machine,
+                from_x=10,
+                from_y=10,
+                to_x=banner["source_width"],
+                to_y=10,
+            )
+            assert "outside" in err.lower(), err
+            dragged, _ = rpc("drag", id=machine, from_x=10, from_y=10, to_x=40, to_y=30)
+            assert dragged == {"id": machine, "from_x": 10, "from_y": 10, "to_x": 40, "to_y": 30}, dragged
             scrolled, _ = rpc("scroll", id=machine, x=10, y=10, notches=-1)
             assert scrolled["id"] == machine and scrolled["notches"] == -1
+            released, _ = rpc("release_keys", id=machine)
+            assert released == {"id": machine, "released": True}, released
+
+        # Verify persistent server restart and one-time pairing flow: guest stays running, and a
+        # restarted boxcraft-server web backed by --grants-file pairs via a single-use code +
+        # verified host fingerprint, serves preview + release_keys, rejects code replay, revokes
+        # live, and completes confirmed power-off.
+        with web_server("--grants-file", grants_file, "--allow-power", "--allow-preview", "--allow-input") as (
+            rpc,
+            raw_rpc,
+            info,
+        ):
+            host_fp = info["host_fingerprint"]
+            port = int(info["listening"].removeprefix("http://127.0.0.1:"))
+
+            def post_pair(code, expected_fp):
+                payload = json.dumps(
+                    {"version": 1, "code": code, "expected_fingerprint": expected_fp}
+                ).encode()
+                req = (
+                    "\r\n".join(
+                        [
+                            "POST /api/v1/pair HTTP/1.1",
+                            f"Host: 127.0.0.1:{port}",
+                            "Content-Type: application/json",
+                            f"Content-Length: {len(payload)}",
+                        ]
+                    )
+                    + "\r\n\r\n"
+                ).encode() + payload
+                with socket.create_connection(("127.0.0.1", port), timeout=15) as conn:
+                    conn.sendall(req)
+                    reply = b""
+                    while chunk := conn.recv(65536):
+                        reply += chunk
+                head, _, body = reply.partition(b"\r\n\r\n")
+                return int(head.split()[1]), head.decode("ascii", errors="replace"), json.loads(body)
+
+            pair_out = json.loads(
+                subprocess.run(
+                    [
+                        server_bin,
+                        "pair",
+                        "create",
+                        "--grants-file",
+                        grants_file,
+                        "--label",
+                        "Smoke Paired Browser",
+                        "--machine",
+                        machine,
+                        "--allow-preview",
+                        "--allow-input",
+                        "--ttl-seconds",
+                        "600",
+                        "--code-ttl-seconds",
+                        "120",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=True,
+                ).stdout
+            )
+            assert pair_out["host_fingerprint"] == host_fp
+            # Wrong fingerprint returns 409 without consuming the code.
+            st, head, _ = post_pair(pair_out["code"], "sha256:" + "00" * 32)
+            assert st == 409 and host_fp in head, (st, head)
+            # Valid fingerprint redeems the one-time code for a scoped bearer grant.
+            st, head, paired = post_pair(pair_out["code"], host_fp)
+            assert st == 200 and host_fp in head, (st, head, paired)
+            assert paired["preview"] is True and paired["input"] is True and paired["power"] is False
+            # Replay of the same one-time code is rejected with 401.
+            st, _, _ = post_pair(pair_out["code"], host_fp)
+            assert st == 401, st
+            # Paired scoped token drives live preview and release_keys, and cannot power off.
+            paired_auth = f"Bearer {paired['token']}"
+            st, body, _ = raw_rpc(
+                {"operation": "preview", "id": machine, "if_none_match": changed["frame_hash"]},
+                auth=paired_auth,
+            )
+            assert st == 200 and "Ok" in body["result"], (st, body)
+            st, body, _ = raw_rpc({"operation": "release_keys", "id": machine}, auth=paired_auth)
+            assert st == 200 and body["result"].get("Ok") == {"id": machine, "released": True}, (st, body)
+            st, body, _ = raw_rpc(
+                {"operation": "power", "id": machine, "action": "off", "confirm": True},
+                auth=paired_auth,
+            )
+            assert st == 200 and "Err" in body["result"], (st, body)
+            # Live revocation invalidates the paired token immediately without restart.
+            subprocess.run(
+                [server_bin, "grant", "revoke", "--grants-file", grants_file, "--id", paired["grant_id"]],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            st, _, _ = raw_rpc({"operation": "host"}, auth=paired_auth)
+            assert st == 401, st
+
+            wait_state(rpc, "running")
+            reconnected, _ = rpc("preview", id=machine, if_none_match=changed["frame_hash"])
+            assert reconnected["id"] == machine and reconnected["frame_hash"] > 0, reconnected
             released, _ = rpc("release_keys", id=machine)
             assert released == {"id": machine, "released": True}, released
 
@@ -319,9 +444,12 @@ def main():
             timeout=20,
         )
         assert token_file.read_text().strip() not in log.read_text()
+        assert pair_out["code"] not in log.read_text()
+        assert paired["token"] not in log.read_text()
         print(
             f"Live remote console KVM check passed: banner ({banner['source_width']}x{banner['source_height']}, "
-            f"{banner_wire} B) deduped to {dedup_wire} B, F2 turned cell 0 green, click/scroll/release_keys succeeded."
+            f"{banner_wire} B) deduped to {dedup_wire} B, F2 turned cell 0 green, click/drag/scroll/release_keys, "
+            f"one-time pairing + live grant revocation, and persistent server restart reconnection succeeded."
         )
     finally:
         if started:

@@ -1,7 +1,10 @@
 //! Fixed, dynamic and parented differencing VHD per Microsoft's Virtual Hard Disk Image Format
 //! Specification. Standalone imports read only the original image; differencing snapshot chains
 //! read only pre-opened layers from a local VirtualBox registry and never follow parent locators.
-use super::{Error, raw::MAX_DISK};
+use super::{
+    Error,
+    raw::{MAX_DISK, TOO_LARGE},
+};
 use boxcraft_model::MachineId;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -44,11 +47,13 @@ fn parse_footer<R: Read + Seek>(file: &mut R, length: u64) -> Result<FooterInfo,
         || word(&footer, 8) & 2 == 0
         || word(&footer, 12) != 0x0001_0000
         || capacity == 0
-        || capacity > MAX_DISK
         || !capacity.is_multiple_of(512)
         || word(&footer, 64) != checksum(&footer, 64)
     {
         return Err(BAD);
+    }
+    if capacity > MAX_DISK {
+        return Err(TOO_LARGE);
     }
     Ok(FooterInfo {
         end,
@@ -790,5 +795,24 @@ mod tests {
             let actual = read_chunked(ChainDecoder::new(grand), read_size);
             prop_assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn oversized_vhd_names_the_128_gib_limit_while_corrupt_footers_stay_malformed() {
+        let mut footer = [0u8; FOOTER];
+        footer[..8].copy_from_slice(b"conectix");
+        footer[8..12].copy_from_slice(&2u32.to_be_bytes());
+        footer[12..16].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        footer[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        footer[48..56].copy_from_slice(&(MAX_DISK + (1u64 << 30)).to_be_bytes());
+        footer[60..64].copy_from_slice(&3u32.to_be_bytes());
+        let sum = checksum(&footer, 64);
+        footer[64..68].copy_from_slice(&sum.to_be_bytes());
+        let err = parse_footer(&mut io::Cursor::new(&footer), FOOTER as u64).err().unwrap().to_string();
+        assert!(err.contains("128 GiB"), "{err}");
+
+        footer[64] ^= 0xff;
+        let err = parse_footer(&mut io::Cursor::new(&footer), FOOTER as u64).err().unwrap().to_string();
+        assert!(err.contains("Malformed"), "{err}");
     }
 }

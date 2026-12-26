@@ -3,9 +3,12 @@
 //! Serves the bounded `boxcraft-remote` RPC at `POST /api/v1/rpc` (reusing the exact same
 //! `boxcraft_provider::execute` handler as SSH mode) and optionally serves static `boxcraft-web`
 //! files on `/` so the browser client runs same-origin without CORS.
-use boxcraft_remote::{MAX_REPLY, MAX_REQUEST, PROTOCOL_VERSION, RPC_PATH, Reply, Request, ServerUrl};
+use crate::grants;
+use boxcraft_remote::{
+    MAX_REPLY, MAX_REQUEST, PAIR_PATH, PROTOCOL_VERSION, PairReply, PairRequest, RPC_PATH, Reply, Request, ServerUrl,
+};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -19,13 +22,16 @@ const MAX_HEAD: usize = 8 * 1024;
 const MAX_CONNECTIONS: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STATIC_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PAIR_FAILURES_PER_WINDOW: usize = 10;
+const PAIR_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
 type Failure = Box<dyn std::error::Error>;
 
 pub struct Config {
     pub listen: SocketAddr,
     pub allow_remote_bind: bool,
-    pub token_file: PathBuf,
+    pub token_file: Option<PathBuf>,
+    pub grants_file: Option<PathBuf>,
     pub library: Option<PathBuf>,
     pub allow_power: bool,
     pub allow_preview: bool,
@@ -39,24 +45,26 @@ struct Response {
     content_type: &'static str,
     cache_control: &'static str,
     cors_origin: Option<String>,
+    host_fingerprint: Option<String>,
     preflight: bool,
     body: Vec<u8>,
 }
 
 impl Response {
-    fn json(status: u16, value: &Value, cors_origin: Option<String>) -> Self {
+    fn json(status: u16, value: &Value, cors_origin: Option<String>, host_fingerprint: Option<String>) -> Self {
         Self {
             status,
             content_type: "application/json",
             cache_control: "no-store",
             cors_origin,
+            host_fingerprint,
             preflight: false,
             body: value.to_string().into_bytes(),
         }
     }
 
     fn error(status: u16, message: &str, cors_origin: Option<String>) -> Self {
-        Self::json(status, &json!({ "error": message }), cors_origin)
+        Self::json(status, &json!({ "error": message }), cors_origin, None)
     }
 
     fn preflight(origin: String) -> Self {
@@ -65,6 +73,7 @@ impl Response {
             content_type: "text/plain",
             cache_control: "no-store",
             cors_origin: Some(origin),
+            host_fingerprint: None,
             preflight: true,
             body: Vec::new(),
         }
@@ -74,35 +83,43 @@ impl Response {
 struct Server {
     library: Option<PathBuf>,
     permissions: boxcraft_provider::Permissions,
-    token: Zeroizing<String>,
+    token: Option<Zeroizing<String>>,
+    grants_file: Option<PathBuf>,
+    host_fingerprint: Option<String>,
     loopback_only: bool,
     port: u16,
     allow_origins: BTreeSet<String>,
     static_dir: Option<PathBuf>,
     timeout: Duration,
     engine: Mutex<()>,
+    pair_failures: Mutex<VecDeque<Instant>>,
 }
 
 pub fn serve(config: Config) -> Result<(), Failure> {
     let (server, listener) = prepare(config)?;
     let addr = listener.local_addr()?;
-    // Never print or log the bearer token; operators read it from the private token file.
-    println!(
-        "{}",
-        json!({
-            "listening": format!("http://{addr}"),
-            "rpc": format!("http://{addr}{RPC_PATH}"),
-            "static_ui": server.static_dir.is_some(),
-            "allow_power": server.permissions.power,
-            "allow_preview": server.permissions.preview,
-            "allow_input": server.permissions.input,
-        })
-    );
+    // Never print or log any bearer token; operators read tokens from private files or `grant create`.
+    let mut banner = json!({
+        "listening": format!("http://{addr}"),
+        "rpc": format!("http://{addr}{RPC_PATH}"),
+        "static_ui": server.static_dir.is_some(),
+        "grants_file": server.grants_file.is_some(),
+        "allow_power": server.permissions.power,
+        "allow_preview": server.permissions.preview,
+        "allow_input": server.permissions.input,
+    });
+    if let Some(fingerprint) = &server.host_fingerprint {
+        banner["host_fingerprint"] = json!(fingerprint);
+    }
+    println!("{banner}");
     server.run(listener);
     Ok(())
 }
 
 fn prepare(config: Config) -> Result<(Server, TcpListener), Failure> {
+    if config.token_file.is_none() && config.grants_file.is_none() {
+        return Err("Pass --token-file, --grants-file, or both to authenticate HTTP requests.".into());
+    }
     if !config.listen.ip().is_loopback() && !config.allow_remote_bind {
         return Err(
             "Refusing to bind a non-loopback address without --allow-remote-bind. Keep it on 127.0.0.1 or put TLS in front of it."
@@ -130,11 +147,22 @@ fn prepare(config: Config) -> Result<(Server, TcpListener), Failure> {
         None => None,
     };
     if let Some(root) = &static_dir {
-        ensure_token_outside_static(&config.token_file, root)?;
+        if let Some(path) = &config.token_file {
+            ensure_secret_outside_static(path, root, "--token-file")?;
+        }
+        if let Some(path) = &config.grants_file {
+            ensure_secret_outside_static(path, root, "--grants-file")?;
+        }
     }
-    let token = load_or_create_token(&config.token_file)?;
+    let token = config.token_file.as_deref().map(load_or_create_token).transpose()?;
+    let host_fingerprint = config.grants_file.as_deref().map(grants::ensure_initialized).transpose()?;
     if let Some(root) = &static_dir {
-        ensure_token_outside_static(&config.token_file, root)?;
+        if let Some(path) = &config.token_file {
+            ensure_secret_outside_static(path, root, "--token-file")?;
+        }
+        if let Some(path) = &config.grants_file {
+            ensure_secret_outside_static(path, root, "--grants-file")?;
+        }
     }
     let listener =
         TcpListener::bind(config.listen).map_err(|error| format!("Cannot listen on {}: {error}", config.listen))?;
@@ -145,35 +173,39 @@ fn prepare(config: Config) -> Result<(Server, TcpListener), Failure> {
             power: config.allow_power,
             preview: config.allow_preview,
             input: config.allow_input,
+            machines: None,
         },
         token,
+        grants_file: config.grants_file,
+        host_fingerprint,
         loopback_only: config.listen.ip().is_loopback(),
         port,
         allow_origins,
         static_dir,
         timeout: TIMEOUT,
         engine: Mutex::new(()),
+        pair_failures: Mutex::new(VecDeque::new()),
     };
     Ok((server, listener))
 }
 
-fn ensure_token_outside_static(token_file: &Path, static_root: &Path) -> Result<(), Failure> {
-    let candidate = if let Ok(canonical) = fs::canonicalize(token_file) {
+fn ensure_secret_outside_static(secret_file: &Path, static_root: &Path, flag: &str) -> Result<(), Failure> {
+    let candidate = if let Ok(canonical) = fs::canonicalize(secret_file) {
         canonical
-    } else if let Some(parent) = token_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+    } else if let Some(parent) = secret_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        match token_file.file_name() {
+        match secret_file.file_name() {
             Some(name) => canonical_parent.join(name),
             None => canonical_parent,
         }
     } else {
-        fs::canonicalize(".").map_or_else(|_| token_file.to_path_buf(), |cwd| cwd.join(token_file))
+        fs::canonicalize(".").map_or_else(|_| secret_file.to_path_buf(), |cwd| cwd.join(secret_file))
     };
     if candidate.starts_with(static_root) {
-        return Err(
-            "Refusing to place --token-file inside --static-dir; keep the bearer token outside the public web root."
-                .into(),
-        );
+        return Err(format!(
+            "Refusing to place {flag} inside --static-dir; keep credentials outside the public web root."
+        )
+        .into());
     }
     Ok(())
 }
@@ -252,8 +284,10 @@ fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         _ => "Service Unavailable",
     };
@@ -267,8 +301,14 @@ fn write_response(stream: &mut TcpStream, response: &Response, timeout: Duration
     if response.status == 401 {
         head.push_str("WWW-Authenticate: Bearer\r\n");
     }
+    if let Some(fingerprint) = &response.host_fingerprint {
+        head.push_str(&format!("{}: {fingerprint}\r\n", grants::HOST_FINGERPRINT_HEADER));
+    }
     if let Some(origin) = &response.cors_origin {
         head.push_str(&format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"));
+        if response.host_fingerprint.is_some() {
+            head.push_str(&format!("Access-Control-Expose-Headers: {}\r\n", grants::HOST_FINGERPRINT_HEADER));
+        }
         if response.preflight {
             head.push_str(
                 "Access-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\n",
@@ -365,10 +405,30 @@ impl Server {
         None
     }
 
+    fn authorize(&self, bearer: Option<&[u8]>) -> Option<(boxcraft_provider::Permissions, Option<String>)> {
+        let sent = bearer?;
+        if let Some(path) = &self.grants_file {
+            match grants::authenticate(path, sent, &self.permissions, grants::now_unix()) {
+                Ok(Some(granted)) => return Some((granted.permissions, Some(granted.host_fingerprint))),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("web: grants store check failed closed: {error}");
+                    return None;
+                }
+            }
+        }
+        if let Some(token) = &self.token
+            && bool::from(sent.ct_eq(token.as_bytes()))
+        {
+            return Some((self.permissions.clone(), self.host_fingerprint.clone()));
+        }
+        None
+    }
+
     fn exchange(&self, stream: &mut TcpStream, line: &mut String) -> Result<Response, Response> {
         let deadline = Instant::now() + self.timeout;
         let mut buffer = Vec::new();
-        let (head, length, method, path, host, origin, authorized, json_body) = loop {
+        let (head, length, method, path, host, origin, bearer, json_body) = loop {
             let mut headers = [httparse::EMPTY_HEADER; 32];
             let mut request = httparse::Request::new(&mut headers);
             match request.parse(&buffer) {
@@ -399,9 +459,9 @@ impl Server {
                                 .map_err(|_| Response::error(400, "Invalid Origin header", None))
                         })
                         .transpose()?;
-                    let authorized = header(&request, "authorization")?
+                    let bearer = header(&request, "authorization")?
                         .and_then(|value| value.strip_prefix(b"Bearer "))
-                        .is_some_and(|sent| bool::from(sent.ct_eq(self.token.as_bytes())));
+                        .map(|sent| Zeroizing::new(sent.to_vec()));
                     if header(&request, "transfer-encoding")?.is_some() {
                         return Err(Response::error(400, "Send the body with Content-Length", None));
                     }
@@ -418,7 +478,7 @@ impl Server {
                     }
                     let json_body = header(&request, "content-type")?
                         .is_some_and(|value| value.to_ascii_lowercase().starts_with(b"application/json"));
-                    break (head, length, method, path, host, origin, authorized, json_body);
+                    break (head, length, method, path, host, origin, bearer, json_body);
                 }
                 Ok(httparse::Status::Partial) if buffer.len() >= MAX_HEAD => {
                     return Err(Response::error(431, "Request headers are too large", None));
@@ -435,7 +495,17 @@ impl Server {
         }
         let body = &buffer[head..head + length];
         if path == RPC_PATH {
-            return self.handle_rpc(&method, &host, origin.as_deref(), authorized, json_body, body);
+            return self.handle_rpc(
+                &method,
+                &host,
+                origin.as_deref(),
+                bearer.as_deref().map(Vec::as_slice),
+                json_body,
+                body,
+            );
+        }
+        if path == PAIR_PATH {
+            return self.handle_pair(&method, &host, origin.as_deref(), json_body, body);
         }
         if self.static_dir.is_some() {
             return self.handle_static(&method, &path, body);
@@ -443,40 +513,53 @@ impl Server {
         Err(Response::error(404, "No such resource", None))
     }
 
-    fn handle_rpc(
+    fn check_post_cors(
         &self,
         method: &str,
         host: &str,
         origin: Option<&str>,
-        authorized: bool,
-        json_body: bool,
-        body: &[u8],
-    ) -> Result<Response, Response> {
+    ) -> Result<Option<String>, Result<Response, Response>> {
         let cors_origin = match origin {
             Some(raw) => match self.allowed_origin(raw, host) {
                 Some(allowed) => Some(allowed),
                 None => {
-                    return Err(Response::error(
+                    return Err(Err(Response::error(
                         403,
                         "This browser origin is not allowed. Pass --allow-origin or serve the UI with --static-dir.",
                         None,
-                    ));
+                    )));
                 }
             },
             None => None,
         };
         if method == "OPTIONS" {
-            return match cors_origin {
+            return Err(match cors_origin {
                 Some(allowed) => Ok(Response::preflight(allowed)),
                 None => Err(Response::error(403, "Preflight requires an allowed Origin header", None)),
-            };
+            });
         }
         if method != "POST" {
-            return Err(Response::error(405, "Use POST", cors_origin));
+            return Err(Err(Response::error(405, "Use POST", cors_origin)));
         }
-        if !authorized {
+        Ok(cors_origin)
+    }
+
+    fn handle_rpc(
+        &self,
+        method: &str,
+        host: &str,
+        origin: Option<&str>,
+        bearer: Option<&[u8]>,
+        json_body: bool,
+        body: &[u8],
+    ) -> Result<Response, Response> {
+        let cors_origin = match self.check_post_cors(method, host, origin) {
+            Ok(origin) => origin,
+            Err(early) => return early,
+        };
+        let Some((effective_permissions, host_fingerprint)) = self.authorize(bearer) else {
             return Err(Response::error(401, "A valid bearer token is required", cors_origin));
-        }
+        };
         if !json_body {
             return Err(Response::error(415, "Send application/json", cors_origin));
         }
@@ -490,7 +573,7 @@ impl Server {
         let result = boxcraft_provider::execute(
             req.command,
             self.library.clone(),
-            self.permissions,
+            effective_permissions,
             boxcraft_provider::Lifetime::Persistent,
         )
         .map_err(|error| error.to_string());
@@ -502,7 +585,108 @@ impl Server {
         }
         let value = serde_json::to_value(&reply)
             .map_err(|_| Response::error(503, "Failed to encode provider reply", cors_origin.clone()))?;
-        Ok(Response::json(200, &value, cors_origin))
+        Ok(Response::json(200, &value, cors_origin, host_fingerprint))
+    }
+
+    fn record_pair_failure(&self, now: Instant) {
+        let mut recent = self.pair_failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while recent.front().is_some_and(|t| now.saturating_duration_since(*t) >= PAIR_FAILURE_WINDOW) {
+            recent.pop_front();
+        }
+        recent.push_back(now);
+    }
+
+    fn pair_rate_limited(&self, now: Instant) -> bool {
+        let mut recent = self.pair_failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while recent.front().is_some_and(|t| now.saturating_duration_since(*t) >= PAIR_FAILURE_WINDOW) {
+            recent.pop_front();
+        }
+        recent.len() >= MAX_PAIR_FAILURES_PER_WINDOW
+    }
+
+    fn handle_pair(
+        &self,
+        method: &str,
+        host: &str,
+        origin: Option<&str>,
+        json_body: bool,
+        body: &[u8],
+    ) -> Result<Response, Response> {
+        let cors_origin = match self.check_post_cors(method, host, origin) {
+            Ok(origin) => origin,
+            Err(early) => return early,
+        };
+        let Some(grants_file) = &self.grants_file else {
+            return Err(Response::error(
+                403,
+                "One-time pairing requires --grants-file on boxcraft-server web.",
+                cors_origin,
+            ));
+        };
+        let now = Instant::now();
+        if self.pair_rate_limited(now) {
+            return Err(Response::error(
+                429,
+                "Too many failed pairing attempts; wait a minute and try again.",
+                cors_origin,
+            ));
+        }
+        if !json_body {
+            return Err(Response::error(415, "Send application/json", cors_origin));
+        }
+        let req: PairRequest = serde_json::from_slice(body).map_err(|_| {
+            self.record_pair_failure(now);
+            Response::error(400, "Expected a valid BoxCraft pairing request JSON object", cors_origin.clone())
+        })?;
+        if req.version != PROTOCOL_VERSION {
+            self.record_pair_failure(now);
+            return Err(Response::error(400, "Unsupported provider protocol version", cors_origin));
+        }
+        // Serialize redemption so two concurrent requests cannot double-redeem one code.
+        let _one = self.engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match grants::redeem_pair_code(grants_file, &req.code, &req.expected_fingerprint, grants::now_unix()) {
+            Ok(issued) => {
+                let fp = issued.host_fingerprint.clone();
+                let reply = PairReply {
+                    version: PROTOCOL_VERSION,
+                    grant_id: issued.id,
+                    label: issued.label,
+                    token: issued.token,
+                    host_fingerprint: issued.host_fingerprint,
+                    machines: issued.machines,
+                    power: issued.power && self.permissions.power,
+                    preview: issued.preview && self.permissions.preview,
+                    input: issued.input && self.permissions.input,
+                    expires_at: issued.expires_at,
+                };
+                let value = serde_json::to_value(&reply)
+                    .map_err(|_| Response::error(503, "Failed to encode pairing reply", cors_origin.clone()))?;
+                Ok(Response::json(200, &value, cors_origin, Some(fp)))
+            }
+            Err(grants::PairRedeemError::FingerprintMismatch { actual }) => {
+                self.record_pair_failure(now);
+                Ok(Response::json(
+                    409,
+                    &json!({ "error": "Host fingerprint mismatch; verify the fingerprint printed by boxcraft-server pair create." }),
+                    cors_origin,
+                    Some(actual),
+                ))
+            }
+            Err(grants::PairRedeemError::InvalidOrExpired) => {
+                self.record_pair_failure(now);
+                Ok(Response::json(
+                    401,
+                    &json!({ "error": "Pairing code is invalid, expired, or already used." }),
+                    cors_origin,
+                    self.host_fingerprint.clone(),
+                ))
+            }
+            Err(grants::PairRedeemError::LimitReached(message)) => Err(Response::error(503, &message, cors_origin)),
+            Err(grants::PairRedeemError::Store(error)) => {
+                eprintln!("web: pairing store error: {error}");
+                Err(Response::error(503, "Pairing store is unavailable.", cors_origin))
+            }
+        }
     }
 
     fn handle_static(&self, method: &str, path: &str, body: &[u8]) -> Result<Response, Response> {
@@ -534,7 +718,15 @@ impl Server {
         }
         let bytes = fs::read(&canonical).map_err(|_| Response::error(404, "No such resource", None))?;
         let (content_type, cache_control) = content_type_for(&canonical);
-        Ok(Response { status: 200, content_type, cache_control, cors_origin: None, preflight: false, body: bytes })
+        Ok(Response {
+            status: 200,
+            content_type,
+            cache_control,
+            cors_origin: None,
+            host_fingerprint: None,
+            preflight: false,
+            body: bytes,
+        })
     }
 }
 
@@ -585,7 +777,8 @@ mod tests {
         let (server, listener) = prepare(Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             allow_remote_bind: false,
-            token_file,
+            token_file: Some(token_file),
+            grants_file: None,
             library: Some(library),
             allow_power,
             allow_preview,
@@ -615,7 +808,8 @@ mod tests {
         let result = prepare(Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             allow_remote_bind: false,
-            token_file: dir.path().join("token"),
+            token_file: Some(dir.path().join("token")),
+            grants_file: None,
             library: None,
             allow_power: false,
             allow_preview: false,
@@ -945,7 +1139,8 @@ mod tests {
         let bad_origin = prepare(Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             allow_remote_bind: false,
-            token_file: token_path.clone(),
+            token_file: Some(token_path.clone()),
+            grants_file: None,
             library: None,
             allow_power: false,
             allow_preview: false,
@@ -960,7 +1155,8 @@ mod tests {
         let missing_index = prepare(Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             allow_remote_bind: false,
-            token_file: token_path.clone(),
+            token_file: Some(token_path.clone()),
+            grants_file: None,
             library: None,
             allow_power: false,
             allow_preview: false,
@@ -973,7 +1169,8 @@ mod tests {
         let not_a_dir = prepare(Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             allow_remote_bind: false,
-            token_file: token_path,
+            token_file: Some(token_path),
+            grants_file: None,
             library: None,
             allow_power: false,
             allow_preview: false,
@@ -983,7 +1180,7 @@ mod tests {
         });
         assert!(not_a_dir.is_err());
 
-        // Refuses placing --token-file inside --static-dir (both absent and existing token files).
+        // Refuses placing --token-file or --grants-file inside --static-dir before creating either.
         let web_dir = dir.path().join("public_web");
         fs::create_dir(&web_dir).unwrap();
         fs::write(web_dir.join("index.html"), "<!doctype html>").unwrap();
@@ -991,7 +1188,24 @@ mod tests {
         let inside_absent = prepare(Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             allow_remote_bind: false,
-            token_file: token_inside_static.clone(),
+            token_file: Some(token_inside_static.clone()),
+            grants_file: None,
+            library: None,
+            allow_power: false,
+            allow_preview: false,
+            allow_input: false,
+            allow_origins: Vec::new(),
+            static_dir: Some(web_dir.clone()),
+        });
+        assert!(inside_absent.is_err());
+        assert!(!token_inside_static.exists(), "must refuse before creating a token file inside --static-dir");
+
+        let grants_inside_static = web_dir.join("grants.json");
+        let grants_inside = prepare(Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_remote_bind: false,
+            token_file: None,
+            grants_file: Some(grants_inside_static.clone()),
             library: None,
             allow_power: false,
             allow_preview: false,
@@ -999,7 +1213,229 @@ mod tests {
             allow_origins: Vec::new(),
             static_dir: Some(web_dir),
         });
-        assert!(inside_absent.is_err());
-        assert!(!token_inside_static.exists(), "must refuse before creating a token file inside --static-dir");
+        assert!(grants_inside.is_err());
+        assert!(!grants_inside_static.exists(), "must refuse before creating --grants-file inside --static-dir");
+    }
+
+    #[test]
+    fn grants_file_enforces_per_vm_scope_ceiling_fingerprint_and_live_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.json");
+        let mut manager = Manager::open(Some(library.clone())).unwrap();
+        let vm_a = manager.create(Definition { name: "Alpha".into(), ..Default::default() }).unwrap();
+        let vm_b = manager.create(Definition { name: "Beta".into(), ..Default::default() }).unwrap();
+        let grants_path = dir.path().join("grants.json");
+
+        // Server allows power + preview, but NOT input (server ceiling).
+        let (server, listener) = prepare(Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_remote_bind: false,
+            token_file: None,
+            grants_file: Some(grants_path.clone()),
+            library: Some(library),
+            allow_power: true,
+            allow_preview: true,
+            allow_input: false,
+            allow_origins: vec!["https://web.example.com".into()],
+            static_dir: None,
+        })
+        .unwrap();
+        let expected_fp = server.host_fingerprint.clone().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || server.run(listener));
+
+        // Issue a grant AFTER the server is already running (live reload, no restart).
+        let issued = grants::create_grant(
+            &grants_path,
+            grants::CreateSpec {
+                label: "Alpha viewer".into(),
+                machines: vec![vm_a],
+                power: false,
+                preview: true,
+                input: true, // Exceeds server ceiling (allow_input=false) -> must stay false.
+                ttl_seconds: 600,
+            },
+        )
+        .unwrap();
+        assert_eq!(issued.host_fingerprint, expected_fp);
+
+        let call = |token: &str, op: Operation| {
+            let body = serde_json::to_string(&Request::new(op)).unwrap();
+            exchange(
+                port,
+                &format!(
+                    "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://web.example.com\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        // Host reply exposes host fingerprint header & CORS header and reflects intersected grants.
+        let (status, head, resp) = call(&issued.token, Operation::Host {});
+        assert_eq!(status, 200);
+        assert!(head.contains(&format!("{}: {expected_fp}", grants::HOST_FINGERPRINT_HEADER)));
+        assert!(head.contains(&format!("Access-Control-Expose-Headers: {}", grants::HOST_FINGERPRINT_HEADER)));
+        let host = serde_json::from_str::<Reply>(&resp).unwrap().result.unwrap();
+        assert_eq!(host["scoped_machines"], 1);
+        assert_eq!(host["operations"]["power"], false);
+        assert_eq!(host["operations"]["input"], false);
+        assert_eq!(host["operations"]["preview"], host["operations"]["managed_state"]);
+
+        // List returns only vm_a, never leaking vm_b.
+        let (status, _, resp) = call(&issued.token, Operation::List {});
+        assert_eq!(status, 200);
+        let listed = serde_json::from_str::<Reply>(&resp).unwrap().result.unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], json!(vm_a));
+
+        // Status on vm_a succeeds; status on vm_b is denied.
+        let (status, _, resp) = call(&issued.token, Operation::Status { id: vm_a });
+        assert_eq!(status, 200);
+        assert!(serde_json::from_str::<Reply>(&resp).unwrap().result.is_ok());
+
+        let (status, _, resp) = call(&issued.token, Operation::Status { id: vm_b });
+        assert_eq!(status, 200);
+        assert!(serde_json::from_str::<Reply>(&resp).unwrap().result.unwrap_err().contains("not authorized"));
+
+        // Immediate revocation invalidates the token on the next request without server restart.
+        grants::revoke_grant(&grants_path, Some(&issued.id), false).unwrap();
+        let (status, head, _) = call(&issued.token, Operation::Host {});
+        assert_eq!(status, 401);
+        assert!(!head.contains(grants::HOST_FINGERPRINT_HEADER));
+    }
+
+    #[test]
+    fn one_time_pairing_exchanges_code_for_scoped_grant_and_rejects_replay_and_wrong_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.json");
+        let mut manager = Manager::open(Some(library.clone())).unwrap();
+        let vm_a = manager.create(Definition { name: "Paired Alpha".into(), ..Default::default() }).unwrap();
+        let vm_b = manager.create(Definition { name: "Unpaired Beta".into(), ..Default::default() }).unwrap();
+        let grants_path = dir.path().join("grants.json");
+
+        // Pairing is refused when server uses only --token-file.
+        let (token_only_port, _token_dir, _) = start_test_server(false, Vec::new(), false);
+        let dummy_pair = serde_json::to_string(&PairRequest::new(
+            "2345-6789-ABCD-EFGH-JKLM-NPQR".into(),
+            format!("sha256:{}", "ab".repeat(32)),
+        ))
+        .unwrap();
+        let (status, _, _) = exchange(
+            token_only_port,
+            &format!(
+                "POST {PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{token_only_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{dummy_pair}",
+                dummy_pair.len()
+            ),
+        );
+        assert_eq!(status, 403);
+
+        // Start grants-backed server with preview=true, power=false, input=false ceiling.
+        let (server, listener) = prepare(Config {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allow_remote_bind: false,
+            token_file: None,
+            grants_file: Some(grants_path.clone()),
+            library: Some(library),
+            allow_power: false,
+            allow_preview: true,
+            allow_input: false,
+            allow_origins: vec!["https://web.example.com".into()],
+            static_dir: None,
+        })
+        .unwrap();
+        let expected_fp = server.host_fingerprint.clone().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || server.run(listener));
+
+        // Issue a one-time pairing code live while server is running.
+        let issued = grants::create_pair_code(
+            &grants_path,
+            grants::CreatePairSpec {
+                label: "Mac Browser".into(),
+                machines: vec![vm_a],
+                power: true, // Exceeds server ceiling (allow_power=false) -> reply reports power=false.
+                preview: true,
+                input: false,
+                grant_ttl_seconds: 1200,
+                code_ttl_seconds: 300,
+            },
+        )
+        .unwrap();
+        assert_eq!(issued.host_fingerprint, expected_fp);
+
+        let pair_call = |code: &str, fp: &str| {
+            let body = serde_json::to_string(&PairRequest::new(code.to_owned(), fp.to_owned())).unwrap();
+            exchange(
+                port,
+                &format!(
+                    "POST {PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://web.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        // CORS preflight succeeds on PAIR_PATH for allowed origin and rejects foreign origin.
+        let (status, _, _) = exchange(
+            port,
+            &format!("OPTIONS {PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n\r\n"),
+        );
+        assert_eq!(status, 403);
+        let (status, head, _) = exchange(
+            port,
+            &format!(
+                "OPTIONS {PAIR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://web.example.com\r\n\r\n"
+            ),
+        );
+        assert_eq!(status, 204);
+        assert!(head.contains("Access-Control-Allow-Origin: https://web.example.com"));
+
+        // Wrong fingerprint returns 409 Conflict with actual fingerprint header and does NOT consume the code.
+        let wrong_fp = format!("sha256:{}", "00".repeat(32));
+        let (status, head, _) = pair_call(&issued.code, &wrong_fp);
+        assert_eq!(status, 409);
+        assert!(head.contains(&format!("{}: {expected_fp}", grants::HOST_FINGERPRINT_HEADER)));
+
+        // Valid pairing returns 200 with scoped bearer token and host fingerprint header.
+        let (status, head, resp) = pair_call(&issued.code, &expected_fp);
+        assert_eq!(status, 200);
+        assert!(head.contains(&format!("{}: {expected_fp}", grants::HOST_FINGERPRINT_HEADER)));
+        assert!(head.contains("Cache-Control: no-store"));
+        let paired: PairReply = serde_json::from_str(&resp).unwrap();
+        assert_eq!(paired.version, PROTOCOL_VERSION);
+        assert_eq!(paired.host_fingerprint, expected_fp);
+        assert_eq!(paired.machines, vec![vm_a]);
+        assert!(!paired.power && paired.preview && !paired.input);
+
+        // Replaying the same one-time code fails with 401.
+        let (status, _, _) = pair_call(&issued.code, &expected_fp);
+        assert_eq!(status, 401);
+
+        // The paired token works on /api/v1/rpc and stays strictly scoped to vm_a.
+        let list_body = serde_json::to_string(&Request::new(Operation::List {})).unwrap();
+        let (status, _, resp) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{list_body}",
+                paired.token,
+                list_body.len()
+            ),
+        );
+        assert_eq!(status, 200);
+        let listed = serde_json::from_str::<Reply>(&resp).unwrap().result.unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], json!(vm_a));
+        assert_ne!(listed[0]["id"], json!(vm_b));
+
+        // Revoking the paired grant immediately rejects further RPC calls.
+        grants::revoke_grant(&grants_path, Some(&paired.grant_id), false).unwrap();
+        let (status, _, _) = exchange(
+            port,
+            &format!(
+                "POST {RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{list_body}",
+                paired.token,
+                list_body.len()
+            ),
+        );
+        assert_eq!(status, 401);
     }
 }

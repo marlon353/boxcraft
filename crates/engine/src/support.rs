@@ -10,12 +10,14 @@ BoxCraft wrote this file on your computer and sent it nowhere.
 Read it before you share it.
 
 Included
-- installation.json: BoxCraft version, host OS and architecture, the
-  hypervisor probe and its reason, versions of the tools BoxCraft runs,
-  and the GPU passthrough readiness report where the host has one.
+- installation.json: BoxCraft version, host OS, architecture and memory,
+  the hypervisor probe and its reason, versions of the tools BoxCraft
+  runs, and the GPU passthrough and 3D display readiness reports where
+  the host has them.
 - machines/N/machine.json: the definition with its name and guest label
-  as you typed them, and the names and sizes of the files in the machine
-  folder.
+  as you typed them, its disk engine, display render backend status,
+  path-free live CPU/memory/disk/network counters when running, and the
+  names and sizes of the files in the machine folder.
 - machines/N/boxcraft.log: the troubleshooting log, where the host keeps
   one.
 
@@ -33,9 +35,24 @@ Machine names, guest labels, share tags, port forwards and the remote
 display port and address are included as saved. QEMU messages in a log can name host devices.
 ";
 
-// Only the Linux host runs these. Hyper-V and Virtualization.framework come with the OS.
 const TOOLS: &[(&str, &str)] = if cfg!(target_os = "linux") {
-    &[("qemu-system-x86_64", "--version"), ("qemu-img", "--version"), ("xorriso", "-version"), ("openssl", "version")]
+    &[
+        ("qemu-system-x86_64", "--version"),
+        ("qemu-system-aarch64", "--version"),
+        ("qemu-img", "--version"),
+        ("swtpm", "--version"),
+        ("xorriso", "-version"),
+        ("openssl", "version"),
+    ]
+} else if cfg!(target_os = "macos") {
+    &[
+        ("qemu-system-aarch64", "--version"),
+        ("qemu-system-x86_64", "--version"),
+        ("qemu-img", "--version"),
+        ("swtpm", "--version"),
+    ]
+} else if cfg!(target_os = "windows") {
+    &[("qemu-system-x86_64", "--version"), ("qemu-img", "--version")]
 } else {
     &[]
 };
@@ -126,9 +143,33 @@ fn mask_macs(text: &str) -> String {
     out
 }
 
-fn tool_version(program: &str, flag: &str) -> String {
+fn tool_version(program: &str, flag: &str, host_qemu: Option<&boxcraft_host::Qemu>) -> String {
+    if program == boxcraft_model::tools::Tool::native_qemu().name()
+        && let Some(qemu) = host_qemu
+    {
+        return qemu.version.clone();
+    }
     let tool = boxcraft_model::tools::Tool::ALL.into_iter().find(|tool| tool.name() == program);
-    let mut cmd = tool.map_or_else(|| Command::new(program), boxcraft_model::tools::command);
+    let mut cmd = match tool {
+        Some(tool) => match boxcraft_model::tools::find(tool) {
+            Some(found) => Command::new(found.path),
+            None => {
+                #[cfg(target_os = "windows")]
+                if tool == boxcraft_model::tools::Tool::QemuImg
+                    && let Some(qemu) = host_qemu
+                {
+                    Command::new(qemu.path.with_file_name("qemu-img.exe"))
+                } else {
+                    Command::new(tool.name())
+                }
+                #[cfg(not(target_os = "windows"))]
+                Command::new(tool.name())
+            }
+        },
+        None => Command::new(program),
+    };
+    #[cfg(target_os = "windows")]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     match cmd.arg(flag).stdin(std::process::Stdio::null()).output() {
         Ok(out) => String::from_utf8_lossy(&[out.stdout, out.stderr].concat())
             .lines()
@@ -136,6 +177,15 @@ fn tool_version(program: &str, flag: &str) -> String {
             .map_or_else(|| "no version printed".into(), |line| line.trim().chars().take(200).collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => "not found".into(),
         Err(e) => format!("could not run ({:?})", e.kind()),
+    }
+}
+
+/// Read-only display render backend summary for one machine definition.
+fn render_backend(config: &boxcraft_model::Definition) -> Value {
+    match boxcraft_host::renderer(config) {
+        Some(Ok(renderer)) => json!({"mode": config.display.label(), "status": "ready", "renderer": renderer}),
+        Some(Err(reason)) => json!({"mode": config.display.label(), "status": "unavailable", "reason": reason}),
+        None => json!({"mode": config.display.label(), "status": "2d"}),
     }
 }
 
@@ -179,6 +229,36 @@ impl Manager {
         self.support_bundle_for(machine, home.as_deref())
     }
 
+    /// Read live path-free activity counters only when a QEMU guest (disk or live session) is
+    /// actively running and serving its command socket, so collecting a bundle never creates lock
+    /// files or writes troubleshooting log lines for stopped or crashed machines.
+    fn bundle_activity(&self, id: MachineId) -> Option<crate::Activity> {
+        #[cfg(qemu_host)]
+        {
+            self.instance(id).ok()?.peek_activity().ok()
+        }
+        #[cfg(not(qemu_host))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    /// Read path-free, hostname-free guest agent version and capability status only when the QEMU
+    /// guest is already confirmed running, so stopped machines stay untouched and hostnames/IPs are
+    /// never read for support bundles.
+    fn bundle_guest_agent(&self, id: MachineId) -> Option<crate::GuestAgentStatus> {
+        #[cfg(qemu_host)]
+        {
+            self.instance(id).ok()?.peek_guest_agent()
+        }
+        #[cfg(not(qemu_host))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
     fn support_bundle_for(&self, only: Option<MachineId>, home: Option<&str>) -> Result<SupportBundle, String> {
         let machines = match only {
             Some(id) => vec![self.get(id).map_err(|e| e.to_string())?],
@@ -202,12 +282,15 @@ impl Manager {
         hide.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
         let redactor = Redactor(hide);
 
+        let host = Host::probe();
         let gpu = crate::gpu_readiness();
-        let tools: serde_json::Map<_, _> =
-            TOOLS.iter().map(|(program, flag)| ((*program).to_owned(), json!(tool_version(program, flag)))).collect();
+        let tools: serde_json::Map<_, _> = TOOLS
+            .iter()
+            .map(|(program, flag)| ((*program).to_owned(), json!(tool_version(program, flag, host.qemu.as_ref()))))
+            .collect();
         let mut installation = json!({
             "boxcraft": crate::BUILD_VERSION,
-            "host": Host::probe(),
+            "host": host,
             "tools": tools,
             "gpu_readiness": if gpu.supported || gpu.partitioning.is_some() { json!(gpu) } else { json!("not available on this host") },
             "readiness_3d": crate::readiness_3d(false),
@@ -222,9 +305,15 @@ impl Manager {
             for share in definition["shares"].as_array_mut().into_iter().flatten() {
                 share["path"] = json!("<shared folder>");
             }
-            let log = self.launch_log(machine.id);
+            let log = self.launch_log_read_only(machine.id);
+            let activity = self.bundle_activity(machine.id);
+            let guest_agent = activity.as_ref().and_then(|_| self.bundle_guest_agent(machine.id));
             let mut entry = json!({
                 "definition": definition,
+                "disk_engine": self.disk_engine(machine.id).map(boxcraft_io::storage::Engine::label),
+                "render_backend": render_backend(&machine.config),
+                "activity": activity,
+                "guest_agent": guest_agent,
                 "folder": match self.disk_dir(machine.id) {
                     Ok(dir) => folder(&dir),
                     Err(error) => json!(error),
@@ -288,9 +377,35 @@ mod tests {
             fs::write(dir.join("disk.qcow2"), "GUEST-DISK-CONTENT").unwrap();
             fs::write(
                 dir.join("boxcraft.log"),
-                "2026-01-01 00:00:00Z Start failed. nic 52:54:00:a1:b2:c3 /home/alice/a.iso\n",
+                "2026-01-01 00:00:00Z Start failed. nic 52:54:00:a1:b2:c3 /home/alice/a.iso\n2026-01-01 00:00:01Z QEMU started.\n",
             )
             .unwrap();
+            // A stopped runtime.json must not cause bundle collection to append "Guest stopped"
+            // or create command.lock.
+            fs::write(
+                dir.join("runtime.json"),
+                json!({
+                    "dir": dir,
+                    "token": id,
+                    "id": id,
+                    "guided": false,
+                    "optical": false,
+                    "floppy": false,
+                    "network": false,
+                    "clipboard": boxcraft_model::Clipboard::default(),
+                    "live": false,
+                    "disposable": false,
+                    "emulated": false,
+                    "balloon": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+            #[cfg(qemu_host)]
+            assert!(
+                boxcraft_host::managed::Instance::load(&dir, id).is_ok(),
+                "stopped runtime.json fixture must load cleanly so peek_activity is exercised"
+            );
             true
         });
 
@@ -343,5 +458,46 @@ mod tests {
         let whole = manager.support_bundle_for(None, None).unwrap();
         assert!(whole.preview().contains("=== machines/2/machine.json") && whole.preview().contains("Unselected VM"));
         assert!(manager.support_bundle_for(Some(MachineId::new_v4()), None).is_err());
+
+        // Diagnostics include render_backend, disk_engine, activity (null when stopped), and
+        // cross-platform tool versions without mutating the machine folder.
+        let machine_json: Value =
+            serde_json::from_str(&bundle.files().iter().find(|(n, _)| n == "machines/1/machine.json").unwrap().1)
+                .unwrap();
+        assert_eq!(machine_json["render_backend"]["status"], "2d");
+        assert_eq!(machine_json["activity"], Value::Null);
+        assert!(machine_json.get("disk_engine").is_some());
+        if listed {
+            let dir = manager.disk_dir(id).unwrap();
+            assert!(!dir.join("command.lock").exists());
+            assert!(
+                !fs::read_to_string(dir.join("boxcraft.log")).unwrap().contains("Guest stopped"),
+                "bundle collection must not append stop entries"
+            );
+        }
+        let install_json: Value =
+            serde_json::from_str(&bundle.files().iter().find(|(n, _)| n == "installation.json").unwrap().1).unwrap();
+        assert_eq!(install_json["tools"].as_object().unwrap().len(), TOOLS.len());
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        assert!(!TOOLS.is_empty());
+
+        // 3D display configs report either ready + renderer or unavailable + reason.
+        let gl_def = Definition { display: crate::DisplayAdapter::Virgl, ..Definition::default() };
+        let gl_report = render_backend(&gl_def);
+        assert!(matches!(gl_report["status"].as_str(), Some("ready" | "unavailable")), "{gl_report}");
+
+        // Native QEMU tool version reuses the probed Host::qemu entry without spawning again.
+        let fake_qemu = boxcraft_host::Qemu {
+            path: std::path::PathBuf::from("/nonexistent/qemu"),
+            version: "11.2.0 (test)".into(),
+            origin: boxcraft_model::tools::Origin::Bundled,
+            seccomp_sandbox: None,
+            landlock_sandbox: None,
+        };
+        assert_eq!(
+            tool_version(boxcraft_model::tools::Tool::native_qemu().name(), "--version", Some(&fake_qemu)),
+            "11.2.0 (test)"
+        );
+        assert_eq!(tool_version("definitely-missing-boxcraft-tool-xyz", "--version", None), "not found");
     }
 }

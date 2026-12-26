@@ -86,11 +86,55 @@ pub(super) fn choice(ui: &mut Ui, label: &'static str, chosen: bool) -> bool {
 pub(super) fn dialog() -> FileDialog {
     FileDialog::open()
         .title("Add an existing machine or disk")
-        .filter("Machines and disks", &["vbox", "vmx", "img", "raw", "vdi", "vhd", "vmdk"])
+        .filter("Machines and disks", &["boxcraft", "vbox", "vmx", "xml", "img", "raw", "qcow2", "vdi", "vhd", "vmdk"])
+        .filter("BoxCraft portable archive (.boxcraft)", &["boxcraft"])
         .filter("VirtualBox machine (.vbox)", &["vbox"])
         .filter("VMware machine (.vmx)", &["vmx"])
+        .filter("Libvirt / QEMU domain (.xml)", &["xml"])
         .filter("Raw disk (.img, .raw)", &["img", "raw"])
-        .filter("Virtual disk (.vdi, .vhd, .vmdk)", &["vdi", "vhd", "vmdk"])
+        .filter("Virtual disk (.qcow2, .vdi, .vhd, .vmdk)", &["qcow2", "vdi", "vhd", "vmdk"])
+}
+
+fn import_scope_copy(kind: ExistingKind) -> (&'static str, &'static str) {
+    match kind {
+        ExistingKind::Archive => (
+            "Carried over: all disks, the offline snapshot tree and per-snapshot hardware metadata, sanitized portable machine settings, and any included UEFI variables, verified against the archive's SHA-256 manifest.",
+            "Not carried over: network attachment, port forwards, shared folders, clipboard sharing, TPM state, remote display and other host-local settings. The new machine arrives powered off and disconnected from the network.",
+        ),
+        ExistingKind::VirtualBox => (
+            "Carried over: the name, processor count, memory, firmware, a recorded guest OS hint, and the contents of the supported disks beside the settings file. The lowest-numbered disk slot becomes the system disk.",
+            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, boot order, optical and floppy media. The new machine is powered off and disconnected from the network.",
+        ),
+        ExistingKind::Libvirt => (
+            "Carried over: the name, processor count, memory, firmware and the contents of up to four supported local disks referenced by the XML, including paths outside the XML's folder. An explicit disk boot order picks the system disk; otherwise the first listed disk is used.",
+            "Not carried over: network adapters and port rules, shared folders, USB, sound, display and TPM settings, libvirt NVRAM variables, optical and floppy media. The new machine is powered off and disconnected from the network.",
+        ),
+        ExistingKind::Vmware => (
+            "Carried over: the name, processor count, memory, firmware and the contents of the one disk beside the settings file.",
+            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, optical and floppy media, the guest type and further disks. The new machine is powered off and disconnected from the network.",
+        ),
+        ExistingKind::Disk => (
+            "Carried over: the contents of the disk. The new machine gets default processors and memory.",
+            "Not carried over: anything else, because a disk file records no machine settings. The new machine is powered off and disconnected from the network.",
+        ),
+    }
+}
+
+fn offered_architectures(found: &Existing) -> &'static [Architecture] {
+    if found.kind == ExistingKind::Archive {
+        match found.architecture {
+            Some(Architecture::X86) => &[Architecture::X86],
+            Some(Architecture::X86_64) => &[Architecture::X86_64],
+            Some(Architecture::Aarch64) => &[Architecture::Aarch64],
+            _ => &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64],
+        }
+    } else if found.architecture == Some(Architecture::Aarch64) {
+        &[Architecture::Aarch64]
+    } else if matches!(found.kind, ExistingKind::VirtualBox | ExistingKind::Vmware) {
+        &[Architecture::X86, Architecture::X86_64]
+    } else {
+        &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64]
+    }
 }
 
 impl Review {
@@ -157,31 +201,29 @@ impl Review {
                 Text::new(activity::bytes(*bytes)).show(ui);
             });
         }
+        if self.found.kind == ExistingKind::Archive && self.found.firmware == Some(Firmware::Uefi) {
+            ui.horizontal_top(|ui| {
+                caption(ui, "UEFI variables");
+                Text::new(if self.found.uefi_variables_included { "Included" } else { "Fresh on import" }).show(ui);
+            });
+        }
         if !self.found.snapshot_names.is_empty() {
             caption(ui, "Disk snapshots to preserve");
             for name in &self.found.snapshot_names {
                 Text::new(name.clone()).show(ui);
             }
-            Text::new("Snapshot disk contents and branch relationships are kept. Saved RAM and past hardware settings are not imported.").show(ui);
+            Text::new(if self.found.kind == ExistingKind::Archive {
+                "Offline snapshot disk contents, branch relationships and saved snapshot hardware settings are kept."
+            } else {
+                "Snapshot disk contents and branch relationships are kept. Saved RAM and past hardware settings are not imported."
+            })
+            .show(ui);
         }
         ui.add_space(8.);
         section(ui, "What an import does");
-        Text::new(if self.found.kind == ExistingKind::VirtualBox {
-            "Carried over: the name, processor count, memory, firmware, a recorded guest OS hint, and the contents of the supported disks beside the settings file. The lowest-numbered disk slot becomes the system disk."
-        } else if machine {
-            "Carried over: the name, processor count, memory, firmware and the contents of the one disk beside the settings file."
-        } else {
-            "Carried over: the contents of the disk. The new machine gets default processors and memory."
-        })
-        .show(ui);
-        Text::new(if self.found.kind == ExistingKind::VirtualBox {
-            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, boot order, optical and floppy media. The new machine is powered off and disconnected from the network."
-        } else if machine {
-            "Not carried over: network adapters and port rules, shared folders, USB, sound and display settings, optical and floppy media, the guest type and further disks. The new machine is powered off and disconnected from the network."
-        } else {
-            "Not carried over: anything else, because a disk file records no machine settings. The new machine is powered off and disconnected from the network."
-        })
-        .show(ui);
+        let (carried_over, not_carried_over) = import_scope_copy(self.found.kind);
+        Text::new(carried_over).show(ui);
+        Text::new(not_carried_over).show(ui);
         ui.add_space(8.);
         section(ui, "Import a copy");
         if APPLE_MANAGED_HOST {
@@ -191,14 +233,7 @@ impl Review {
         ui.horizontal_wrapped(|ui| {
             // The VirtualBox Arm platform specifies Arm64; older x86 settings still need bitness.
             Text::new("Architecture").show(ui);
-            let offered: &[Architecture] = if self.found.architecture == Some(Architecture::Aarch64) {
-                &[Architecture::Aarch64]
-            } else if machine {
-                &[Architecture::X86, Architecture::X86_64]
-            } else {
-                &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64]
-            };
-            for &architecture in offered {
+            for &architecture in offered_architectures(&self.found) {
                 if choice(ui, architecture.label(), self.form.architecture == Some(architecture)) {
                     self.form.architecture = Some(architecture);
                     // The Arm board starts with UEFI only.
@@ -229,7 +264,12 @@ impl Review {
         if let (Some(architecture), Some(firmware)) = (self.form.architecture, self.form.firmware) {
             ui.add_space(6.);
             section(ui, "Also not carried over");
-            for line in boxcraft_engine::import_notes(architecture, firmware, false) {
+            for line in boxcraft_engine::import_notes_with_vars(
+                architecture,
+                firmware,
+                self.found.uefi_variables_included,
+                self.found.tpm_excluded,
+            ) {
                 Text::new(line).show(ui);
             }
             ui.add_space(6.);
@@ -241,7 +281,9 @@ impl Review {
                 .show(ui);
         }
         Checkbox::new(Bind::bound(&mut self.form.trusted))
-            .label(if machine {
+            .label(if self.found.kind == ExistingKind::Archive {
+                "I reviewed this archive summary and trust its source"
+            } else if machine {
                 "The source machine is shut down, and I trust its settings and disk"
             } else {
                 "No machine has this disk open, and I trust its source"
@@ -366,6 +408,8 @@ mod tests {
             data_disk_bytes: Vec::new(),
             snapshot_names: Vec::new(),
             fresh_snapshot_firmware_required: false,
+            uefi_variables_included: false,
+            tpm_excluded: false,
             architecture: None,
             guest: None,
             firmware,
@@ -503,5 +547,51 @@ mod tests {
         review.form.architecture = Some(Architecture::X86);
         review.host_refusal();
         assert_eq!(review.host.as_ref().map(|(asked, _)| asked.0), Some(Architecture::X86));
+    }
+
+    #[test]
+    fn libvirt_review_describes_referenced_disks_and_offers_arm64_when_architecture_is_omitted() {
+        let (carried, omitted) = import_scope_copy(ExistingKind::Libvirt);
+        assert!(carried.contains("up to four") && carried.contains("outside the XML"));
+        assert!(!omitted.contains("further disks"));
+        let (_, vmware_omitted) = import_scope_copy(ExistingKind::Vmware);
+        assert!(vmware_omitted.contains("further disks"));
+        let libvirt = found(ExistingKind::Libvirt, Some(Firmware::Uefi));
+        assert_eq!(offered_architectures(&libvirt), &[Architecture::X86, Architecture::X86_64, Architecture::Aarch64]);
+        let vbox = found(ExistingKind::VirtualBox, Some(Firmware::Bios));
+        assert_eq!(offered_architectures(&vbox), &[Architecture::X86, Architecture::X86_64]);
+
+        let mut archive = found(ExistingKind::Archive, Some(Firmware::Uefi));
+        archive.architecture = Some(Architecture::X86_64);
+        archive.uefi_variables_included = true;
+        archive.tpm_excluded = true;
+        archive.snapshot_names.push("Baseline".into());
+        assert_eq!(offered_architectures(&archive), &[Architecture::X86_64]);
+        let (arch_carried, arch_omitted) = import_scope_copy(ExistingKind::Archive);
+        assert!(arch_carried.contains("SHA-256") && arch_omitted.contains("TPM"));
+        let mut form = Form::new(&archive);
+        assert!(form.request(true).is_none());
+        form.trusted = true;
+        let req = form.request(true).unwrap();
+        assert_eq!((req.architecture, req.firmware), (Architecture::X86_64, Firmware::Uefi));
+
+        // Render the portable archive review page through craft_ui::testing::Fixture.
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lab.json");
+        let review = std::rc::Rc::new(std::cell::RefCell::new(Review::new("Lab.boxcraft".into(), archive)));
+        let r_ref = std::rc::Rc::clone(&review);
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let _ = r_ref.borrow_mut().show(ui, &lib, true);
+        });
+        fixture.room(egui::vec2(960., 760.)).settle();
+        let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("BoxCraft portable archive")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("UEFI variables")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Included")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Baseline")), "{texts:?}");
+        assert!(
+            fixture.by_label("I reviewed this archive summary and trust its source").is_some(),
+            "archive trust checkbox must be present"
+        );
     }
 }

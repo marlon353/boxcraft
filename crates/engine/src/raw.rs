@@ -45,15 +45,21 @@ pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
         Invalid::Notes => "config.notes",
         Invalid::Cpus => "config.cpus",
         Invalid::Topology => "config.processor.sockets",
+        Invalid::CpuAffinity => "config.cpu_affinity",
         Invalid::Memory => "config.memory_mib",
         Invalid::Disk => "config.disk_gib",
         Invalid::AutoSnapshots => "config.auto_snapshots",
         Invalid::NetworkDelay => "config.network_delay_ms",
         Invalid::Bridge => "config.bridge",
+        Invalid::VirtualNetwork(_) => "config.virtual_network",
         Invalid::SecureBoot => "config.secure_boot",
+        Invalid::WatchdogArchitecture | Invalid::WatchdogReset => "config.watchdog",
+        Invalid::Microphone => "config.microphone",
+        Invalid::IdlePauseMinutes => "config.idle_pause_minutes",
         Invalid::Monitors(_) => "config.monitors",
         Invalid::Display(_) => "config.display",
         Invalid::RenderNode => "config.render_node",
+        Invalid::Vram(_) => "config.vram_mib",
         Invalid::Firmware(_) => "config.firmware",
         Invalid::RemotePort => "config.remote_display",
         Invalid::DiskProfile => "config.disk_gib",
@@ -253,6 +259,9 @@ impl Manager {
         }
         let lease = self.lease(id)?;
         let machine = self.get(id).map_err(|e| e.to_string())?;
+        let virtual_network = (machine.config.network == crate::Network::Named)
+            .then(|| self.network(&machine.config.virtual_network))
+            .flatten();
         boxcraft_host::managed::preview(&boxcraft_host::managed::Boot {
             id,
             config: &machine.config,
@@ -270,6 +279,7 @@ impl Manager {
             disc_prompt: false,
             floppy: None,
             setup: None,
+            virtual_network,
         })
     }
 
@@ -448,5 +458,16 @@ mod tests {
         manager.allocate_disk_on(apple, EngineChoice::Native).unwrap();
         let error = manager.qemu_preview(apple).unwrap_err();
         assert!(error.contains("Apple Virtualization") && !error.contains("Linux"), "{error}");
+    }
+
+    #[test]
+    fn raw_config_maps_invalid_idle_pause_minutes_to_its_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&manager.raw_config(id).unwrap()).unwrap();
+        raw["config"]["idle_pause_minutes"] = 0.into();
+        let refusal = manager.check_raw_config(id, &raw.to_string()).unwrap_err();
+        assert_eq!(refusal.setting.as_deref(), Some("config.idle_pause_minutes"));
     }
 }

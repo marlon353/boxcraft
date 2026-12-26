@@ -142,13 +142,34 @@ impl Here {
 }
 
 /// What a QEMU guest of this machine does with the setting `key`, asked of the code that builds QEMU's arguments.
+fn nested_here(nested_supported: bool, requested: Option<bool>) -> Here {
+    if nested_supported {
+        Here::Used
+    } else if requested == Some(true) {
+        Here::Refused
+    } else {
+        Here::Unused
+    }
+}
+
 #[cfg(qemu_host)]
 fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
     use boxcraft_host::managed::{DiskBus, LinuxOnly, network_card, processor_read};
     let c = &machine.config;
     let given = |board: &'static str, saved: &str| if board == saved { Here::Used } else { Here::Instead(board) };
     match key {
-        "config.boot_menu" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
+        "config.watchdog" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
+            return if c.watchdog { Here::Refused } else { Here::Unused };
+        }
+        "config.boot_menu" | "config.boot_order"
+            if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 =>
+        {
+            return Here::Unused;
+        }
+        "config.vram_mib"
+            if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64
+                && boxcraft_host::arm_display(c) == "ramfb" =>
+        {
             return Here::Unused;
         }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
@@ -164,6 +185,8 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
             };
         }
         _ if linux => return Here::Used,
+        "config.display" if c.display.is_3d() => return Here::Refused,
+        "config.network" if c.network == boxcraft_model::Network::Bridged => return Here::Refused,
         _ => {}
     }
     let holds = |feature: &&LinuxOnly| {
@@ -179,10 +202,12 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         };
     }
     let (model, nested, sockets) = processor_read(c);
+    if key == "config.processor.nested" {
+        return nested_here(nested, c.processor.nested);
+    }
     let unused = match key {
         "config.processor.model" => !model,
-        "config.processor.nested" => !nested,
-        "config.processor.sockets" => !sockets,
+        "config.processor.sockets" | "config.processor.threads" => !sockets,
         // The desktop starts marked machines on Linux only.
         "config.autostart" => true,
         "data_disks" => machine.data_disks.is_empty(),
@@ -215,8 +240,14 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if key.starts_with("config.clipboard") && runner == Runner::Native && !cfg!(target_os = "macos") {
         return Here::Unused;
     }
-    if matches!(key, "config.guest_reset" | "config.boot_menu") && runner == Runner::Native {
+    if key == "config.watchdog" && runner == Runner::Native {
+        return if machine.config.watchdog { Here::Refused } else { Here::Unused };
+    }
+    if matches!(key, "config.guest_reset" | "config.boot_menu" | "config.boot_order") && runner == Runner::Native {
         return Here::Unused;
+    }
+    if key == "config.virtual_network" && runner == Runner::Native {
+        return if machine.config.network == boxcraft_model::Network::Named { Here::Refused } else { Here::Unused };
     }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
 }
@@ -289,10 +320,13 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
     };
     let emulated_x86 =
         runner == Runner::Qemu && crate::emulates(c) && c.architecture.resolved() == crate::Architecture::X86_64;
-    let sockets = match c.cpus.checked_div(c.processor.sockets) {
+    let per_socket = c.processor.sockets.checked_mul(c.processor.threads);
+    let sockets = match per_socket.and_then(|per| c.cpus.checked_div(per)) {
         Some(cores) if c.processor.sockets > 1 => format!("{}, with {cores} cores each", c.processor.sockets),
         _ => c.processor.sockets.to_string(),
     };
+    let cpu_affinity =
+        if c.cpu_affinity.is_empty() { "Automatic".into() } else { crate::format_cpu_affinity(&c.cpu_affinity) };
     vec![
         row(
             "config.name",
@@ -371,6 +405,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             true,
         ),
         row(
+            "config.watchdog",
+            "Guest watchdog",
+            on(c.watchdog),
+            "Restarts an x86 QEMU disk guest if its armed watchdog stops receiving a heartbeat. Needs a driver and service inside the guest. Off by default. No watchdog during an installer boot or a live ISO session.",
+            Devices,
+            false,
+        ),
+        row(
             "config.gpu_partition",
             "GPU partition",
             on(c.gpu_partition),
@@ -403,12 +445,40 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             false,
         ),
         row(
+            "config.boot_order",
+            "Boot order",
+            c.boot_order.label().into(),
+            "Optical first tries the attached ISO before the system disk on ordinary x86 QEMU starts. Without an ISO, the disk starts as usual. Installer and floppy starts do not change.",
+            General,
+            false,
+        ),
+        row(
             "config.keep_running_on_close",
             "Keep running on close",
             on(c.keep_running_on_close),
             "Leaves the guest running when the BoxCraft window closes, without asking.",
             General,
             true,
+        ),
+        row(
+            "config.host_sleep",
+            "When host sleeps",
+            c.host_sleep.label().into(),
+            "Pause pauses this running guest when `boxcraft-cli host-sleep prepare` runs and resumes it on `host-sleep resume`. Never forces power off.",
+            General,
+            true,
+        ),
+        row(
+            "config.idle_pause_minutes",
+            "Pause when idle",
+            match c.idle_pause_minutes {
+                None => "Off".into(),
+                Some(1) => "1 minute".into(),
+                Some(m) => format!("{m} minutes"),
+            },
+            "Pauses a running persistent guest in the desktop after this much console inactivity and wakes it automatically on use. Off by default and never forces power off.",
+            General,
+            false,
         ),
         row(
             "config.clock",
@@ -453,6 +523,30 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Sockets",
             sockets,
             "How many processors the virtual CPUs are split across evenly.",
+            System,
+            true,
+        ),
+        row(
+            "config.processor.threads",
+            "Threads per core",
+            c.processor.threads.to_string(),
+            "Hardware threads per virtual core (1 or 2). Sockets times threads must divide virtual CPUs evenly.",
+            System,
+            true,
+        ),
+        row(
+            "config.cpu_priority",
+            "CPU scheduling priority",
+            c.cpu_priority.label().into(),
+            "Unprivileged host scheduling priority for QEMU on Linux and macOS (Normal, Low, or Idle).",
+            System,
+            true,
+        ),
+        row(
+            "config.cpu_affinity",
+            "Host CPU affinity",
+            cpu_affinity,
+            "Host logical CPUs to pin QEMU and its vCPU threads to on Linux, or Automatic to let the kernel place them.",
             System,
             true,
         ),
@@ -546,7 +640,7 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "config.sound",
             "Sound",
             on(c.sound),
-            "Plays the guest's sound on this computer. No host microphone is connected.",
+            "Plays the guest's sound on this computer. Microphone input stays off unless separately enabled below.",
             Sound,
             true,
         ),
@@ -555,6 +649,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Sound model",
             c.sound_model.label().into(),
             "Default keeps the engine's usual sound card. AC97 is an optional legacy card for x86 or x86-64 QEMU disk guests. Used only while Sound is on.",
+            Sound,
+            true,
+        ),
+        row(
+            "config.microphone",
+            "Microphone",
+            if c.microphone { "Shared with guest".into() } else { "Off".into() },
+            "Opt-in host microphone input for a QEMU disk guest (requires Sound). Off by default; turn off and restart the guest to revoke.",
             Sound,
             true,
         ),
@@ -571,6 +673,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Render node",
             c.render_node.clone().unwrap_or_else(|| "Automatic".into()),
             "The GPU of this computer a VirtIO 3D display draws with. Automatic uses the boot GPU's.",
+            Display,
+            true,
+        ),
+        row(
+            "config.vram_mib",
+            "Video memory (VRAM)",
+            c.vram_mib.map_or_else(|| "Automatic".into(), memory),
+            "Per-VM video memory or VirtIO GPU host-memory budget in MiB. Standard VGA takes 16–256 MiB; VirtIO takes 16–4096 MiB.",
             Display,
             true,
         ),
@@ -615,6 +725,9 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
                 Mode::Bridged => {
                     "The guest joins the local network directly, through the host bridge, tap device or External virtual switch named in Bridge."
                 }
+                Mode::Named => {
+                    "The guest attaches to the library-defined virtual network named in Virtual network, using its mode, subnet, DHCP and isolation rules."
+                }
             },
             Network,
             false,
@@ -624,6 +737,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Bridge",
             if c.bridge.is_empty() { "None chosen".into() } else { c.bridge.clone() },
             "What a Bridged guest joins: a host bridge or tap device on Linux, an External virtual switch on Windows.",
+            Network,
+            false,
+        ),
+        row(
+            "config.virtual_network",
+            "Virtual network",
+            if c.virtual_network.is_empty() { "None chosen".into() } else { c.virtual_network.clone() },
+            "The named virtual network from this library that the machine attaches to when Network is set to Named network.",
             Network,
             false,
         ),
@@ -750,13 +871,16 @@ mod tests {
     fn every_saved_setting_is_described_and_a_change_to_it_shows() {
         // Every optional member set away from its default, so each one is written out.
         let full = machine(json!({
-            "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
+            "display": "virtio", "render_node": "/dev/dri/renderD129", "vram_mib": 512, "monitors": 2, "cpus": 4, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
             "firmware": "uefi", "architecture": "x86_64", "secure_boot": "capable", "auto_snapshots": 3,
-            "processor": {"sockets": 2, "nested": true, "model": "baseline"}, "sound": true, "sound_model": "ac97", "balloon": true,
+            "processor": {"sockets": 2, "threads": 2, "nested": true, "model": "baseline"}, "cpu_priority": "low", "cpu_affinity": [0, 1], "sound": true, "sound_model": "ac97", "balloon": true,
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
             "notes": "n", "group": "g", "favorite": true, "autostart": true, "clock": "local",
-            "keep_running_on_close": true, "network_card": "pcnet", "guest_agent": false, "network": "nat",
+            "keep_running_on_close": true, "host_sleep": "pause", "idle_pause_minutes": 15, "network_card": "pcnet", "guest_agent": false, "network": "nat",
         }));
+        let one_min = machine(json!({"idle_pause_minutes": 1}));
+        let one_row = describe(&one_min).into_iter().find(|r| r.key == "config.idle_pause_minutes").unwrap();
+        assert_eq!(one_row.value, "1 minute");
         let plain = machine(json!({}));
         let (full_rows, plain_rows) = (describe(&full), describe(&plain));
         let mut paths = Vec::new();
@@ -818,7 +942,9 @@ mod tests {
         let native_mac_sound =
             if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Here::Used } else { Here::Unused };
         assert_eq!(here(&mac_guest, Runner::Native, "config.sound"), native_mac_sound);
+        assert_eq!(here(&mac_guest, Runner::Native, "config.microphone"), Here::Unused);
         assert_eq!(here(&arm, Runner::Native, "config.sound"), Here::Unused);
+        assert_eq!(here(&arm, Runner::Native, "config.microphone"), Here::Unused);
         for key in ["config.guest_agent", "config.disk_controller", "config.network_card", "config.balloon"] {
             assert_eq!(here(&arm, Runner::Native, key), Here::Unused, "{key}");
         }
@@ -829,19 +955,42 @@ mod tests {
         // What only Linux gives a QEMU guest so far: unused while off, and in the way of a start while on.
         let balloon = machine(json!({"architecture": "x86_64", "balloon": true}));
         assert_eq!(here(&balloon, Runner::Linux, "config.balloon"), Here::Used);
-        let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": false}, "sound": true}));
+        let shared =
+            machine(json!({"clipboard": {"to_guest": true, "to_host": false}, "sound": true, "microphone": true}));
         let sound_on_qemu =
             if cfg!(any(target_os = "linux", target_os = "macos")) { Here::Used } else { Here::Refused };
         assert_eq!(here(&shared, Runner::Qemu, "config.sound"), sound_on_qemu);
+        assert_eq!(here(&shared, Runner::Qemu, "config.microphone"), sound_on_qemu);
         if cfg!(not(target_os = "linux")) {
             assert_eq!(here(&balloon, Runner::Qemu, "config.balloon"), Here::Refused);
             assert_eq!(here(&pc, Runner::Qemu, "config.balloon"), Here::Unused);
             // The clipboard members belong to the one feature, which a Mac's QEMU also gives.
             let clipboard = if cfg!(target_os = "macos") { Here::Used } else { Here::Refused };
             assert_eq!(here(&shared, Runner::Qemu, "config.clipboard.to_host"), clipboard);
-            // NAT is read. Only the Internal network is missing.
+            // NAT is read. Internal and Bridged are refused on non-Linux QEMU hosts.
             assert_eq!(here(&pc, Runner::Qemu, "config.network"), Here::Used);
             assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
+            assert_eq!(
+                here(&machine(json!({"network": "bridged", "bridge": "en0"})), Runner::Qemu, "config.network"),
+                Here::Refused
+            );
+        }
+        // On non-Linux QEMU runners, 3D display adapters, Bridged networking, and exposed nested virtualization
+        // are refused at start and must be reported as refused regardless of the test host OS.
+        #[cfg(qemu_host)]
+        {
+            assert_eq!(qemu_reads(&machine(json!({"display": "virgl"})), false, "config.display"), Here::Refused);
+            assert_eq!(qemu_reads(&machine(json!({"display": "venus"})), false, "config.display"), Here::Refused);
+            assert_eq!(qemu_reads(&machine(json!({"display": "virtio"})), false, "config.display"), Here::Used);
+            assert_eq!(
+                qemu_reads(&machine(json!({"network": "bridged", "bridge": "en0"})), false, "config.network"),
+                Here::Refused
+            );
+            assert_eq!(nested_here(false, Some(true)), Here::Refused);
+            assert_eq!(nested_here(false, Some(false)), Here::Unused);
+            assert_eq!(nested_here(false, None), Here::Unused);
+            assert_eq!(nested_here(true, Some(true)), Here::Used);
+            assert_eq!(nested_here(true, None), Here::Used);
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
     }
@@ -896,5 +1045,35 @@ mod tests {
         // `config.disk_gib` is not a member of `disk`, and `config` alone names no single setting.
         assert_eq!(label("config.disk_gib"), Some("Disk capacity"));
         assert_eq!(label("config"), None);
+    }
+
+    #[cfg(qemu_host)]
+    #[test]
+    fn arm_ramfb_reports_vram_budget_as_unused_while_virtio_uses_it() {
+        let arm_vga = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "display": "vga",
+            "vram_mib": 64
+        }));
+        let arm_win = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "guest": "Windows 11",
+            "vram_mib": 64
+        }));
+        let arm_virtio = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "display": "virtio",
+            "vram_mib": 256
+        }));
+        let find = |m: &Machine, runner: Runner| {
+            describe_for(m, runner).into_iter().find(|row| row.key == "config.vram_mib").unwrap().here
+        };
+        assert_eq!(find(&arm_vga, Runner::Linux), Here::Unused);
+        assert_eq!(find(&arm_win, Runner::Qemu), Here::Unused);
+        assert_eq!(find(&arm_virtio, Runner::Linux), Here::Used);
+        assert_eq!(find(&arm_virtio, Runner::Qemu), Here::Used);
     }
 }

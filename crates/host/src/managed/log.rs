@@ -90,6 +90,11 @@ pub(super) fn note_stop(dir: &Path, run: &Instance) {
     }
 }
 
+/// Read existing launch logs without recording or rotating stop entries.
+pub fn read_only(dir: &Path) -> Result<String, String> {
+    text(dir).map_err(|e| e.to_string())
+}
+
 /// The last launches, oldest first. At most two files of 64 KiB.
 pub fn read(dir: &Path, id: boxcraft_model::MachineId) -> Result<String, String> {
     if let Ok(run) = Instance::load(dir, id) {
@@ -134,6 +139,7 @@ fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
     };
     serde_json::to_writer(File::create(dir.join("runtime.json")).unwrap(), &run).unwrap();
     record(dir, &[], "QEMU started.");
+    assert!(!read_only(dir).unwrap().contains("Guest stopped"), "read_only must not append stop entries");
     assert!(read(dir, id).unwrap().ends_with("Guest stopped. QEMU exited normally before this entry.\n"));
     assert_eq!(read(dir, id).unwrap().matches("Guest stopped").count(), 1);
 

@@ -84,6 +84,7 @@ fn start_maximized(spec: &AppSpec) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    boxcraft_engine::init_sandbox_trampoline();
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Plain `--version` / `-V` are answered before profile preparation, updates, or any window.
     if build_flavor::version_query(&argv) {

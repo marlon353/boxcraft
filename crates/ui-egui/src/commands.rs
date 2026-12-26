@@ -27,6 +27,10 @@ pub(super) struct Options {
     /// This session may copy guest clipboard text, and whether the guest has offered any.
     pub copy: bool,
     pub copied: bool,
+    /// This session can copy a file from the guest through the QEMU guest agent.
+    pub fetch_file: bool,
+    /// A guest file or directory transfer is currently running.
+    pub transfer_busy: bool,
     /// This console can type host clipboard text into the guest as key presses.
     pub type_text: bool,
     /// Whether the console holds the pointer and sends movement, and whether that is a choice. Only a

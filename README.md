@@ -171,10 +171,12 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
   snapshots or clones. Removing a machine can keep its disk folder, which can be restored as a
   machine later. See
   [storage and networking](docs/STORAGE.md).
-- **Networking.** A machine starts disconnected. On Linux a disk guest can use NAT with TCP and
+- **Networking.** New machines default to NAT. Choose **Disconnected** in the machine settings
+  or pass `--network disconnected` when creating one to keep its disk boots offline.
+  On Linux a disk guest can use NAT with TCP and
   UDP port forwards on the host's loopback address, Host-only, or an Internal segment shared with
   the library's other Internal guests. On Windows NAT uses Hyper-V's Default Switch, without port
-  forwarding. On Apple silicon NAT is optional, and a QEMU disk guest also gets loopback port
+  forwarding. On Apple silicon a QEMU disk guest also gets loopback port
   forwards and Host-only isolation as on Linux. Bridged puts a guest on the LAN through a bridge or tap device the host
   already has on Linux, or an External Hyper-V switch on Windows; BoxCraft never creates one. A
   Mac refuses it, as Apple reserves bridging for apps it grants an entitlement. On

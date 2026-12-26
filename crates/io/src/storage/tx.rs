@@ -10,8 +10,8 @@
 //! the single atomic commit point:
 //!
 //! - While `tx-system.qcow2` still exists alongside `snapshot-tx.json`, no published disk has been
-//!   replaced. Recovery removes `snapshot-tx.json` first (so an interrupted rollback can never be
-//!   mistaken for a commit), reverts the pending tree state and removes all `tx-*` staging files.
+//!   replaced. Recovery reverts the pending tree state while the journal can still be replayed. It
+//!   then removes `snapshot-tx.json` before cleaning `tx-*` so rollback cannot look like a commit.
 //! - Once `tx-system.qcow2` is gone alongside `snapshot-tx.json`, the system disk was committed.
 //!   Recovery idempotently renames any remaining `tx-*` files into place, deletes retired metadata
 //!   and variable files, updates `snapshots.json`, records any pending restored hardware settings,
@@ -31,9 +31,19 @@ pub(super) const SNAPSHOT_META: &str = "snapshot-meta";
 pub(super) const SNAPSHOT_TX: &str = "snapshot-tx.json";
 pub(super) const RESTORED_META: &str = "restored-meta.json";
 pub(super) const TX_SYSTEM: &str = "tx-system.qcow2";
+pub(super) const TX_STAGE_SYSTEM: &str = "tx-stage-system.qcow2";
 pub(super) const TX_VARS: &str = "tx-vars.fd";
 pub(super) const TX_SAVE_VARS: &str = "tx-save-vars.fd";
 pub(super) const TX_SAVE_META: &str = "tx-save-meta.json";
+pub(super) const TX_SAVE_META_TMP: &str = "tx-save-meta.tmp";
+pub(super) const TX_RESTORED_META_TMP: &str = "tx-restored-meta.tmp";
+pub(super) const TX_JOURNAL_TMP: &str = "tx-journal.tmp";
+pub(super) const TX_COPY_TMP: &str = "tx-copy.tmp";
+pub(super) const TX_VARS_STAGE: &str = "tx-vars-stage.fd";
+pub(super) const TX_VARS_ASIDE: &str = "tx-vars-aside.fd";
+pub(super) const TX_SPEC: &str = "tx-spec.json.tmp";
+pub(super) const TX_ENCRYPT: &str = "tx-encrypt.qcow2";
+pub(super) const TX_ALLOC_DATA: &str = "tx-alloc-data.qcow2";
 
 const MAX_META_BYTES: u64 = 64 * 1024;
 const MAX_JOURNAL_BYTES: u64 = 256 * 1024;
@@ -141,6 +151,10 @@ pub(super) fn tx_data_name(id: MachineId) -> String {
     format!("tx-data-{id}.qcow2")
 }
 
+pub(super) fn tx_stage_data_name(id: MachineId) -> String {
+    format!("tx-stage-data-{id}.qcow2")
+}
+
 pub(super) fn data_rel_name(id: MachineId) -> String {
     format!("data-{id}.qcow2")
 }
@@ -236,7 +250,24 @@ fn valid_deletion(rel: &str) -> bool {
 }
 
 fn is_staging_entry(name: &str) -> bool {
-    matches!(name, TX_SYSTEM | TX_VARS | TX_SAVE_VARS | TX_SAVE_META) || is_uuid_file(name, "tx-data-", ".qcow2")
+    matches!(
+        name,
+        TX_SYSTEM
+            | TX_STAGE_SYSTEM
+            | TX_VARS
+            | TX_SAVE_VARS
+            | TX_SAVE_META
+            | TX_SAVE_META_TMP
+            | TX_RESTORED_META_TMP
+            | TX_JOURNAL_TMP
+            | TX_COPY_TMP
+            | TX_VARS_STAGE
+            | TX_VARS_ASIDE
+            | TX_SPEC
+            | TX_ENCRYPT
+            | TX_ALLOC_DATA
+    ) || is_uuid_file(name, "tx-data-", ".qcow2")
+        || is_uuid_file(name, "tx-stage-data-", ".qcow2")
 }
 
 fn clean_stray_staging(dir: &Path) -> Result<(), Error> {
@@ -245,7 +276,7 @@ fn clean_stray_staging(dir: &Path) -> Result<(), Error> {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if is_staging_entry(name) {
+        if is_staging_entry(name) || super::folder::is_snapshots_craft_tmp(name) {
             let path = entry.path();
             drop(private_file(&path)?);
             fs::remove_file(&path)?;
@@ -322,10 +353,11 @@ pub(super) fn stage_meta_file(dir: &Path, meta: &SnapshotMeta) -> Result<(), Err
     if lstat_exists(&dst)? {
         drop(private_file(&dst)?);
     }
-    let mut stage = tempfile::Builder::new().prefix("meta-").tempfile_in(dir)?;
-    stage.write_all(&serde_json::to_vec_pretty(meta)?)?;
-    stage.as_file().sync_all()?;
-    os::replace(stage.into_temp_path(), &dst)?;
+    let (stage, mut file) = os::StagedFile::create(dir, TX_SAVE_META_TMP)?;
+    file.write_all(&serde_json::to_vec_pretty(meta)?)?;
+    file.sync_all()?;
+    drop(file);
+    stage.replace(&dst)?;
     Ok(())
 }
 
@@ -334,10 +366,11 @@ fn write_restored_meta(dir: &Path, restored: &RestoredMeta) -> Result<(), Error>
     if lstat_exists(&dst)? {
         drop(private_file(&dst)?);
     }
-    let mut stage = tempfile::Builder::new().prefix("restored-").tempfile_in(dir)?;
-    stage.write_all(&serde_json::to_vec_pretty(restored)?)?;
-    stage.as_file().sync_all()?;
-    os::replace(stage.into_temp_path(), &dst)?;
+    let (stage, mut file) = os::StagedFile::create(dir, TX_RESTORED_META_TMP)?;
+    file.write_all(&serde_json::to_vec_pretty(restored)?)?;
+    file.sync_all()?;
+    drop(file);
+    stage.replace(&dst)?;
     Ok(())
 }
 
@@ -350,6 +383,48 @@ pub(super) fn read_restored_meta(dir: &Path) -> Result<Option<RestoredMeta>, Err
     };
     let bytes = read_bounded(file, MAX_META_BYTES, "Oversized restored snapshot metadata")?;
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+/// Verify a pending `restored-meta.json` during `kept-disks --restore` before the machine is back
+/// in the library. `restore_kept_disk` intentionally sets `network` to `Disconnected` for safety,
+/// so that field may differ when `current.network == Network::Disconnected`.
+pub(super) fn check_restored_hardware_for_restore(dir: &Path, current: &Definition) -> Result<(), Error> {
+    let Some(restored) = read_restored_meta(dir)? else {
+        return Ok(());
+    };
+    let mut actual = SnapshotHardware::from_definition(current);
+    if current.network == boxcraft_model::Network::Disconnected {
+        actual.network = restored.hardware.network;
+    }
+    if actual != restored.hardware {
+        return Err(Error::Disk(format!(
+            "A restore of snapshot “{0}” finished on disk before the machine's settings were updated. Restore “{0}” again to finish.",
+            restored.snapshot
+        )));
+    }
+    Ok(())
+}
+
+/// Remove `restored-meta.json` once `kept-disks --restore` has persisted the machine in the library.
+pub(super) fn finish_restored_hardware_for_restore(
+    library_path: &Path,
+    dir: &Path,
+    id: MachineId,
+    current: &Definition,
+) -> Result<(), Error> {
+    if read_restored_meta(dir)?.is_none() {
+        return Ok(());
+    }
+    check_restored_hardware_for_restore(dir, current)?;
+    let persisted = crate::load(library_path)?;
+    if !persisted.machines.iter().any(|m| m.id == id) {
+        return Err(Error::Conflict);
+    }
+    let path = dir.join(RESTORED_META);
+    drop(private_file(&path)?);
+    fs::remove_file(&path)?;
+    os::sync_dir(dir)?;
+    Ok(())
 }
 
 /// Ensure no unapplied hardware settings remain from a restore whose disks already committed.
@@ -400,11 +475,11 @@ pub(super) fn recover(dir: &Path) -> Result<(), Error> {
 
     if lstat_exists(&dir.join(TX_SYSTEM))? {
         // Commit point (`tx-system.qcow2 -> disk.qcow2`) was not reached: roll back.
-        // Remove the journal before removing `tx-system.qcow2` so a second interruption during
-        // rollback enters `clean_stray_staging` and never mistakes rollback for a commit.
+        // Clear the pending tree state while recovery can still replay the journal. Then remove the
+        // journal before `tx-system.qcow2` so a second interruption cannot look like a commit.
+        tree::failed(dir, &journal.before_names, &journal.change());
         fs::remove_file(&tx_path)?;
         os::sync_dir(dir)?;
-        tree::failed(dir, &journal.before_names, &journal.change());
         return clean_stray_staging(dir);
     }
 
@@ -449,6 +524,9 @@ pub(super) fn recover(dir: &Path) -> Result<(), Error> {
     os::sync_dir(dir)?;
     fs::remove_file(&tx_path)?;
     os::sync_dir(dir)?;
+    // Best-effort sweep of scratch files after the transaction is durably retired: a cleanup
+    // failure here must never report a committed transaction as failed or trigger rollback.
+    let _ = clean_stray_staging(dir);
     Ok(())
 }
 
@@ -472,10 +550,11 @@ pub(super) fn commit(dir: &Path, system_target: &Path, journal: &Journal) -> Res
     if lstat_exists(&tx_dst)? {
         drop(private_file(&tx_dst)?);
     }
-    let mut stage = tempfile::Builder::new().prefix("tx-journal-").tempfile_in(dir)?;
-    stage.write_all(&serde_json::to_vec_pretty(journal)?)?;
-    stage.as_file().sync_all()?;
-    os::replace(stage.into_temp_path(), &tx_dst)?;
+    let (stage, mut file) = os::StagedFile::create(dir, TX_JOURNAL_TMP)?;
+    file.write_all(&serde_json::to_vec_pretty(journal)?)?;
+    file.sync_all()?;
+    drop(file);
+    stage.replace(&tx_dst)?;
     os::sync_dir(dir)?;
 
     if let Err(err) = fs::rename(&tx_system, system_target) {
@@ -601,7 +680,12 @@ mod tests {
                 shares: vec![],
                 created: None,
             };
-            crate::save(&lib_path, &previous, &boxcraft_model::Library { machines: vec![machine] }).unwrap();
+            crate::save(
+                &lib_path,
+                &previous,
+                &boxcraft_model::Library { machines: vec![machine], ..Default::default() },
+            )
+            .unwrap();
         };
         let drifted = Definition { name: "Test".into(), cpus: 4, memory_mib: 4096, ..Default::default() };
         let matching = Definition { name: "Test".into(), cpus: 2, memory_mib: 2048, ..Default::default() };
@@ -640,4 +724,112 @@ mod tests {
         purge_snapshot_meta(dir, "Keep").unwrap();
         assert!(!saved_meta_path(dir, "Keep").exists());
     }
+
+    #[test]
+    fn recover_sweeps_every_staged_file_and_craft_tmp_while_preserving_foreign_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let data_id = MachineId::new_v4();
+        let write = |name: &str, bytes: &[u8]| {
+            os::create_new(&dir.join(name)).unwrap().write_all(bytes).unwrap();
+        };
+
+        let leftovers = [
+            TX_SYSTEM.to_owned(),
+            TX_STAGE_SYSTEM.to_owned(),
+            tx_data_name(data_id),
+            tx_stage_data_name(data_id),
+            TX_VARS.to_owned(),
+            TX_SAVE_VARS.to_owned(),
+            TX_SAVE_META.to_owned(),
+            TX_SAVE_META_TMP.to_owned(),
+            TX_RESTORED_META_TMP.to_owned(),
+            TX_JOURNAL_TMP.to_owned(),
+            TX_COPY_TMP.to_owned(),
+            TX_VARS_STAGE.to_owned(),
+            TX_VARS_ASIDE.to_owned(),
+            TX_SPEC.to_owned(),
+            TX_ENCRYPT.to_owned(),
+            TX_ALLOC_DATA.to_owned(),
+            ".snapshots.json.4242-0.craft_tmp".to_owned(),
+        ];
+        for name in &leftovers {
+            write(name, b"partial");
+        }
+        write("snapshot-unfinished", b"foreign");
+        write(".notes.12345-0.craft_tmp", b"other-temp");
+        write("disk.qcow2", b"published");
+
+        recover(dir).unwrap();
+        for name in &leftovers {
+            assert!(!dir.join(name).exists(), "{name} should have been swept");
+        }
+        assert_eq!(fs::read(dir.join("snapshot-unfinished")).unwrap(), b"foreign");
+        assert_eq!(fs::read(dir.join(".notes.12345-0.craft_tmp")).unwrap(), b"other-temp");
+        assert_eq!(fs::read(dir.join("disk.qcow2")).unwrap(), b"published");
+
+        // Roll-forward also sweeps any scratch temp files left after the commit point.
+        write(TX_RESTORED_META_TMP, b"partial");
+        write(".snapshots.json.4242-1.craft_tmp", b"partial");
+        let change = Change::default();
+        let journal = Journal::from_change(vec![], vec![], &change, Plan::default(), vec![], vec![], None);
+        write(SNAPSHOT_TX, &serde_json::to_vec(&journal).unwrap());
+        recover(dir).unwrap();
+        assert!(!dir.join(SNAPSHOT_TX).exists());
+        assert!(!dir.join(TX_RESTORED_META_TMP).exists());
+        assert!(!dir.join(".snapshots.json.4242-1.craft_tmp").exists());
+        assert_eq!(fs::read(dir.join("snapshot-unfinished")).unwrap(), b"foreign");
+
+        // A symlink at a known staging name is refused and never unlinked.
+        #[cfg(unix)]
+        {
+            let target = temp.path().join("outside");
+            fs::write(&target, b"keep").unwrap();
+            let link = dir.join(TX_STAGE_SYSTEM);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(recover(dir).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+            fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn corrupted_or_truncated_journal_and_restored_meta_preserve_existing_disks() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            let _ = fs::remove_file(&path);
+            os::create_new(&path).unwrap().write_all(bytes).unwrap();
+        };
+
+        write("disk.qcow2", b"published-system-disk");
+        write("vars.fd", b"published-uefi-vars");
+
+        // Truncated, malformed, wrong-version, and oversized journals must fail recovery without deleting disks.
+        for bad_journal in [
+            &b""[..],
+            &b"{\"version\":1,\"replacements\":"[..],
+            &b"{\"version\":99,\"replacements\":[],\"deletions\":[],\"before_names\":[],\"after_names\":[],\"plan\":{}}"[..],
+            &vec![b' '; (MAX_JOURNAL_BYTES as usize) + 64][..],
+        ] {
+            write(SNAPSHOT_TX, bad_journal);
+            assert!(recover(dir).is_err());
+            assert_eq!(fs::read(dir.join("disk.qcow2")).unwrap(), b"published-system-disk");
+            assert_eq!(fs::read(dir.join("vars.fd")).unwrap(), b"published-uefi-vars");
+        }
+        fs::remove_file(dir.join(SNAPSHOT_TX)).unwrap();
+
+        // Malformed or oversized restored-meta.json fails cleanly and preserves disks.
+        for bad_meta in [&b"{truncated"[..], &vec![b' '; (MAX_META_BYTES as usize) + 64][..]] {
+            write(RESTORED_META, bad_meta);
+            assert!(read_restored_meta(dir).is_err());
+            assert_eq!(fs::read(dir.join("disk.qcow2")).unwrap(), b"published-system-disk");
+            assert_eq!(fs::read(dir.join("vars.fd")).unwrap(), b"published-uefi-vars");
+        }
+    }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tx_crash.rs"]
+mod crash;

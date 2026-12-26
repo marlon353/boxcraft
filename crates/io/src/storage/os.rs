@@ -18,13 +18,87 @@ impl FileStamp {
     }
 }
 
-/// Replace `target` with the finished staging file. The file under `target` may be open here.
-pub(super) fn replace(stage: tempfile::TempPath, target: &Path) -> io::Result<()> {
-    // std's rename replaces a file that is still open on Windows too, which MoveFileEx refuses.
-    fs::rename(&stage, target)?;
-    // The name is gone, so there is nothing left to delete.
-    let _ = stage.keep();
-    Ok(())
+/// A private staging file at a known, deterministic path inside a leased folder.
+/// Removes itself on drop unless published via [`StagedFile::replace`] or [`StagedFile::publish_new`].
+/// If the process is killed before drop runs, recovery sweeps the known name under the folder lock.
+pub(super) struct StagedFile {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl StagedFile {
+    /// Prepare a fresh private staging path at `dir.join(name)`, rejecting any symlink or
+    /// foreign-owned file already at that name and removing any leftover private file first.
+    pub(super) fn prepare(dir: &Path, name: &str) -> Result<Self, Error> {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() || !private(&meta) || !unlinked(&meta) {
+                    return Err(Error::Disk(format!(
+                        "Expected a private staging file owned by you at {}",
+                        path.display()
+                    )));
+                }
+                fs::remove_file(&path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Self { path, armed: true })
+    }
+
+    /// Create a fresh private (`0o600` on Unix) file at `dir.join(name)` without following links.
+    pub(super) fn create(dir: &Path, name: &str) -> Result<(Self, File), Error> {
+        let staged = Self::prepare(dir, name)?;
+        let file = create_new(&staged.path)?;
+        Ok((staged, file))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Replace `target` atomically with this staging file. The file under `target` may be open here.
+    pub(super) fn replace(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Publish this staging file at `target` without replacing an existing entry.
+    pub(super) fn publish_new(mut self, target: &Path) -> io::Result<()> {
+        rename_new(&self.path, target)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for StagedFile {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for StagedFile {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for StagedFile {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Attempt a filesystem copy-on-write clone into a new name, never a full
@@ -44,6 +118,21 @@ pub(super) fn try_reflink_stage(dir: &Path, src: &File) -> Result<Option<tempfil
     let _ = (dir, src);
     #[cfg(not(target_os = "macos"))]
     Ok(None)
+}
+
+/// A private, independently writable staging image at the known filename `name` inside `dir`.
+/// On APFS this shares unchanged filesystem blocks, just as Linux's FICLONE path does.
+pub(super) fn stage_image_as(dir: &Path, src: &File, name: &str) -> Result<StagedFile, Error> {
+    #[cfg(target_os = "macos")]
+    if let Some(stage) = unix::clone_stage_as(dir, src, name)? {
+        return Ok(stage);
+    }
+
+    let (stage, file) = StagedFile::create(dir, name)?;
+    copy_image(dir, src, &file)?;
+    file.sync_all()?;
+    drop(file);
+    Ok(stage)
 }
 
 /// A private, independently writable staging image. On APFS this shares
@@ -229,6 +318,26 @@ mod unix {
             return Err(Error::Disk("Disk changed during snapshot preparation".into()));
         }
         Ok(())
+    }
+
+    /// APFS can clone an open source file to a deterministic staging name inside a leased folder.
+    /// `StagedFile::prepare` removes any leftover private file at `name` (refusing symlinks or
+    /// foreign entries) so `fclonefileat` creates `name` fresh without replacing a conflicting entry.
+    #[cfg(target_os = "macos")]
+    pub(super) fn clone_stage_as(dir: &Path, src: &File, name: &str) -> Result<Option<super::StagedFile>, Error> {
+        use rustix::fs::{CloneFlags, fclonefileat};
+
+        let stage = super::StagedFile::prepare(dir, name)?;
+        let folder = open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(io::Error::from)?;
+        match fclonefileat(src, &folder, name, CloneFlags::NOFOLLOW | CloneFlags::NOOWNERCOPY) {
+            Ok(()) => {
+                restrict(stage.path())?;
+                Ok(Some(stage))
+            }
+            Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::XDEV | Errno::NOSYS) => Ok(None),
+            Err(error) => Err(io::Error::from(error).into()),
+        }
     }
 
     /// APFS can clone an open source file to a new name. Unlike FICLONE,
@@ -439,6 +548,26 @@ mod stage_tests {
         drop(staged);
         drop(stage);
         assert!(!path.exists());
+
+        // Fixed-name staging removes an abandoned private file at the same name and cleans up on drop.
+        let fixed_name = "tx-stage-system.qcow2";
+        let fixed_path = dir.path().join(fixed_name);
+        create_new(&fixed_path).unwrap().write_all_at(b"stale", 0).unwrap();
+        let stage = stage_image_as(dir.path(), &source, fixed_name).unwrap();
+        assert_eq!(stage.path(), fixed_path);
+        let reopened = File::open(stage.path()).unwrap();
+        assert_eq!(reopened.metadata().unwrap().len(), source.metadata().unwrap().len());
+        drop(reopened);
+        drop(stage);
+        assert!(!fixed_path.exists());
+
+        // A symlink at the fixed staging name is refused without touching its target.
+        let outside = dir.path().join("outside");
+        create_new(&outside).unwrap().write_all_at(b"keep", 0).unwrap();
+        std::os::unix::fs::symlink(&outside, &fixed_path).unwrap();
+        assert!(stage_image_as(dir.path(), &source, fixed_name).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        fs::remove_file(&fixed_path).unwrap();
     }
 }
 

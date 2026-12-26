@@ -91,11 +91,11 @@ fn engine_line(engine: DiskEngine, config: &Definition) -> String {
         DiskEngine::Qemu => {
             // An offline snapshot of a UEFI disk keeps its variables file too.
             format!(
-                "{}   ·   A QCOW2 disk. Gives snapshots, clone, resize, export, Trash, suspend, shared folders over 9p, clipboard text in the directions you allow, from the console's Devices menu or kept in step automatically when that box is ticked, and a guest that keeps running in the background and can be reconnected.",
+                "{}   ·   A QCOW2 disk. Gives snapshots, clone, resize, export, suspend, shared folders over 9p, clipboard text in the directions you allow, from the console's Devices menu or kept in step automatically when that box is ticked, and a guest that keeps running in the background and can be reconnected.",
                 qemu_label(config)
             )
         }
-        DiskEngine::Apple => "Apple Virtualization   ·   A raw disk image. Gives shared folders and an optional shared clipboard. Lacks snapshots, clone, resize, export, Trash, suspend and x86 guests, and the guest stops when its console closes.".into(),
+        DiskEngine::Apple => "Apple Virtualization   ·   A raw disk image. Gives shared folders and an optional shared clipboard. Lacks snapshots, clone, resize, export, suspend and x86 guests, and the guest stops when its console closes.".into(),
         DiskEngine::HyperV => "Hyper-V   ·   A VHDX disk. Gives snapshots and clones as full copies. When its console closes the guest can keep running in Hyper-V, as Settings or the close question say.".into(),
     }
 }

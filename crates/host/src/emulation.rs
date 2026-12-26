@@ -78,7 +78,7 @@ pub fn find_qemu_for(config: &Definition) -> Result<PathBuf, String> {
 /// A live ISO under QEMU in BoxCraft's own console, for the desktop: emulated x86, or Arm64 on the hypervisor.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, String> {
-    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu_for(config)?, true)?)
+    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu_for(config)?, true)?, None)
         .map_err(|error| format!("Cannot start QEMU ({error})"))?;
     session.emulated = emulates(config);
     session.hypervisor = !session.emulated;
@@ -131,6 +131,12 @@ fn prepare_with_available(
     };
     if config.cpus > 16 || config.memory_mib > 16 * 1024 {
         return Err("Software emulation supports up to 16 vCPUs and 16 GiB of RAM for live previews".into());
+    }
+    if machine != "virt" && config.vram_mib.is_some_and(|mib| mib > Definition::MAX_VGA_VRAM_MIB) {
+        return Err(format!(
+            "Software emulation uses Standard VGA, which supports at most {} MiB of video memory. Lower Video memory or set it to Automatic.",
+            Definition::MAX_VGA_VRAM_MIB
+        ));
     }
     crate::memory_free(config, available_mib)?;
     // Never accept QEMU's default display here: a headless build may fall back to a VNC listener.
@@ -191,7 +197,7 @@ fn prepare_with_available(
 
 /// The display device of an Arm64 guest: a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
 #[cfg(any(test, qemu_host))]
-pub(crate) fn arm_display(config: &Definition) -> &'static str {
+pub fn arm_display(config: &Definition) -> &'static str {
     use boxcraft_model::DisplayAdapter;
     match config.display {
         DisplayAdapter::Vga => "ramfb",
@@ -202,6 +208,16 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
     }
 }
 
+/// QEMU's `-device` argument for an Arm64 2D display, adding `max_hostmem` for VirtIO when a VRAM budget is saved.
+#[cfg(any(test, qemu_host))]
+pub(crate) fn arm_display_arg(config: &Definition) -> String {
+    let base = arm_display(config);
+    match (base, config.vram_mib) {
+        ("virtio-gpu-pci", Some(mib)) => format!("virtio-gpu-pci,max_hostmem={mib}M"),
+        _ => base.to_owned(),
+    }
+}
+
 /// An Arm64 live ISO on Apple's hypervisor, with the UEFI build that ships with that QEMU. The display
 /// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics. A VirtIO
 /// serial controller with no ports is there for the guest's console choice alone.
@@ -209,7 +225,7 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
 fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Command, String> {
     let share = qemu.parent().and_then(Path::parent).ok_or("Unexpected QEMU location")?.join("share/qemu");
     let boxcraft_model::firmware::Pair { code, vars, .. } = boxcraft_model::firmware::arm_pair_in(&share)?;
-    let adapter = arm_display(config);
+    let adapter = arm_display_arg(config);
     let media = format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={}", iso.replace(',', ",,"));
     let flash = |unit: u8, file: &Path, mode: &str| {
         Ok::<_, String>(format!(
@@ -232,7 +248,7 @@ fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Com
         "-display",
         display,
         "-device",
-        adapter,
+        &adapter,
         // The board's firmware tables name its serial port as the console, and a live session has none: a
         // Linux guest then keeps its boot text off the screen until its desktop starts. Fedora's kernel adds
         // the screen as a console when it finds this controller, which a disk machine has for the guest agent.
@@ -275,6 +291,7 @@ fn command(qemu: &Path, config: &Definition, machine: &str, cpu: &str, display: 
     // One argument is necessary but not sufficient: QEMU splits this option on unescaped commas.
     let media =
         format!("media=cdrom,readonly=on,format=raw,file={}{}", iso.replace(',', ",,"), crate::portal_lock(iso));
+    let vga = config.vram_mib.map_or_else(|| "VGA".to_owned(), |mib| format!("VGA,vgamem_mb={mib}"));
     cmd.args([
         "-no-user-config",
         "-nodefaults",
@@ -289,7 +306,7 @@ fn command(qemu: &Path, config: &Definition, machine: &str, cpu: &str, display: 
         "-display",
         display,
         "-device",
-        "VGA",
+        &vga,
         "-monitor",
         "none",
         "-serial",
@@ -323,6 +340,26 @@ mod tests {
         let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1]);
         assert_eq!(value("-accel").unwrap(), "tcg");
         assert_eq!(value("-machine").unwrap(), "pc");
+        assert_eq!(value("-device").unwrap(), "VGA");
+
+        let budgeted = Definition { vram_mib: Some(64), ..Default::default() };
+        let budgeted_cmd = command(qemu, &budgeted, "pc", "qemu32", "none", "/media/a.iso");
+        let b_args: Vec<_> = budgeted_cmd.get_args().collect();
+        assert_eq!(b_args.windows(2).find(|p| p[0] == "-device").unwrap()[1], "VGA,vgamem_mb=64");
+
+        // Software-emulated x86-64 live preview uses Standard VGA and refuses budgets above 256 MiB.
+        let home = tempfile::tempdir().unwrap();
+        let iso = home.path().join("a.iso");
+        std::fs::write(&iso, "").unwrap();
+        let oversized = Definition {
+            name: "TooBig".into(),
+            architecture: Architecture::X86_64,
+            display: boxcraft_model::DisplayAdapter::Virtio,
+            vram_mib: Some(512),
+            ..Default::default()
+        };
+        let err = prepare_with_available(&oversized, &iso, qemu, true, Some(8192)).unwrap_err();
+        assert!(err.contains("256 MiB"), "{err}");
         assert_eq!(value("-cpu").unwrap(), "qemu32");
         assert_eq!(value("-display").unwrap(), "sdl");
         assert_eq!(value("-nic").unwrap(), "none");
