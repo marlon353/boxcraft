@@ -10,6 +10,7 @@ use craft_http_url::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -606,10 +607,10 @@ impl ServerUrl {
         self.tls
     }
 
-    /// Whether the host refers to local loopback (`127.0.0.1`, `::1`, or `localhost`).
+    /// Whether the host refers to local loopback (`127.0.0.0/8`, `::1`, or `localhost`).
     pub fn is_loopback(&self) -> bool {
         let host = self.host.trim_matches(|c| c == '[' || c == ']');
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+        host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 }
 
@@ -783,6 +784,8 @@ mod tests {
         let default_http = ServerUrl::parse("http://localhost:80").unwrap();
         assert_eq!(default_http.origin(), "http://localhost");
         assert!(default_http.is_loopback());
+        assert!(ServerUrl::parse("http://127.0.0.2:8698").unwrap().is_loopback());
+        assert!(!ServerUrl::parse("http://127.0.0.2.example.com:8698").unwrap().is_loopback());
 
         let proxied = ServerUrl::parse("https://vm.example.com:443/boxcraft/api/v1/rpc").unwrap();
         assert_eq!(proxied.origin(), "https://vm.example.com");

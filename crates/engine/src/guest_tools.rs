@@ -259,7 +259,9 @@ fn guest_recovery_step(guest: &str) -> String {
         "Inside Windows, boot Safe Mode or Windows Recovery Environment, inspect installed driver packages with `pnputil /enum-drivers`, and uninstall a faulty driver with `pnputil /delete-driver oemN.inf /uninstall` (or use Device Manager -> Roll Back Driver)."
     } else if ["debian", "ubuntu", "mint"].iter().any(|key| label.contains(key)) {
         "Inside the guest, switch to a virtual or serial console (Ctrl+Alt+F3) or recovery boot entry and remove or downgrade the packages (`sudo apt remove qemu-guest-agent spice-vdagent` or `sudo apt install <package>=<previous-version>`)."
-    } else if ["fedora", "rhel", "red hat", "rocky", "alma", "centos"].iter().any(|key| label.contains(key)) {
+    } else if ["fedora", "rhel", "red hat", "rocky", "alma", "centos"].iter().any(|key| label.contains(key))
+        && !label.contains("silverblue")
+    {
         "Inside the guest, switch to a virtual or serial console or recovery boot entry and run `sudo dnf history undo last` or `sudo dnf remove qemu-guest-agent spice-vdagent`."
     } else if label.contains("arch") {
         "Inside the guest, switch to a virtual or serial console or recovery boot entry and downgrade from `/var/cache/pacman/pkg/` with `sudo pacman -U ...`, or remove with `sudo pacman -R qemu-guest-agent spice-vdagent`."
@@ -649,6 +651,8 @@ mod tests {
         // Verify distinct recovery instructions across guest families.
         assert!(guest_recovery_step("Ubuntu 24.04").contains("apt "));
         assert!(guest_recovery_step("Fedora 42").contains("dnf history undo"));
+        // An image-based system has no dnf to undo anything with, as `guest_tools` knows.
+        assert_eq!(guest_recovery_step("Fedora Silverblue"), guest_recovery_step("Other"));
         assert!(guest_recovery_step("Arch Linux").contains("pacman"));
         assert!(guest_recovery_step("Alpine 3.25").contains("apk del"));
         assert!(guest_recovery_step("Other").contains("recovery boot"));

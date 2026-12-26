@@ -230,7 +230,9 @@ fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here
     if key == "config.watchdog" && runner == Runner::Native {
         return if machine.config.watchdog { Here::Refused } else { Here::Unused };
     }
-    if matches!(key, "config.guest_reset" | "config.boot_menu" | "config.boot_order") && runner == Runner::Native {
+    if matches!(key, "config.guest_reset" | "config.boot_menu" | "config.boot_order" | "config.disk_serial")
+        && runner == Runner::Native
+    {
         return Here::Unused;
     }
     if key == "config.virtual_network" && runner == Runner::Native {
@@ -421,6 +423,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             c.guest_reset.label().into(),
             "Whether a QEMU disk guest restarts or powers off when it resets. Installer restarts are unchanged.",
             General,
+            false,
+        ),
+        row(
+            "config.disk_serial",
+            "System disk serial",
+            if c.disk_serial.is_empty() { "Controller default".into() } else { c.disk_serial.clone() },
+            "The serial a QEMU guest sees for its system disk. Only used on a disk boot. Set it with --disk-serial; the default leaves the controller's serial unchanged.",
+            Devices,
             false,
         ),
         row(

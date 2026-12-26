@@ -162,7 +162,7 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 let now_secs = js_sys::Date::now() / 1000.0;
                 Incoming::Preview { generation, id, live_session, now_secs, result }
             }
-            Outgoing::Input { generation, server, token, expected_fingerprint, id, input } => {
+            Outgoing::Input { generation, server, token, expected_fingerprint, id, live_session, input } => {
                 let result = async {
                     let (val, _) =
                         rpc_call(&server, &token, expected_fingerprint.as_deref(), input.into_operation(id)).await?;
@@ -172,7 +172,7 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                     Ok(())
                 }
                 .await;
-                Incoming::Input { generation, id, result }
+                Incoming::Input { generation, id, live_session, result }
             }
             Outgoing::Control { generation, server, token, expected_fingerprint, id, target_name, control } => {
                 let label = control.label();

@@ -368,9 +368,44 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
 }
 
 #[test]
+fn a_macos_account_password_is_read_whole_whatever_characters_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let made = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+        .arg("--library")
+        .arg(&library)
+        .args(["create", "Mac"])
+        .output()
+        .unwrap();
+    let id = serde_json::from_slice::<Value>(&made.stdout).unwrap()["id"].as_str().unwrap().to_owned();
+    // No macOS guest can be set up here, so the command stops right after it has read the password.
+    let answer = |password: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+            .arg("--library")
+            .arg(&library)
+            .args(["install-macos", &id, "--ipsw", "none.ipsw", "--user", "lab", "--full-name", "Lab"])
+            .args(["--password-stdin", "--accept-license"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refusal may come before the whole line is written.
+        let _ = writeln!(child.stdin.take().unwrap(), "{password}");
+        String::from_utf8(child.wait_with_output().unwrap().stderr).unwrap()
+    };
+    let longest = "é".repeat(128);
+    assert!(answer(&longest).contains("macOS"), "{}", answer(&longest));
+    // One more character is refused, not cut off: the account would get a password nobody typed.
+    for long in [format!("{longest}é"), "a".repeat(129), format!("a{}", "é".repeat(200))] {
+        assert!(answer(&long).contains("at most 128 characters"), "{}", answer(&long));
+    }
+}
+
+#[test]
 fn a_closed_output_pipe_ends_the_cli_without_a_panic_or_message() {
     let dir = tempfile::tempdir().unwrap();
-    for command in [&["catalog"][..], &["list"], &["credits"]] {
+    for command in [&["catalog"][..], &["list"], &["credits"], &["gpu-readiness", "--steps"]] {
         // The reader is gone before the CLI starts, so its first write to stdout fails.
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
@@ -460,6 +495,11 @@ fn catalog_and_plan_distinguish_guided_recipes_from_manual_and_foreign_media() {
             assert!(hint.contains("Arm64"), "{id}: {hint}");
         }
     }
+    let kde = rows.iter().find(|row| row["id"] == "kde-nightly").expect("kde-nightly rolling entry");
+    assert_eq!(kde["rolling"], true);
+    assert_eq!(kde["guided_recipe"], false);
+    assert_eq!(kde["guided_here"], false);
+    assert!(kde.get("filename").is_none());
 }
 
 #[test]
@@ -678,6 +718,28 @@ fn start_disposable_refuses_installer_and_diskless_machines() {
 mod clone_history;
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_qemu_system_disk_serial_is_saved_validated_and_clearable() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library.json");
+    let run = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+    let json = |args: &[&str]| -> Value {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let machine = json(&["create", "Lab", "--memory-mib", "512", "--disk-serial", "LAB-A.42"]);
+    let id = machine["id"].as_str().unwrap();
+    assert_eq!(machine["config"]["disk_serial"], "LAB-A.42");
+    let invalid = run(&["edit", id, "--disk-serial", "wrong,drive=other"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Disk serial"));
+    assert_eq!(json(&["config", id])["config"]["disk_serial"], "LAB-A.42");
+    let cleared = json(&["edit", id, "--disk-serial", ""]);
+    assert!(cleared["config"].get("disk_serial").is_none());
+}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

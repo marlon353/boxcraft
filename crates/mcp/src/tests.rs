@@ -886,6 +886,28 @@ fn media_disks_and_bundles_stay_inside_the_roots_and_deletion_needs_confirm() {
     assert!(!dir.path().join("in/bundle.zip").exists() && !dir.path().join("in/copy.vmdk").exists());
 }
 
+#[test]
+fn a_client_that_stops_reading_ends_its_downloads_too() {
+    struct Gone;
+    impl std::io::Write for Gone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tools = library(&dir, true, false);
+    let downloads = tools.cleanup.downloads.clone();
+    let ping = format!("{}\n", request("ping", json!({})));
+    assert!(tools.run(ping.as_bytes(), Gone).is_err());
+    // An empty file of the right length is checked before anything is fetched, so this never uses the network.
+    let image = boxcraft_engine::catalog::IMAGES.iter().min_by_key(|image| image.iso_size).unwrap();
+    std::fs::File::create(dir.path().join(image.filename)).unwrap().set_len(image.iso_size).unwrap();
+    assert_eq!(downloads.follow(image.id, dir.path()).unwrap_err(), "Cancelled");
+}
+
 #[cfg(unix)]
 #[test]
 fn termination_guard_cleans_up_on_drop_and_on_sigterm() {

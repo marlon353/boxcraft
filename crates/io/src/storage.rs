@@ -4081,6 +4081,8 @@ mod tests {
         let held = std::fs::File::open(dir.join("spec.json")).unwrap();
         held.lock().unwrap();
         assert!(delete_unlisted(&path, &registered, kept).unwrap_err().to_string().contains("in use"));
+        // Unlocked first: a process another test starts can hold a copy of the open file, and with it the lock.
+        held.unlock().unwrap();
         drop(held);
 
         // Everything BoxCraft keeps there goes: data disks, the TPM folder, logs and the saved definition.

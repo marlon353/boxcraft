@@ -638,6 +638,8 @@ enum Command {
     Bridges,
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
+    /// List PCI functions, drivers and IOMMU group numbers on Linux. Reads only.
+    PciDevices,
     /// Report what GPU passthrough still needs on this Linux host, with the host steps for each adapter and
     /// what is already done, or on Windows which GPUs Hyper-V can partition for a guest. Reads only and changes
     /// nothing: you run the steps. Not yet checked on physical GPUs.
@@ -654,7 +656,7 @@ enum Command {
     /// the Guest Service Interface, into C:\Windows\System32\HostDriverStore\FileRepository. Restart the
     /// guest afterwards. Windows hosts only; nothing runs in the guest and nothing is installed on the host.
     GpuDrivers { id: MachineId },
-    /// List pinned images without contacting the network.
+    /// List catalog images without contacting the network.
     Catalog {
         /// List HTTPS installer references from the bundled osinfo-db.
         #[arg(long, conflicts_with = "osinfo_dir")]
@@ -1026,6 +1028,10 @@ struct Options {
     /// Arm64 guests have VirtIO block, or NVMe for Windows, whatever is saved.
     #[arg(long)]
     disk_controller: Option<boxcraft_engine::DiskController>,
+    /// The QEMU system disk serial, up to 20 ASCII letters, digits, dots, underscores or hyphens.
+    /// An empty value restores the controller default.
+    #[arg(long)]
+    disk_serial: Option<String>,
     /// true or false. Give a QEMU disk guest a VirtIO random number generator fed from the host's /dev/urandom,
     /// at PCI slot 4. On for a new machine; a machine saved before it existed has it off. A guest without the
     /// driver ignores it.
@@ -1218,6 +1224,7 @@ impl Options {
             boot_order: self.boot_order.unwrap_or(current.boot_order),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
+            disk_serial: self.disk_serial.unwrap_or(current.disk_serial),
             guest_agent: self.guest_agent.or(current.guest_agent),
             rng: self.rng.unwrap_or(current.rng),
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
@@ -1466,8 +1473,11 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!(boxcraft_engine::osinfo::bundled()?)
         }
         Command::Catalog { osinfo_dir: None, .. } => {
-            use boxcraft_engine::{catalog::IMAGES, guided::RECIPES};
-            let entries = IMAGES.iter().map(|image| {
+            use boxcraft_engine::{
+                catalog::{IMAGES, ROLLING_INSTALLERS},
+                guided::RECIPES,
+            };
+            let pinned = IMAGES.iter().map(|image| {
                 let recipe = RECIPES.iter().find(|recipe| {
                     recipe.media().is_some_and(|media| media.id == image.id) && recipe.arch == image.arch
                 });
@@ -1476,7 +1486,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 data["guided_here"] = json!(recipe.is_some_and(|recipe| recipe.host_refusal().is_none()));
                 data
             });
-            json!(entries.collect::<Vec<_>>())
+            let rolling = ROLLING_INSTALLERS.iter().map(|image| {
+                let mut data = json!(image);
+                data["rolling"] = json!(true);
+                data["guided_recipe"] = json!(false);
+                data["guided_here"] = json!(false);
+                data
+            });
+            json!(pinned.chain(rolling).collect::<Vec<_>>())
         }
         Command::Catalog { osinfo_dir: Some(dir), .. } => json!(boxcraft_engine::osinfo::browse(&dir)?),
         Command::MacosImage { ipsw } => {
@@ -1515,7 +1532,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                         return Err("Supply one password line through a pipe with --password-stdin".into());
                     }
                     let mut text = Zeroizing::new(String::new());
-                    std::io::stdin().lock().take(131).read_to_string(&mut text)?;
+                    // 129 characters of up to four bytes and a line ending: enough to tell a line that is too long.
+                    std::io::stdin().lock().take(129 * 4 + 2).read_to_string(&mut text)?;
                     let line = Zeroizing::new(text.lines().next().unwrap_or_default().to_owned());
                     if text.lines().count() != 1 || line.contains('\r') || line.chars().count() > 128 {
                         return Err("Supply exactly one password line of at most 128 characters".into());
@@ -2100,9 +2118,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Bridges => json!(boxcraft_engine::bridging()),
         Command::Devices => json!(boxcraft_engine::devices()),
+        Command::PciDevices => json!(boxcraft_engine::pci_devices()?),
         Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
         Command::GpuReadiness { steps: true } => {
-            print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
+            emit(&passthrough_steps(&boxcraft_engine::gpu_readiness()))?;
             return Ok(None);
         }
         Command::Readiness3d => json!(boxcraft_engine::readiness_3d(true)),

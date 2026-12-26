@@ -231,7 +231,19 @@ impl NetworkCard {
 /// ReactOS and Windows before 10 have no agent for it and open a hardware wizard for its unknown device.
 pub fn agent_by_default(guest: &str) -> bool {
     let guest = guest.to_lowercase();
-    let old_windows = guest.contains("windows") && !["10", "11", "server"].iter().any(|new| guest.contains(new));
+    let old_windows = guest.split_once("windows").is_some_and(|(_, release)| {
+        // The whole number each word starts with, so 3.11 is a 3, 2012R2 a 2012 and 23H2 no 2. The first that
+        // names a release decides: a service pack, an update such as 24H2 or a build number may follow it.
+        let old_release = release
+            .split(|c: char| !c.is_alphanumeric() && c != '.')
+            .filter_map(|word| word.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+            .find_map(|number| match number {
+                10..=12 | 2016..=2099 => Some(false),
+                0..=9 | 2000..=2015 => Some(true),
+                _ => None,
+            });
+        old_release.unwrap_or(!release.contains("server"))
+    });
     !(old_windows || ["dos", "os/2", "reactos"].iter().any(|system| guest.contains(system)))
 }
 
@@ -514,6 +526,9 @@ pub struct Definition {
     /// IDE puts a 64-bit QEMU guest on the legacy PC a 32-bit guest always has. Left out while SATA.
     #[serde(default, skip_serializing_if = "is_default")]
     pub disk_controller: DiskController,
+    /// The QEMU system disk serial. Empty keeps the controller default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk_serial: String,
     /// Whether a QEMU disk guest has the guest agent channel. Left out to follow the guest label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
@@ -666,6 +681,7 @@ impl Default for Definition {
             boot_order: BootOrder::Default,
             network_card: NetworkCard::default(),
             disk_controller: DiskController::default(),
+            disk_serial: String::new(),
             guest_agent: None,
             rng: true,
             gpu_partition: false,
@@ -706,6 +722,8 @@ pub enum Invalid {
     Memory,
     #[error("Choose 1–1048576 GiB of disk space")]
     Disk,
+    #[error("Disk serial can have up to 20 ASCII letters, digits, dots, underscores or hyphens")]
+    DiskSerial,
     #[error("Keep at most 32 automatic snapshots")]
     AutoSnapshots,
     #[error("Choose a network delay of 0–1000 ms")]
@@ -779,7 +797,17 @@ impl Definition {
     /// Largest opt-in idle-pause timeout in minutes (24 hours).
     pub const MAX_IDLE_PAUSE_MINUTES: u16 = 1440;
 
+    /// Use the same conservative serial format for ATA, VirtIO and NVMe.
+    pub fn checked_disk_serial(&self) -> Result<Option<&str>, Invalid> {
+        let serial = &self.disk_serial;
+        if serial.len() > 20 || !serial.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            return Err(Invalid::DiskSerial);
+        }
+        Ok((!serial.is_empty()).then_some(serial.as_str()))
+    }
+
     pub fn validate(&self) -> Result<(), Invalid> {
+        self.checked_disk_serial()?;
         for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest), ("Group", &self.group)] {
             if (value.is_empty() && label != "Group")
                 || value.trim() != value
@@ -949,10 +977,23 @@ pub struct SnapshotHardware {
     pub network_card: NetworkCard,
     #[serde(default, skip_serializing_if = "is_default")]
     pub disk_controller: DiskController,
+    /// The QEMU system disk serial. Empty keeps the controller default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk_serial: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rng: bool,
+}
+
+#[test]
+fn a_checkpoint_restores_the_configured_system_disk_serial() {
+    let definition = Definition { disk_serial: "LAB-A.42".into(), ..Definition::default() };
+    let saved = serde_json::to_string(&SnapshotHardware::from_definition(&definition)).unwrap();
+    let hardware: SnapshotHardware = serde_json::from_str(&saved).unwrap();
+    let mut restored = Definition::default();
+    hardware.apply_to(&mut restored);
+    assert_eq!(restored.checked_disk_serial().unwrap(), Some("LAB-A.42"));
 }
 
 #[test]
@@ -992,6 +1033,7 @@ impl SnapshotHardware {
             boot_order: config.boot_order,
             network_card: config.network_card,
             disk_controller: config.disk_controller,
+            disk_serial: config.disk_serial.clone(),
             guest_agent: config.guest_agent,
             rng: config.rng,
         }
@@ -1024,6 +1066,7 @@ impl SnapshotHardware {
         config.boot_order = self.boot_order;
         config.network_card = self.network_card;
         config.disk_controller = self.disk_controller;
+        config.disk_serial.clone_from(&self.disk_serial);
         config.guest_agent = self.guest_agent;
         config.rng = self.rng;
     }
@@ -1650,9 +1693,25 @@ mod tests {
             ("FreeBSD", true),
             ("Windows 11", true),
             ("Windows 10", true),
+            ("Windows 10 1809", true),
+            ("Windows 11 24H2", true),
             ("Windows Server", true),
+            ("Windows Server 2016", true),
+            ("Windows Server 2022", true),
+            // An update is not a release, also when its number is split by a letter.
+            ("Windows Server, version 23H2", true),
+            ("Windows Server 20H2", true),
             ("Windows XP", false),
+            ("Windows XP 64-bit", false),
+            ("Windows 7 SP1 build 7601", false),
             ("Windows 98", false),
+            // A release number that only contains 10 or 11, and server editions older than Windows 10.
+            ("Windows 3.11", false),
+            ("Windows for Workgroups 3.11", false),
+            ("Windows NT 4.0 Server", false),
+            ("Windows 2000 Server", false),
+            ("Windows Server 2003", false),
+            ("Windows Server 2012R2", false),
             ("ReactOS", false),
             ("FreeDOS", false),
             ("MS-DOS", false),

@@ -200,6 +200,7 @@ const FAMILIES: &[(&[&str], Mark, Color)] = &[
     (&["hyperbola"], artwork!("vendor-preview/hyperbola.png"), SLATE),
     (&["slackware"], artwork!("vendor-preview/slackware.png"), BLUE),
     (&["univention corporate server", "univention ucs", "ucs"], artwork!("vendor-preview/ucs.png"), BLUE),
+    (&["android", "android-x86", "bliss os", "bliss-os", "blissos"], artwork!("android.svg"), GREEN),
     (&["linux", "gnu/linux"], TUX, TEAL),
     (&["cloud"], Glyph("cloud"), BLUE),
 ];
@@ -273,15 +274,42 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 36);
+        assert_eq!(seen.len(), 37);
         assert_eq!(catalog_badge("fedora", "Fedora Silverblue 45").0, badge("silverblue").0);
         assert_eq!(catalog_badge("suse", "openSUSE Tumbleweed").0, badge("opensuse").0);
         assert_ne!(badge("SUSE Linux Enterprise").0, badge("opensuse").0);
         assert_ne!(badge("Windows 11").0, badge("linux").0);
-        for os in ["Windows 11", "FreeBSD 15.2", "Alpine Linux", "KDE Linux"] {
+        for os in ["Windows 11", "FreeBSD 15.2", "Alpine Linux", "KDE Linux", "Android"] {
             assert!(matches!(badge(os).0, Artwork(_)), "{os}");
         }
         assert_eq!(catalog_badge("ubuntu", "Kubuntu 26.10").0, badge("kubuntu").0);
+    }
+
+    #[test]
+    fn android_and_catalog_installers_have_dedicated_artwork() {
+        for image in boxcraft_engine::catalog::IMAGES {
+            assert!(
+                matches!(catalog_badge(image.name, image.name).0, Artwork(_)),
+                "missing artwork for {}",
+                image.name
+            );
+        }
+
+        let Artwork(android) = badge("Android").0 else { panic!("missing Android artwork") };
+        assert_eq!(android.file, "android.svg");
+        for label in ["Android (Bliss OS 14.10.3 FOSS)", "Android-x86 9.0", "Bliss OS 14.10.3", "BlissOS"] {
+            assert_eq!(badge(label).0, Artwork(android), "{label}");
+        }
+        assert_eq!(catalog_badge("android-x86", "Android-x86 9.0").0, Artwork(android));
+        assert_eq!(catalog_badge("android-x86", "Unrecognized release name").0, Artwork(android));
+        assert_eq!(badge("Androids").0, Unknown);
+
+        // Transparent canvas with green robot artwork (not black-on-dark or boxed on white).
+        let image = android.raster(false).unwrap();
+        let [w, h] = image.size;
+        assert_eq!(image.pixels[0].a(), 0);
+        assert_eq!(image.pixels[w * h - 1].a(), 0);
+        assert!(image.pixels.iter().any(|p| p.a() >= 128 && p.g() > p.r() && p.g() > p.b()));
     }
 
     #[test]
