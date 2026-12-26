@@ -128,6 +128,10 @@ Not tested on this host:
 
 Checked on 2026-12-23 (macOS 27.4, QEMU software emulation): BoxCraft downloaded the [Bliss OS 14.10.3 FOSS ISO](CATALOG.md), verified the pinned SHA-256, recognised the x86-64 volume label, and proposed 2 CPUs, 4 GiB RAM, BIOS and standard VGA. A disposable live session with those settings displayed the ISO boot menu; keyboard input selected **VM and other options → No HW Acceleration**, after which the guest reached the graphical boot animation. It did not reach a usable Android home screen during the several-minute observation. On a separate manual installer start with an 8 GiB QCOW2 test disk, the image’s installer opened its partitioner and showed `/dev/sda` with 16,777,216 sectors (8 GiB); no partitions were written and the test disk was removed. The installer recommends at least 12 GiB of available guest space. This is **Partial**, not a completed Android installation or a verified desktop. Touch input, graphics acceleration, audio, networking, installed-system restart, and Arm64 Android guests are untested.
 
+## Sound for older disk guests
+
+If an older guest such as Windows XP has a driver for an Intel AC97 controller but not for Intel HD Audio, try **Settings → Sound → Sound model → AC97** with guest sound enabled. This is for x86 and x86-64 QEMU disk boots only. The guest must have its own driver. This is a setting to try, not a tested Windows XP audio result. It does not add a Sound Blaster or other ISA card for DOS software.
+
 ## Linux x86-64: unusual and old systems
 
 In this section *Works with settings* means a setting other than the profile's default was needed, and it is named in the Settings column. Mainstream Linux and FreeDOS LiveCD runs are in [host setup](HOSTS.md#linux).

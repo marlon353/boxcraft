@@ -61,6 +61,31 @@ fn bounded_stdio_rejects_batches_and_recovers_to_serve_the_next_request() {
 }
 
 #[test]
+fn edit_machine_can_keep_a_sound_model_while_sound_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let created = data(&call(&mut server, "create_machine", json!({"name":"Audio test","memory_mib":512,"cpus":1})));
+    let id = created["id"].clone();
+    let edited = data(&call(&mut server, "edit_machine", json!({"id":id,"sound":false,"sound_model":"ac97"})));
+    assert_eq!(edited["config"]["sound_model"], "ac97");
+    assert!(edited["config"].get("sound").is_none());
+    let unknown = call(&mut server, "edit_machine", json!({"id":id,"sound_model":"other"}));
+    assert_eq!(unknown["error"]["code"], -32602);
+    assert_eq!(data(&call(&mut server, "get_machine", json!({"id":id}))), edited);
+    // Turning Sound off through MCP also clears an opt-in host microphone saved outside MCP.
+    #[cfg(target_os = "linux")]
+    {
+        let uuid: boxcraft_engine::MachineId = id.as_str().unwrap().parse().unwrap();
+        let mut manager = boxcraft_engine::Manager::open(Some(dir.path().join("inventory.json"))).unwrap();
+        let mut cfg = manager.get(uuid).unwrap().config.clone();
+        (cfg.sound, cfg.microphone) = (true, true);
+        manager.update(uuid, cfg).unwrap();
+        let muted = data(&call(&mut server, "edit_machine", json!({"id":id,"sound":false})));
+        assert!(muted["config"].get("sound").is_none() && muted["config"].get("microphone").is_none());
+    }
+}
+
+#[test]
 fn grants_are_independent_and_checked_again_at_execution() {
     let dir = tempfile::tempdir().unwrap();
     for write in [true, false] {

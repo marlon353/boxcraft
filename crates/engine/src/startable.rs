@@ -1,6 +1,14 @@
 //! Settings a start from disk refuses on this host, refused already when they are saved.
 use super::{Definition, MachineId, Manager};
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn no_native_ac97(config: &Definition) -> Result<(), String> {
+    if config.wants_ac97() {
+        return Err("AC97 is only offered for x86 or x86-64 QEMU disk guests. Choose Default in Settings → Sound → Sound model, or turn Sound off.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn tpm_non_qemu_error(engine: crate::DiskEngine) -> String {
     match engine {
         crate::DiskEngine::Apple => {
@@ -59,6 +67,13 @@ impl Manager {
         saved: Option<&Definition>,
         next: &Definition,
     ) -> Option<(&'static str, String)> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if !saved.is_some_and(Definition::wants_ac97)
+            && let Err(why) = no_native_ac97(next)
+            && !self.qemu_runs(id, next)
+        {
+            return Some(("sound_model", why));
+        }
         let engine = id.and_then(|id| self.disk_engine(id));
         if let Some(refused) = watchdog_refusal(saved, next, next.architecture.resolved(), engine) {
             return Some(refused);

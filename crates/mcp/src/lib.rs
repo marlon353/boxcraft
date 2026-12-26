@@ -623,7 +623,11 @@ impl LibraryTools {
                         _ => return Err(format!("{key} cannot be changed with edit_machine").into()),
                     }
                 }
-                manager.update(id, serde_json::from_value(config)?)?;
+                let mut updated: Definition = serde_json::from_value(config)?;
+                if !updated.sound {
+                    updated.microphone = false;
+                }
+                manager.update(id, updated)?;
                 json!(manager.get(id)?)
             }
             "clone_machine" => {

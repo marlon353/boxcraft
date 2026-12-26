@@ -210,6 +210,8 @@ impl Screen {
                     self.newline();
                 }
             }
+            // Up to the cursor: only its line can change, as the lines above are kept for scrolling back.
+            'J' if first == Some(1) => self.line().iter_mut().take(column + 1).for_each(|c| *c = ' '),
             'J' => self.line().truncate(column),
             // Colours, cursor moves between lines and everything else are dropped.
             _ => {}
@@ -272,6 +274,13 @@ fn a_line_editor_and_colours_leave_the_text_a_reader_sees() {
     screen.feed(b"progress 10%\rprogress 100%\r\n\x1b]0;title\x07done\x1b[K");
     assert!(screen.text().ends_with("progress 100%\ndone"));
     assert_eq!(plain_lines(b"one\r\ntwo  \r\n"), ["one", "two"]);
+}
+
+#[test]
+fn erasing_up_to_the_cursor_keeps_what_follows_it() {
+    let mut screen = Screen::default();
+    screen.feed(b"first\r\none two\x08\x08\x08\x08\x1b[1J");
+    assert_eq!(screen.text(), "first\n    two", "the line above stays for scrolling back");
 }
 
 #[test]

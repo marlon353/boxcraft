@@ -269,7 +269,13 @@ impl DiskLease {
     }
 
     pub fn snapshot(self, name: &str, action: SnapshotAction) -> Result<(), Error> {
-        platform::snapshot(&self, name, action)
+        platform::snapshot(&self, name, action, None)
+    }
+
+    /// Create an offline snapshot and save its description before the disk change is published.
+    pub fn snapshot_with_description(self, name: &str, text: &str) -> Result<(), Error> {
+        let text = tree::clean_description(text)?;
+        platform::snapshot(&self, name, SnapshotAction::Create, (!text.is_empty()).then_some(text))
     }
 
     /// Save the powered-off disk as `name` and, in the same edit, delete the oldest automatic
@@ -685,7 +691,7 @@ mod platform {
             unsupported()
         }
     }
-    pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction) -> Result<(), Error> {
+    pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction, _: Option<&str>) -> Result<(), Error> {
         validate_name(name)?;
         unsupported()
     }
@@ -3166,10 +3172,15 @@ mod platform {
         Ok(restored)
     }
 
-    pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) -> Result<(), Error> {
+    pub(super) fn snapshot(
+        lease: &DiskLease,
+        name: &str,
+        action: SnapshotAction,
+        description: Option<&str>,
+    ) -> Result<(), Error> {
         #[cfg(not(target_os = "linux"))]
         if lease.native.is_some() {
-            return super::native::snapshot(lease, name, action);
+            return super::native::snapshot(lease, name, action, description);
         }
         validate_name(name)?;
         let mut names = lease.snapshots()?;
@@ -3201,7 +3212,9 @@ mod platform {
         };
         let gone = [name.to_owned()];
         let change = match action {
-            SnapshotAction::Create => Change { create: Some(name), ..Default::default() },
+            SnapshotAction::Create => {
+                Change { create: Some(name), create_description: description, ..Default::default() }
+            }
             SnapshotAction::Restore => Change { restore: Some(name), ..Default::default() },
             SnapshotAction::Delete => Change { delete: &gone, ..Default::default() },
         };
@@ -3319,6 +3332,7 @@ mod platform {
         change: &Change,
         restored: Option<tx::RestoredMeta>,
     ) -> Result<(), Error> {
+        let mut tree_prepared = false;
         let result = (|| -> Result<(), Error> {
             // Never run an in-place snapshot operation on a published image.
             // Keep the metadata lease through validation, journal commit and directory flush.
@@ -3424,7 +3438,8 @@ mod platform {
                 }
             }
 
-            let plan = tree::before(&lease.dir, &lease.snapshots, change);
+            let plan = tree::prepare_offline(&lease.dir, &lease.snapshots, change)?;
+            tree_prepared = true;
             let journal = tx::Journal::from_change(
                 lease.snapshots.clone(),
                 names,
@@ -3439,7 +3454,7 @@ mod platform {
         if result.is_err() {
             // Leave tree reconciliation to journal recovery once the journal is on disk so a
             // post-commit failure cannot undo a committed rename before roll-forward runs.
-            if !lease.dir.join(tx::SNAPSHOT_TX).exists() {
+            if !lease.dir.join(tx::SNAPSHOT_TX).exists() && (tree_prepared || change.create_description.is_none()) {
                 tree::failed(&lease.dir, &lease.snapshots, change);
             }
             let _ = tx::recover(&lease.dir);

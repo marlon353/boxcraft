@@ -275,6 +275,9 @@ enum Command {
         /// Run this QEMU disk against temporary disk, UEFI variable and TPM overlays that are discarded when the guest stops. Writable shared folders still write to the host.
         #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin"])]
         disposable: bool,
+        /// Boot once from a trusted PXE server on the guest's saved bridge or tap (Linux x86-64 QEMU BIOS).
+        #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin", "disposable"])]
+        pxe: bool,
     },
     /// Install a catalog image that has a guided recipe, or stock English (United States) Windows 11 media (x64 on Linux, Arm64 on an Apple silicon Mac), unattended onto a new disk. Read one password line from a pipe.
     Install {
@@ -613,7 +616,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Work with QEMU disk snapshots (covering the system disk, attached data disks, UEFI variables and portable hardware settings while powered off), or on Windows full copies of a powered-off Hyper-V disk. On a running single-disk Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to. Describe takes --description. Both need a powered-off guest.
+    /// Work with QEMU disk snapshots (covering the system disk, attached data disks, UEFI variables and portable hardware settings while powered off), or on Windows full copies of a powered-off Hyper-V disk. On a running single-disk Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to. Create accepts an optional --description and describe takes --description. A description or rename needs a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,
@@ -621,7 +624,7 @@ enum Command {
         /// New name for rename.
         #[arg(long)]
         to: Option<String>,
-        /// Snapshot description for describe. An empty string removes it.
+        /// Optional for create and required for describe. An empty string removes an existing description.
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
@@ -976,6 +979,9 @@ struct Options {
     /// (PulseAudio or PipeWire on Linux, CoreAudio on macOS). Playback-only unless `--microphone true` is also set.
     #[arg(long)]
     sound: Option<bool>,
+    /// default or ac97. AC97 is a legacy card for an x86 or x86-64 QEMU disk guest when sound is on.
+    #[arg(long)]
+    sound_model: Option<boxcraft_engine::SoundModel>,
     /// true or false. Share the host microphone with a QEMU disk guest (Linux and macOS, requires `--sound true`).
     /// Off by default; turn off and restart the guest to revoke access.
     #[arg(long)]
@@ -1189,6 +1195,7 @@ impl Options {
             },
             serial: self.serial.unwrap_or(current.serial),
             sound: self.sound.unwrap_or(current.sound),
+            sound_model: self.sound_model.unwrap_or(current.sound_model),
             microphone: match self.microphone {
                 Some(value) => value,
                 None if !self.sound.unwrap_or(current.sound) => false,
@@ -1643,11 +1650,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             };
             json!({"id":id,"floppy":manager.floppy(id)?,"changed_in_running_guest":changed})
         }
-        Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable } => {
+        Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable, pxe } => {
             let manager = open()?;
             let devices = boxcraft_engine::Passthrough { usb, gpu };
             let resumed = !disposable && manager.is_suspended(id);
-            let session = if disposable {
+            let session = if pxe {
+                manager.start_pxe(id, &devices)?
+            } else if disposable {
                 manager.start_foreground_disposable(id, &devices)?
             } else if passphrase_stdin {
                 manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
@@ -1675,7 +1684,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            let boot = start_boot_label(disposable, resumed, installer.is_some());
+            let boot = if pxe { "network" } else { start_boot_label(disposable, resumed, installer.is_some()) };
             let mut result = json!({"id":id,"state":manager.machine_state(id)?,"boot":boot});
             if disposable {
                 result["disposable"] = json!(true);
@@ -2020,8 +2029,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Snapshot { id, action, name, to, description, confirm } => {
             let mut manager = open()?;
-            if description.is_some() && !matches!(action, Snapshot::Describe) {
-                return Err("Only describe takes --description".into());
+            if description.is_some() && !matches!(action, Snapshot::Create | Snapshot::Describe) {
+                return Err("Only create and describe take --description".into());
             }
             if matches!(action, Snapshot::Describe) {
                 if to.is_some() {
@@ -2041,7 +2050,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     Snapshot::Delete if confirm => SnapshotAction::Delete,
                     _ => return Err("This operation discards data. Add --confirm to continue.".into()),
                 };
-                manager.snapshot(id, name.as_deref().ok_or("Enter a snapshot name")?, op)?;
+                let name = name.as_deref().ok_or("Enter a snapshot name")?;
+                if let Some(text) = description.as_deref() {
+                    manager.snapshot_with_description(id, name, text)?;
+                } else {
+                    manager.snapshot(id, name, op)?;
+                }
             } else if name.is_some() {
                 return Err("List does not take a snapshot name".into());
             }
