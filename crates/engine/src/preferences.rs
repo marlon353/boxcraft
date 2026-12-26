@@ -15,8 +15,44 @@ pub struct Preferences {
     pub new_machines: NewMachines,
     pub closing: Closing,
     pub console: ConsoleInput,
+    pub activity: ActivityPreferences,
     pub confirmations: Confirmations,
     pub library: LibraryChoice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityPreferences {
+    pub interval: ActivityInterval,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActivityInterval {
+    #[default]
+    ThreeSeconds,
+    FiveSeconds,
+    TenSeconds,
+}
+
+impl ActivityInterval {
+    pub const ALL: [Self; 3] = [Self::ThreeSeconds, Self::FiveSeconds, Self::TenSeconds];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThreeSeconds => "3 seconds",
+            Self::FiveSeconds => "5 seconds",
+            Self::TenSeconds => "10 seconds",
+        }
+    }
+
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(match self {
+            Self::ThreeSeconds => 3,
+            Self::FiveSeconds => 5,
+            Self::TenSeconds => 10,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -73,16 +109,63 @@ pub struct Closing {
     pub running_guests: OnClose,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsoleScaling {
+    #[default]
+    Always,
+    FullScreenOnly,
+    Never,
+}
+
+impl ConsoleScaling {
+    pub const ALL: [Self; 3] = [Self::Always, Self::FullScreenOnly, Self::Never];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::FullScreenOnly => "Only in full screen",
+            Self::Never => "Never",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsoleReleaseShortcut {
+    #[default]
+    CtrlAlt,
+    CtrlAltShift,
+}
+
+impl ConsoleReleaseShortcut {
+    pub const ALL: [Self; 2] = [Self::CtrlAlt, Self::CtrlAltShift];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAlt => "Ctrl+Alt",
+            Self::CtrlAltShift => "Ctrl+Alt+Shift",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConsoleInput {
     /// A click on the guest display gives the guest the keyboard and pointer. Off: only the capture key does.
     pub capture_on_click: bool,
+    /// When to fit the image by default, unless the user picks a view for this console.
+    pub scaling: ConsoleScaling,
+    pub release_shortcut: ConsoleReleaseShortcut,
 }
 
 impl Default for ConsoleInput {
     fn default() -> Self {
-        Self { capture_on_click: true }
+        Self {
+            capture_on_click: true,
+            scaling: ConsoleScaling::default(),
+            release_shortcut: ConsoleReleaseShortcut::default(),
+        }
     }
 }
 
@@ -441,6 +524,36 @@ mod tests {
     }
 
     #[test]
+    fn console_release_shortcut_keeps_old_preferences_and_round_trips() {
+        let mut old: Preferences =
+            serde_json::from_value(serde_json::json!({"console":{"capture_on_click":false}})).unwrap();
+        old.new_machines.memory_mib = 512;
+        assert_eq!(old.json()["console"]["release_shortcut"], "ctrl-alt");
+        let mut store = PreferenceStore::in_memory();
+        store.replace(old.with_text("console.release_shortcut", "ctrl-alt-shift").unwrap()).unwrap();
+        assert_eq!(store.get().json()["console"]["release_shortcut"], "ctrl-alt-shift");
+        assert_eq!(
+            store.get().reset(Some("console.release_shortcut")).unwrap().json()["console"]["release_shortcut"],
+            "ctrl-alt"
+        );
+        assert!(store.get().with_text("console.release_shortcut", "not-a-choice").is_err());
+    }
+
+    #[test]
+    fn console_scaling_opens_old_preferences_and_round_trips_each_choice() {
+        let old: Preferences =
+            serde_json::from_value(serde_json::json!({"console":{"capture_on_click":false}})).unwrap();
+        assert_eq!(old.json()["console"]["scaling"], "always");
+        assert!(!old.console.capture_on_click);
+        for word in ["always", "full-screen-only", "never"] {
+            let mut base = old.clone();
+            base.new_machines.memory_mib = 512;
+            let next = base.with_text("console.scaling", word).unwrap();
+            assert_eq!(next.json()["console"]["scaling"], word);
+        }
+    }
+
+    #[test]
     fn a_change_is_read_back_and_keys_this_version_does_not_know_stay_in_the_file() {
         let folder = tempfile::tempdir().unwrap();
         // A newer BoxCraft, or the user, wrote a section, a key and a comment this version has no field for.
@@ -479,6 +592,22 @@ mod tests {
             .filter_map(|entry| std::fs::read_to_string(entry.unwrap().path()).ok())
             .collect();
         assert!(kept.iter().any(|text| text == damaged), "{kept:?}");
+    }
+
+    #[test]
+    fn overview_sampling_interval_keeps_old_preferences_and_round_trips() {
+        let mut old: Preferences =
+            serde_json::from_value(serde_json::json!({"console":{"capture_on_click":false}})).unwrap();
+        old.new_machines.memory_mib = 512;
+        assert_eq!(old.json()["activity"]["interval"], "three-seconds");
+        let mut store = PreferenceStore::in_memory();
+        store.replace(old.with_text("activity.interval", "ten-seconds").unwrap()).unwrap();
+        assert_eq!(store.get().json()["activity"]["interval"], "ten-seconds");
+        assert_eq!(
+            store.get().reset(Some("activity.interval")).unwrap().json()["activity"]["interval"],
+            "three-seconds"
+        );
+        assert!(store.get().with_text("activity.interval", "not-a-choice").is_err());
     }
 
     #[test]

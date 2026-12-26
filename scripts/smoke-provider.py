@@ -91,6 +91,10 @@ def main():
         assert started["id"] == machine, started
         pidfile = disk.with_name("qemu.pid")
         pid = int(pidfile.read_text())
+        if report["host"].get("qemu", {}).get("seccomp_sandbox") is True:
+            proc_status = Path(f"/proc/{pid}/status").read_text()
+            assert "NoNewPrivs:\t1\n" in proc_status, proc_status
+            assert "Seccomp:\t2\n" in proc_status, proc_status
         reconnected = provider("status", id=machine)
         assert reconnected == {**before, "state": "running"}, reconnected
         assert int(pidfile.read_text()) == pid

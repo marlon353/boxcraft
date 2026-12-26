@@ -158,7 +158,7 @@ fn same_volume(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// What a new macOS guest of this image is given: at least what the image needs, on Arm64 with NAT.
+/// What a new macOS guest of this image is given: at least what the image needs, on Arm64.
 pub fn suggest_macos(image: &RestoreImage, base: Definition) -> Definition {
     let needs_mib = u32::try_from(image.memory.div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
     Definition {
@@ -169,7 +169,10 @@ pub fn suggest_macos(image: &RestoreImage, base: Definition) -> Definition {
         disk_gib: MACOS_DISK_GIB,
         architecture: Architecture::Aarch64,
         firmware: crate::Firmware::Uefi,
-        network: Network::Nat,
+        network: match base.network {
+            Network::Nat | Network::Disconnected => base.network,
+            _ => Network::Nat,
+        },
         ..base
     }
 }
@@ -378,6 +381,16 @@ mod tests {
         assert!(large.cpus >= 16 && u64::from(large.memory_mib) >= 64 << 10);
         assert!(large.cpus > small.cpus && large.memory_mib > small.memory_mib);
         assert!(small.disk_gib >= MACOS_MIN_DISK_GIB && small.architecture == Architecture::Aarch64);
+    }
+
+    #[test]
+    fn a_macos_image_keeps_the_new_machine_network_preference() {
+        for network in [Network::Nat, Network::Disconnected] {
+            let base = Definition { network, ..Definition::default() };
+            assert_eq!(suggest_macos(&image(2, 4), base).network, network);
+        }
+        let unsupported = Definition { network: Network::HostOnly, ..Definition::default() };
+        assert_eq!(suggest_macos(&image(2, 4), unsupported).network, Network::Nat);
     }
 
     #[test]

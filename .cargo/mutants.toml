@@ -1,4 +1,7 @@
-# Begin with the code that writes an appliance. Expand the list as each new
+# Begin with the code that writes an appliance and the VDI reader. Expand the list as each new
 # area has a useful baseline and runs in a reasonable time on its own.
-examine_globs = ["crates/io/src/appliance/export.rs"]
+examine_globs = [
+    "crates/io/src/appliance/export.rs",
+    "crates/io/src/appliance/vdi.rs",
+]
 minimum_test_timeout = 20

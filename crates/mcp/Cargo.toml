@@ -16,5 +16,8 @@ craft-mcp-server.workspace = true
 craft-png.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+
 [dev-dependencies]
 tempfile.workspace = true

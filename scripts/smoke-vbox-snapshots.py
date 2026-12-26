@@ -52,9 +52,9 @@ def attachment(ident):
     return f'<StorageControllers><StorageController name="SATA" type="AHCI"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{{{ident}}}"/></AttachedDevice></StorageController></StorageControllers>'
 
 
-def snapshot(name, ident, disk, children=""):
+def snapshot(name, ident, disk, children="", ram_mib=1024):
     nesting = f"<Snapshots>{children}</Snapshots>" if children else ""
-    return f'<Snapshot uuid="{{{ident}}}" name="{name}"><Hardware><CPU count="2"/><Memory RAMSize="1024"/></Hardware>{attachment(disk)}{nesting}</Snapshot>'
+    return f'<Snapshot uuid="{{{ident}}}" name="{name}"><Hardware><CPU count="2"/><Memory RAMSize="{ram_mib}"/></Hardware>{attachment(disk)}{nesting}</Snapshot>'
 
 
 def medium(ident, file, children=""):
@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="boxcraft-vbox-snapshots-") as tmp:
     vdi(snapshots / "b.vdi", b, rc, (base, rb), [0, free, free], [68])
     vdi(snapshots / "work.vdi", work, rw, (a, ra), [free, 0, free], [69])
     registry = medium(base, "base.vdi", medium(a, "Snapshots/a.vdi", medium(work, "Snapshots/work.vdi")) + medium(b, "Snapshots/b.vdi"))
-    tree = snapshot("Base", root_id, base, snapshot("Branch A", a_id, a) + snapshot("Branch B", b_id, b))
+    tree = snapshot("Base", root_id, base, snapshot("Branch A", a_id, a) + snapshot("Branch B", b_id, b), ram_mib=512)
     xml = f'<VirtualBox xmlns="http://www.virtualbox.org/" version="1.20-linux"><Machine name="Branching VM" currentSnapshot="{{{a_id}}}" snapshotFolder="Snapshots"><MediaRegistry><HardDisks>{registry}</HardDisks></MediaRegistry><Platform architecture="x86"><CPU count="2"/></Platform><Hardware><Memory RAMSize="1024"/></Hardware>{attachment(work)}{tree}</Machine></VirtualBox>'
     vbox = root / "branching.vbox"
     vbox.write_text(xml)
@@ -124,9 +124,12 @@ with tempfile.TemporaryDirectory(prefix="boxcraft-vbox-snapshots-") as tmp:
     print("Imported snapshot listing:", listed)
     verify([65, 69, 67])
     boot(65)
-    for name, values in [("Base", [65, 66, 0]), ("Branch B", [68, 66, 0]), ("Branch A", [65, 0, 67])]:
+    for name, values, expected_ram in [("Base", [65, 66, 0], 512), ("Branch B", [68, 66, 0], 1024), ("Branch A", [65, 0, 67], 1024)]:
         listing("restore", name, "--confirm")
         verify(values)
+        machines = json.loads(subprocess.check_output([*launch, "list"]))
+        current_machine = next(m for m in machines if m["id"] == ident)
+        assert current_machine["config"]["memory_mib"] == expected_ram, (name, current_machine["config"]["memory_mib"], expected_ram)
         boot(values[0])
     listing("rename", "Branch B", "--to", "Alternate")
     listing("delete", "Base", "--confirm")
@@ -152,7 +155,11 @@ with tempfile.TemporaryDirectory(prefix="boxcraft-vbox-snapshots-") as tmp:
     denied = subprocess.run([*launch, "import-virtualbox", vbox, "--name", "Missing child", "--architecture", "x86_64", "--trust-source"], capture_output=True)
     assert denied.returncode != 0
     (snapshots / "missing.vdi").rename(current)
-    for tag, bad in [("online", xml.replace("<Snapshot ", '<Snapshot stateFile="ram.sav" ', 1)), ("historical RAM", xml.replace("RAMSize=\"1024\"", "RAMSize=\"2048\"", 1)), ("traversal", xml.replace("Snapshots/work.vdi", "../work.vdi"))]:
+    for tag, bad in [
+        ("online", xml.replace("<Snapshot ", '<Snapshot stateFile="ram.sav" ', 1)),
+        ("historical firmware", xml.replace('<Hardware><CPU count="2"/>', '<Hardware><Firmware type="EFI"/><CPU count="2"/>', 1)),
+        ("traversal", xml.replace("Snapshots/work.vdi", "../work.vdi")),
+    ]:
         vbox.write_text(bad)
         denied = subprocess.run([*launch, "import-virtualbox", vbox, "--name", tag, "--architecture", "x86_64", "--trust-source"], capture_output=True)
         assert denied.returncode != 0, tag

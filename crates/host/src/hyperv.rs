@@ -4,6 +4,8 @@ use super::Frame;
 #[cfg(target_os = "windows")]
 use super::{Console, Control, Notice};
 #[cfg(target_os = "windows")]
+use crate::console::FrameSlot;
+#[cfg(target_os = "windows")]
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "windows")]
 use std::process::{Child, ChildStdout};
@@ -16,7 +18,7 @@ pub(crate) fn attach(child: &mut Child) -> Result<Console, String> {
     let mut stdin = child.stdin.take().ok_or("The Hyper-V console has no input")?;
     let (tx, rx) = mpsc::sync_channel::<Control>(256);
     let (notices, events) = mpsc::channel();
-    let frame = Arc::new(Mutex::new(None));
+    let frame = Arc::new(Mutex::new(FrameSlot::default()));
     let slot = Arc::clone(&frame);
     // The writer reports a refused copy on the same channel the reader
     // reports the guest on, so a copy the console said was sending is
@@ -118,7 +120,7 @@ fn pointer(held: &mut u8, x: u16, y: u16, buttons: u8) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn read(stdout: ChildStdout, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<Notice>) {
+fn read(stdout: ChildStdout, slot: &Mutex<FrameSlot>, notices: &mpsc::Sender<Notice>) {
     let mut input = BufReader::with_capacity(1 << 20, stdout);
     let mut line = String::new();
     loop {
@@ -142,7 +144,7 @@ fn read(stdout: ChildStdout, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender
                 if let Some(frame) = decode(width, height, &raw)
                     && let Ok(mut slot) = slot.lock()
                 {
-                    *slot = Some(frame);
+                    slot.publish_full(frame);
                 }
             }
             Some("N") => {
@@ -188,7 +190,7 @@ pub(crate) fn guest(line: &str) -> crate::GuestInfo {
         .take(16)
         .map(|ip| ip.to_string())
         .collect();
-    crate::GuestInfo { os, hostname, addresses }
+    crate::GuestInfo { os, hostname, addresses, ..Default::default() }
 }
 
 #[test]

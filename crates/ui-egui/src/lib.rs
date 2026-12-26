@@ -19,6 +19,7 @@ mod macos;
 mod manager;
 mod media_library;
 mod network;
+mod networks;
 mod preferences;
 pub use preferences::{open_library, open_library_for_profile, path_overlaps_any};
 mod raw;
@@ -126,6 +127,13 @@ enum Pick {
     Installer(Option<MachineId>),
     /// A floppy image for the open settings, or for the drive of the running machine named here.
     Floppy(Option<MachineId>),
+    /// Where a file or folder copied from a running guest through qemu-guest-agent is saved on the host.
+    FetchGuest {
+        id: MachineId,
+        guest_path: String,
+        suggested_name: String,
+        kind: console::TransferKind,
+    },
     Appliance,
     /// A machine or disk made elsewhere, to review before it is imported.
     Existing,
@@ -152,6 +160,7 @@ pub struct Desktop {
     #[cfg(target_os = "macos")]
     native_menu: Option<craft_menu::NativeMenu>,
     nightly: Option<NightlyConfig>,
+    display_version: &'static str,
     manager: Manager,
     host: Host,
     remote: remote::Page,
@@ -177,6 +186,8 @@ pub struct Desktop {
     remove_when_off: Option<RemoveWhenOff>,
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
+    /// Cached driver/guest-tools rollback readiness for the selected machine so `details` does not probe sockets every frame.
+    rollback: Option<RollbackCache>,
     message: String,
     /// The status line as it was last read out, so a new one is announced once.
     announced: String,
@@ -194,6 +205,8 @@ pub struct Desktop {
     catalog: Option<download::Catalog>,
     /// The Disks and media page, shown in place of the selected machine.
     files: Option<media_library::Page>,
+    /// The library Virtual networks page, shown in place of the selected machine (or over Settings).
+    networks: Option<networks::Page>,
     devices: Option<Vec<Device>>,
     selected_devices: Passthrough,
     about: bool,
@@ -222,6 +235,21 @@ pub struct Desktop {
 /// A machine name and how its start went.
 type AutostartResults = std::sync::mpsc::Receiver<(String, Result<(), String>)>;
 
+/// Cache key and engine guidance for the selected machine's driver/guest-tools rollback section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RollbackKey {
+    id: MachineId,
+    status: &'static str,
+    attached: bool,
+    data_disks: usize,
+    tpm: bool,
+}
+
+struct RollbackCache {
+    key: RollbackKey,
+    guidance: boxcraft_engine::DriverRollbackGuidance,
+}
+
 /// The status line for the machines started when the window opened.
 fn autostart_line(started: &[String], failed: &[String]) -> String {
     let mut parts = Vec::new();
@@ -243,6 +271,19 @@ fn the_autostart_line_names_what_started_and_every_failure() {
     );
 }
 
+fn should_sample_console_exposure(persistent_host: bool, apple_managed_host: bool, persistent_session: bool) -> bool {
+    (persistent_host || apple_managed_host) && persistent_session
+}
+
+#[test]
+fn console_exposure_sampling_runs_on_linux_and_apple_silicon_persistent_sessions() {
+    assert!(should_sample_console_exposure(true, false, true));
+    assert!(should_sample_console_exposure(false, true, true));
+    assert!(!should_sample_console_exposure(false, false, true));
+    assert!(!should_sample_console_exposure(true, false, false));
+    assert!(!should_sample_console_exposure(false, true, false));
+}
+
 impl Desktop {
     /// A desktop on the default preferences, saved nowhere: what a test or an embedding starts with.
     pub fn new(ctx: &Context, manager: Manager, installer: Option<PathBuf>) -> Self {
@@ -258,6 +299,12 @@ impl Desktop {
         note: Option<String>,
     ) -> Self {
         Self::with_profile(ctx, manager, installer, preferences, note, None)
+    }
+
+    /// Set the stable About version shown by the packaged desktop.
+    pub fn with_display_version(mut self, version: &'static str) -> Self {
+        self.display_version = version;
+        self
     }
 
     /// A desktop configured for either stable or an isolated nightly profile.
@@ -304,6 +351,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             native_menu: Self::install_native_menu(&ctx, nightly.is_some()),
             nightly,
+            display_version: env!("CARGO_PKG_VERSION"),
             starts: manager.last_starts(),
             manager,
             host: Host::probe(),
@@ -321,6 +369,7 @@ impl Desktop {
             confirm_power: None,
             remove_when_off: None,
             meter: Default::default(),
+            rollback: None,
             message: String::new(),
             announced: String::new(),
             media: HashMap::new(),
@@ -331,6 +380,7 @@ impl Desktop {
             views: HashMap::new(),
             catalog: None,
             files: None,
+            networks: None,
             devices: None,
             selected_devices: Passthrough::default(),
             about: false,
@@ -372,7 +422,9 @@ impl Desktop {
         desktop.media = kept.filter_map(|m| Some((m.id, manager.optical(m.id).ok()??))).collect();
         desktop.start_with_preferences(note);
         if let Some(iso) = installer {
-            desktop.editor = Some(Editor::new(None, desktop.new_machine()));
+            let mut editor = Editor::new(None, desktop.new_machine());
+            editor.virtual_networks = desktop.manager.networks().to_vec();
+            desktop.editor = Some(editor);
             desktop.attach(None, iso);
         }
         desktop
@@ -433,6 +485,7 @@ impl Desktop {
         self.selected_devices = Passthrough::default();
         self.catalog = None;
         self.files = None;
+        self.networks = None;
         self.about = false;
         self.preferences.open = false;
         self.shortcuts = false;
@@ -441,6 +494,7 @@ impl Desktop {
         self.confirm_delete_files = None;
         self.confirm_power = None;
         self.meter = Default::default();
+        self.rollback = None;
         self.message.clear();
     }
 
@@ -687,6 +741,7 @@ impl Desktop {
         self.page.is_none()
             && self.job.is_none()
             && self.files.is_none()
+            && self.networks.is_none()
             && self.catalog.is_none()
             && !self.about
             && self.existing.is_none()
@@ -736,6 +791,7 @@ impl Desktop {
     /// Put another disk, or none, in the drive of the running machine and remember it. The write
     /// protection chosen in Settings is kept.
     fn swap_floppy(&mut self, id: MachineId, image: Option<PathBuf>) {
+        self.rollback = None;
         let writable = self.manager.floppy(id).ok().flatten().is_some_and(|floppy| floppy.writable);
         let name = image.as_ref().and_then(|image| image.file_name()).map(|name| name.to_string_lossy().into_owned());
         let text = match self.manager.set_floppy(id, image.as_deref().map(|image| (image, writable))) {
@@ -810,7 +866,6 @@ impl Desktop {
                 grow = Some(std::mem::replace(&mut config.disk_gib, current));
             }
             // An attached disk's variables file belongs to its firmware build. Changing that is its own step.
-            let mut secure_boot = None;
             if editor.fixed_disk && config.secure_boot != secure {
                 if !editor.replace_variables {
                     return Err(editor::Refused {
@@ -818,11 +873,9 @@ impl Desktop {
                         field: Some(editor::Field::SecureBoot),
                     });
                 }
-                secure_boot = Some(std::mem::replace(&mut config.secure_boot, secure));
-            }
-            self.manager.update(id, config)?;
-            if let Some(mode) = secure_boot {
-                self.manager.set_secure_boot(id, mode, true)?;
+                self.manager.update_with_secure_boot(id, config, true)?;
+            } else {
+                self.manager.update(id, config)?;
             }
             id
         } else {
@@ -985,13 +1038,17 @@ impl Desktop {
             self.storage_page(ui);
         } else if self.files.is_some() {
             self.media_library_page(ui);
+        } else if self.networks.is_some() {
+            self.virtual_networks_page(ui);
         } else if let Some(catalog) = &mut self.catalog {
             match catalog.show(ui, self.manager.path().with_file_name("Media")) {
                 Some(download::Event::Close) => self.catalog = None,
                 Some(download::Event::Use { path, pinned }) => {
                     self.catalog = None;
                     if self.editor.is_none() {
-                        self.editor = Some(Editor::new(None, self.new_machine()));
+                        let mut editor = Editor::new(None, self.new_machine());
+                        editor.virtual_networks = self.manager.networks().to_vec();
+                        self.editor = Some(editor);
                     }
                     self.attach(None, path);
                     self.message = if pinned {
@@ -1019,7 +1076,7 @@ impl Desktop {
                 }
                 None => {
                     heading(ui, "About BoxCraft");
-                    Text::new(format!("Version {}   ·   Experimental build", env!("CARGO_PKG_VERSION"))).show(ui);
+                    Text::new(format!("Version {}   ·   Experimental build", self.display_version)).show(ui);
                 }
             }
             let engines = match &self.host.qemu {
@@ -1123,6 +1180,18 @@ impl ShellApp for Desktop {
                                     editor.floppy = Some((path, writable));
                                 }
                             }
+                            Pick::FetchGuest { id, guest_path, suggested_name, kind } => {
+                                let dest = match kind {
+                                    console::TransferKind::File => path,
+                                    console::TransferKind::Directory => path.join(&suggested_name),
+                                };
+                                match self.session.iter_mut().chain(&mut self.parked).find(|active| active.id == id) {
+                                    Some(active) => {
+                                        active.start_fetch(self.manager.path(), guest_path, dest, kind, ctx)
+                                    }
+                                    None => self.message = "The guest is no longer running.".into(),
+                                }
+                            }
                             Pick::Appliance => self.preview_appliance(path),
                             Pick::Existing => self.review_existing(path),
                             Pick::Export => {
@@ -1183,6 +1252,20 @@ impl ShellApp for Desktop {
             Some((id, false)) => self.swap_floppy(id, None),
             None => {}
         }
+        if let Some((id, req)) =
+            self.session.as_mut().and_then(|active| Some((active.id, active.fetch_request.take()?)))
+        {
+            let dialog = match req.kind {
+                console::TransferKind::File => {
+                    FileDialog::save().title("Save file from guest").file_name(req.suggested_name.clone())
+                }
+                console::TransferKind::Directory => FileDialog::folder().title("Choose parent folder for guest folder"),
+            };
+            self.dialogs.ask(
+                dialog,
+                Pick::FetchGuest { id, guest_path: req.guest_path, suggested_name: req.suggested_name, kind: req.kind },
+            );
+        }
         #[cfg(target_os = "macos")]
         self.poll_native_menu(ctx);
         self.poll_storage(ctx);
@@ -1241,6 +1324,8 @@ impl Desktop {
                     }
                 } else if self.manager.is_suspended(active.id) {
                     drives::SUSPENDED.into()
+                } else if active.session.disposable() {
+                    disposable_end_message(self.manager.finish_disposable(active.id)).into()
                 } else if active.session.has_disk() {
                     "Machine powered off. Changes are saved on the virtual disk.".into()
                 } else {
@@ -1248,15 +1333,18 @@ impl Desktop {
                 }
             }
             Ok(Some(status)) => {
-                self.message = match active.start_error() {
+                let cleaned = !active.session.disposable() || self.manager.finish_disposable(active.id);
+                let base = match active.start_error() {
                     Some(reason) => reason.to_owned(),
                     None => format!("Console ended ({status}). Check firmware, device access and media."),
-                }
+                };
+                self.message = disposable_error_message(base, cleaned);
             }
             Err(err) => self.message = err.to_string(),
         }
         active.finished(ctx);
         let ended = active.id;
+        self.rollback = None;
         self.next_probe = None;
         if self.remove_when_off.is_some_and(|pending| pending.id == ended) {
             self.remove_stopped();
@@ -1285,9 +1373,11 @@ impl Desktop {
         if let Some(running) = &mut self.session
             && running.visible
         {
-            if PERSISTENT_HOST && running.session.persistent() {
+            if should_sample_console_exposure(PERSISTENT_HOST, APPLE_MANAGED_HOST, running.session.persistent()) {
                 // Keep sampling while the console shows, so its status line can say when the guest is exposed.
-                let sample = running.meter.sample(ui.ctx(), &self.manager, running.id);
+                // The overview preference must not slow down the remote display exposure warning.
+                let interval = boxcraft_engine::ActivityInterval::default().duration();
+                let sample = running.meter.sample(ui.ctx(), &self.manager, running.id, interval);
                 running.exposed = sample.and_then(|sample| sample.remote_display.clone());
             } else {
                 running.meter = Default::default();
@@ -1302,7 +1392,18 @@ impl Desktop {
                 let socket = self.manager.get(running.id).is_ok_and(|m| m.config.serial == Serial::Socket);
                 running.serial_socket = Some(socket && self.manager.serial_port(running.id).is_ok());
             }
-            running.show(ui, self.manager.path(), view);
+            if running.microphone_shared.is_none() {
+                let qemu_disk = running.session.persistent()
+                    && running.session.has_disk()
+                    && !running.session.installing()
+                    && (PERSISTENT_HOST
+                        || self.manager.disk_engine(running.id) == Some(boxcraft_engine::DiskEngine::Qemu));
+                let shared =
+                    qemu_disk && self.manager.get(running.id).is_ok_and(|m| m.config.sound && m.config.microphone);
+                running.microphone_shared = Some(shared);
+            }
+            running.show(ui, self.manager.path(), view, self.preferences.get().console.scaling);
+            self.dialogs.show_pending::<eframe::Frame>(None);
             return;
         }
         let mut toolbar_frame = egui::Frame::side_top_panel(ui.style());
@@ -1496,6 +1597,33 @@ struct RemoveWhenOff {
 
 /// How long a disk to be trashed may stay held after its guest has stopped before the removal is given up.
 const RELEASE_WAIT: Duration = Duration::from_secs(30);
+
+fn disposable_end_message(cleaned: bool) -> &'static str {
+    if cleaned {
+        "Disposable session ended. Disk, UEFI and TPM changes were discarded."
+    } else {
+        "Disposable session ended. Its temporary files could not be deleted yet. The machine's disks are unchanged, and the next start deletes them."
+    }
+}
+
+fn disposable_error_message(base: String, cleaned: bool) -> String {
+    if cleaned {
+        base
+    } else {
+        format!(
+            "{base} Temporary disposable files could not be deleted yet. The machine's disks are unchanged, and the next start deletes them."
+        )
+    }
+}
+
+#[test]
+fn disposable_end_message_distinguishes_confirmed_cleanup_from_leftovers() {
+    assert!(disposable_end_message(true).contains("discarded"));
+    assert!(disposable_end_message(false).contains("could not be deleted yet"));
+    assert_eq!(disposable_error_message("boom".into(), true), "boom");
+    let kept = disposable_error_message("boom".into(), false);
+    assert!(kept.starts_with("boom ") && kept.contains("could not be deleted yet"), "{kept}");
+}
 
 fn action(ui: &mut Ui, text: &'static str, icon: &'static str, variant: Variant) -> bool {
     Button::new(text).icon(IconId::new(icon)).variant(variant).show(ui).clicked()

@@ -1,5 +1,5 @@
-//! NAT preferences persist independently from the currently selected network mode.
-use super::{DiskEngine, Error, Forward, MachineId, Manager};
+//! NAT preferences and library-defined virtual networks.
+use super::{DiskEngine, Error, Forward, Machine, MachineId, Manager, Network, VirtualNetwork};
 
 /// Where QEMU runs disk guests with its user-mode network, which forwards loopback ports to the guest.
 const FORWARDING_HOST: bool =
@@ -31,6 +31,111 @@ impl Manager {
         let mut next = self.library.clone();
         let machine = next.machines.iter_mut().find(|m| m.id == id).ok_or(Error::Missing(id))?;
         machine.forwards = forwards;
+        self.commit(next)
+    }
+
+    /// All named virtual networks defined in this library.
+    pub fn networks(&self) -> &[VirtualNetwork] {
+        &self.library.networks
+    }
+
+    /// Look up one named virtual network case-insensitively.
+    pub fn network(&self, name: &str) -> Option<&VirtualNetwork> {
+        self.library.network(name)
+    }
+
+    /// Machines attached to the named virtual network.
+    pub fn network_machines(&self, name: &str) -> Vec<&Machine> {
+        self.library
+            .machines
+            .iter()
+            .filter(|m| m.config.network == Network::Named && m.config.virtual_network.eq_ignore_ascii_case(name))
+            .collect()
+    }
+
+    /// Create a named virtual network in the library after validating subnets, DHCP, DNS and overlaps.
+    pub fn create_network(&mut self, network: VirtualNetwork) -> Result<VirtualNetwork, Error> {
+        network.validate().map_err(boxcraft_io::Error::from)?;
+        let mut next = self.library.clone();
+        next.networks.push(network.clone());
+        self.commit(next)?;
+        Ok(network)
+    }
+
+    /// Edit (and optionally rename) an existing named virtual network. Refused while any attached guest runs.
+    pub fn update_network(&mut self, existing_name: &str, updated: VirtualNetwork) -> Result<VirtualNetwork, Error> {
+        updated.validate().map_err(boxcraft_io::Error::from)?;
+        let Some(index) = self.library.networks.iter().position(|n| n.name.eq_ignore_ascii_case(existing_name)) else {
+            return Err(Error::ManagedDisk(format!("Virtual network {existing_name} was not found")));
+        };
+        let canonical = self.library.networks[index].name.clone();
+        let mut attached: Vec<(MachineId, String)> =
+            self.network_machines(&canonical).into_iter().map(|m| (m.id, m.config.name.clone())).collect();
+        attached.sort_by_key(|(id, _)| *id);
+        if let Some((_, running_name)) = attached.iter().find(|(id, _)| self.is_running(*id)) {
+            return Err(Error::ManagedDisk(format!(
+                "Power off {running_name} before editing virtual network {canonical}"
+            )));
+        }
+        let mut _leases = Vec::with_capacity(attached.len());
+        for (id, _) in &attached {
+            _leases.push(self.edit_guard(*id)?);
+        }
+        let mut next = self.library.clone();
+        next.networks[index] = updated.clone();
+        if !canonical.eq_ignore_ascii_case(&updated.name) || canonical != updated.name {
+            for machine in &mut next.machines {
+                if machine.config.virtual_network.eq_ignore_ascii_case(&canonical) {
+                    machine.config.virtual_network = updated.name.clone();
+                }
+            }
+        }
+        self.commit(next)?;
+        Ok(updated)
+    }
+
+    /// Start or stop a named virtual network. Stopping is refused while any attached guest is running.
+    pub fn set_network_active(&mut self, name: &str, active: bool) -> Result<VirtualNetwork, Error> {
+        let Some(index) = self.library.networks.iter().position(|n| n.name.eq_ignore_ascii_case(name)) else {
+            return Err(Error::ManagedDisk(format!("Virtual network {name} was not found")));
+        };
+        let canonical = self.library.networks[index].name.clone();
+        let mut _leases = Vec::new();
+        if !active {
+            let mut attached: Vec<(MachineId, String)> =
+                self.network_machines(&canonical).into_iter().map(|m| (m.id, m.config.name.clone())).collect();
+            attached.sort_by_key(|(id, _)| *id);
+            if let Some((_, running_name)) = attached.iter().find(|(id, _)| self.is_running(*id)) {
+                return Err(Error::ManagedDisk(format!(
+                    "Power off {running_name} before stopping virtual network {canonical}"
+                )));
+            }
+            for (id, _) in &attached {
+                _leases.push(self.edit_guard(*id)?);
+            }
+        }
+        let mut next = self.library.clone();
+        next.networks[index].active = active;
+        let updated = next.networks[index].clone();
+        self.commit(next)?;
+        Ok(updated)
+    }
+
+    /// Delete a named virtual network. Refused while any machine still references it.
+    pub fn delete_network(&mut self, name: &str) -> Result<(), Error> {
+        let Some(index) = self.library.networks.iter().position(|n| n.name.eq_ignore_ascii_case(name)) else {
+            return Err(Error::ManagedDisk(format!("Virtual network {name} was not found")));
+        };
+        let canonical = self.library.networks[index].name.clone();
+        let users: Vec<String> = self.network_machines(&canonical).into_iter().map(|m| m.config.name.clone()).collect();
+        if !users.is_empty() {
+            return Err(Error::ManagedDisk(format!(
+                "Virtual network {canonical} is in use by {}. Switch those machines to another network before deleting it.",
+                users.join(", ")
+            )));
+        }
+        let mut next = self.library.clone();
+        next.networks.remove(index);
         self.commit(next)
     }
 
@@ -277,5 +382,127 @@ mod tests {
         let clone = manager.clone_machine(id, "Copy".into()).unwrap();
         assert!(manager.get(clone).unwrap().forwards.is_empty());
         assert_eq!(manager.get(id).unwrap().forwards, [rule]);
+    }
+
+    #[test]
+    fn named_virtual_networks_support_crud_overlap_rejection_rename_and_delete_protection() {
+        use crate::{VirtualNetwork, VirtualNetworkMode};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        assert!(manager.networks().is_empty());
+
+        let lab_a = VirtualNetwork {
+            name: "lab-a".into(),
+            mode: VirtualNetworkMode::Nat,
+            ipv4_subnet: Some("192.168.100.0/24".into()),
+            dhcp_start: Some("192.168.100.20".into()),
+            ipv6_subnet: Some("fd00:100::/64".into()),
+            dns_domain: Some("lab-a.internal".into()),
+            active: true,
+        };
+        let lab_b = VirtualNetwork {
+            name: "lab-b".into(),
+            mode: VirtualNetworkMode::Isolated,
+            ipv4_subnet: Some("192.168.200.0/24".into()),
+            dhcp_start: Some("192.168.200.20".into()),
+            ipv6_subnet: None,
+            dns_domain: None,
+            active: true,
+        };
+        manager.create_network(lab_a.clone()).unwrap();
+        manager.create_network(lab_b.clone()).unwrap();
+        assert_eq!(manager.networks().len(), 2);
+
+        let overlap = VirtualNetwork {
+            name: "bad".into(),
+            ipv4_subnet: Some("192.168.100.0/25".into()),
+            dhcp_start: None,
+            ipv6_subnet: None,
+            dns_domain: None,
+            ..lab_a.clone()
+        };
+        assert!(manager.create_network(overlap).unwrap_err().to_string().contains("overlaps"));
+
+        let vm = manager
+            .create(Definition {
+                name: "Web".into(),
+                network: Network::Named,
+                virtual_network: "lab-a".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(manager.delete_network("lab-a").unwrap_err().to_string().contains("Web"));
+
+        let retained_vm = manager
+            .create(Definition {
+                name: "Standby".into(),
+                network: Network::Nat,
+                virtual_network: "lab-a".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let renamed = VirtualNetwork { name: "subnet-a".into(), ..lab_a };
+        manager.update_network("lab-a", renamed).unwrap();
+        manager.reload().unwrap();
+        assert_eq!(manager.get(vm).unwrap().config.virtual_network, "subnet-a");
+        assert_eq!(manager.get(retained_vm).unwrap().config.virtual_network, "subnet-a");
+
+        // Concurrent writers creating non-overlapping networks both survive conflict rebase.
+        let mut peer_a = Manager::open(Some(path.clone())).unwrap();
+        let mut peer_b = Manager::open(Some(path.clone())).unwrap();
+        peer_a
+            .create_network(VirtualNetwork {
+                name: "peer-a".into(),
+                mode: VirtualNetworkMode::Nat,
+                ipv4_subnet: Some("192.168.210.0/24".into()),
+                dhcp_start: None,
+                ipv6_subnet: None,
+                dns_domain: None,
+                active: true,
+            })
+            .unwrap();
+        peer_b
+            .create_network(VirtualNetwork {
+                name: "peer-b".into(),
+                mode: VirtualNetworkMode::Isolated,
+                ipv4_subnet: Some("192.168.220.0/24".into()),
+                dhcp_start: None,
+                ipv6_subnet: None,
+                dns_domain: None,
+                active: true,
+            })
+            .unwrap();
+        manager.reload().unwrap();
+        assert!(manager.network("peer-a").is_some() && manager.network("peer-b").is_some());
+
+        // Stopping a network whose attachment set changed concurrently is refused as a conflict so leases are rechecked.
+        let mut stale = Manager::open(Some(path.clone())).unwrap();
+        let mut attacher = Manager::open(Some(path.clone())).unwrap();
+        let mut attach_cfg = attacher.get(retained_vm).unwrap().config.clone();
+        attach_cfg.network = Network::Named;
+        attach_cfg.virtual_network = "peer-a".into();
+        attacher.update(retained_vm, attach_cfg).unwrap();
+        assert!(stale.set_network_active("peer-a", false).is_err());
+        let mut detach_cfg = attacher.get(retained_vm).unwrap().config.clone();
+        detach_cfg.network = Network::Nat;
+        detach_cfg.virtual_network.clear();
+        attacher.update(retained_vm, detach_cfg).unwrap();
+        manager.reload().unwrap();
+
+        manager.delete_network("peer-a").unwrap();
+        manager.delete_network("peer-b").unwrap();
+
+        assert!(!manager.set_network_active("subnet-a", false).unwrap().active);
+        assert!(manager.set_network_active("subnet-a", true).unwrap().active);
+
+        let mut cfg = manager.get(vm).unwrap().config.clone();
+        cfg.network = Network::Disconnected;
+        cfg.virtual_network.clear();
+        manager.update(vm, cfg).unwrap();
+        manager.delete_network("subnet-a").unwrap();
+        manager.delete_network("lab-b").unwrap();
+        assert!(manager.networks().is_empty());
+        assert!(!fs::read_to_string(&path).unwrap().contains("networks"));
     }
 }

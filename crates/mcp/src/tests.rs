@@ -87,6 +87,44 @@ fn grants_are_independent_and_checked_again_at_execution() {
 }
 
 #[test]
+fn qemu_guest_watchdog_can_be_enabled_and_cleared_through_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let created = data(&call(
+        &mut server,
+        "create_machine",
+        json!({
+            "name":"Watchdog", "architecture":"x86_64", "memory_mib":512, "watchdog":true
+        }),
+    ));
+    assert_eq!(created["config"]["watchdog"], true);
+    let id = created["id"].clone();
+    let edited = data(&call(&mut server, "edit_machine", json!({"id":id,"watchdog":false})));
+    assert!(edited["config"].get("watchdog").is_none());
+    let reloaded = data(&call(&mut server, "get_machine", json!({"id":id})));
+    assert!(reloaded["config"].get("watchdog").is_none());
+}
+
+#[test]
+fn optical_first_can_be_saved_and_cleared_through_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let created = data(&call(
+        &mut server,
+        "create_machine",
+        json!({
+            "name":"Optical first", "architecture":"x86_64", "memory_mib":512, "boot_order":"optical"
+        }),
+    ));
+    assert_eq!(created["config"]["boot_order"], "optical");
+    let id = created["id"].clone();
+    let edited = data(&call(&mut server, "edit_machine", json!({"id":id,"boot_order":"default"})));
+    assert!(edited["config"].get("boot_order").is_none());
+    let reloaded = data(&call(&mut server, "get_machine", json!({"id":id})));
+    assert!(reloaded["config"].get("boot_order").is_none());
+}
+
+#[test]
 fn one_library_is_shared_with_the_engine_and_read_resources_refresh() {
     let dir = tempfile::tempdir().unwrap();
     let mut reader = Server::new(INFO, library(&dir, false, false));
@@ -507,15 +545,32 @@ fn a_write_session_edits_and_removes_what_it_made_and_the_engine_refuses_the_res
     let settings = explained["settings"].as_array().unwrap();
     assert!(settings.iter().any(|s| s["value"].as_str().is_some_and(|value| value.contains('3'))));
     assert!(settings.iter().all(|s| s["label"].is_string() && s["about"].is_string()));
-    assert_eq!(data(&call(&mut server, "guest_tools", json!({"id":id})))["guest"], edited["config"]["guest"]);
+    let guest_tools = data(&call(&mut server, "guest_tools", json!({"id":id})));
+    assert_eq!(guest_tools["guest"], edited["config"]["guest"]);
+    assert_eq!(guest_tools["rollback"]["checkpoint_supported"], false);
+    assert!(!guest_tools["rollback"]["recovery_steps"].as_array().unwrap().is_empty());
+    assert!(guest_tools["rollback"]["policy_note"].as_str().unwrap().contains("opt-in"));
     // What needs a disk gets the engine's refusal, never an empty success.
     for (name, args) in [
         ("machine_log", json!({"id":id})),
         ("resize_disk", json!({"id":id,"gib":64})),
         ("clone_machine", json!({"id":id,"name":"Copy"})),
+        ("start_machine", json!({"id":id,"disposable":true})),
     ] {
         assert_eq!(call(&mut server, name, args)["result"]["isError"], true, "{name}");
     }
+    // Disposable start validates its boolean flag and refuses combination with an installer ISO.
+    let bad_flag =
+        server.tools().execute("start_machine", &json!({"id":id,"disposable":"yes"})).unwrap_err().to_string();
+    assert!(bad_flag.contains("boolean"), "{bad_flag}");
+    let iso = path("in/installer.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+    let combo = server
+        .tools()
+        .execute("start_machine", &json!({"id":id,"disposable":true,"installer":iso}))
+        .unwrap_err()
+        .to_string();
+    assert!(combo.contains("cannot be combined with installer"), "{combo}");
     assert_eq!(count(&mut server), 1);
     // Port rules and folders are saved only where a host applies them, and cleared anywhere.
     let rules = call(&mut server, "set_forwards", json!({"id":id,"rules":["tcp:2222:22"]}));
@@ -614,6 +669,7 @@ fn the_guest_agent_has_its_own_grant_and_stays_inside_the_roots_and_the_scope() 
             ("guest_exec", json!({"id":id,"command":["uname","-a"],"as_agent_user":true})),
             ("send_file", json!({"id":id,"file":path("in/notes.txt"),"guest_path":"/tmp/notes.txt"})),
             ("fetch_file", json!({"id":id,"guest_path":"/etc/hostname","file":path("out/hostname")})),
+            ("fetch_dir", json!({"id":id,"guest_path":"/tmp/logs","directory":path("out/logs")})),
         ]
     };
     // Every other grant together does not reach the agent.
@@ -641,6 +697,7 @@ fn the_guest_agent_has_its_own_grant_and_stays_inside_the_roots_and_the_scope() 
         }
     }
     assert!(!dir.path().join("out/hostname").exists());
+    assert!(!dir.path().join("out/logs").exists());
     (made.guest_agent, made.machine) = (Scope::Library, None);
     let mut server = Server::new(INFO, made);
     // A command needs the acknowledgement and at least a program.
@@ -660,6 +717,8 @@ fn the_guest_agent_has_its_own_grant_and_stays_inside_the_roots_and_the_scope() 
         ("send_file", json!({"id":id,"file":path("out/notes.txt"),"guest_path":"/tmp/x"}), "read"),
         ("fetch_file", json!({"id":id,"guest_path":"/etc/hostname","file":path("in/hostname")}), "write"),
         ("fetch_file", json!({"id":id,"guest_path":"/etc/hostname","file":path("out/../outside/hostname")}), "write"),
+        ("fetch_dir", json!({"id":id,"guest_path":"/tmp/logs","directory":path("in/logs")}), "write"),
+        ("fetch_dir", json!({"id":id,"guest_path":"/tmp/logs","directory":path("out/../outside/logs")}), "write"),
     ] {
         let refused = call(&mut server, name, args);
         assert!(refused.to_string().contains(&format!("outside the {kind} roots")), "{name}: {refused}");
@@ -825,4 +884,140 @@ fn media_disks_and_bundles_stay_inside_the_roots_and_deletion_needs_confirm() {
     assert_eq!(call(&mut server, "support_bundle", json!({"file":path("out/bundle.zip")}))["result"]["isError"], true);
     assert_eq!(dir.path().join("outside").read_dir().unwrap().count(), 1);
     assert!(!dir.path().join("in/bundle.zip").exists() && !dir.path().join("in/copy.vmdk").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn termination_guard_cleans_up_on_drop_and_on_sigterm() {
+    use super::{SessionCleanup, TerminationGuard, finish_on_signal};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let cleanup = SessionCleanup::new(None);
+    let guard = TerminationGuard::install_with(cleanup.clone(), |_| {}).unwrap();
+    drop(guard);
+
+    let mut exited = None;
+    finish_on_signal(&cleanup, 15, |sig| exited = Some(128 + sig));
+    assert_eq!(exited, Some(143));
+
+    // Spawn a real stdio MCP server child, send SIGTERM while it waits on stdin, and verify
+    // the signal handler catches SIGTERM, runs session cleanup, and exits with 128 + SIGTERM.
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture", "tests::mcp_serve_child_for_sigterm"])
+        .env("BOXCRAFT_SIGTERM_TEST_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut reply = String::new();
+    let mut seen = false;
+    while std::io::BufRead::read_line(&mut stdout, &mut reply).unwrap() > 0 {
+        if reply.contains("\"serverInfo\"") {
+            seen = true;
+            break;
+        }
+        reply.clear();
+    }
+    assert!(seen, "expected initialize reply from child MCP server");
+
+    let status = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    assert!(status.success());
+    let exit = child.wait().unwrap();
+    assert_eq!(exit.code(), Some(143));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "spawned by termination_guard_cleans_up_on_drop_and_on_sigterm"]
+fn mcp_serve_child_for_sigterm() {
+    let dir = std::path::PathBuf::from(std::env::var_os("BOXCRAFT_SIGTERM_TEST_DIR").unwrap());
+    let session = Session {
+        library: Some(dir.join("library.json")),
+        read_roots: vec![dir.clone()],
+        write_roots: vec![dir],
+        ..Default::default()
+    };
+    let _ = super::serve(session);
+}
+
+#[test]
+fn named_virtual_networks_manage_lifecycle_and_respect_grants_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    // Read-only session can list networks, but cannot create/edit/toggle/delete them.
+    let mut readonly = Server::new(INFO, library(&dir, false, false));
+    assert_eq!(data(&call(&mut readonly, "list_networks", json!({})))["networks"], json!([]));
+    for op in ["create_network", "edit_network", "set_network_active", "delete_network"] {
+        assert!(
+            readonly.tools().execute(op, &json!({"name":"lab-a","mode":"nat","active":false,"confirm":true})).is_err(),
+            "{op}"
+        );
+    }
+
+    // Write session creates, edits, attaches, stops/starts, and deletes networks.
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let created = data(&call(
+        &mut server,
+        "create_network",
+        json!({
+            "name": "lab-a",
+            "mode": "nat",
+            "ipv4_subnet": "192.168.100.0/24",
+            "dhcp_start": "192.168.100.20",
+            "dns_domain": "lab.internal"
+        }),
+    ));
+    assert_eq!(created["name"], "lab-a");
+    let vm = data(&call(
+        &mut server,
+        "create_machine",
+        json!({"name": "App", "network": "named", "virtual_network": "lab-a"}),
+    ))["id"]
+        .clone();
+    let listed = data(&call(&mut server, "list_networks", json!({})));
+    assert_eq!(listed["networks"][0]["machines"][0]["id"], vm);
+
+    // Deleting without confirm or while attached is refused.
+    assert_eq!(call(&mut server, "delete_network", json!({"name":"lab-a","confirm":false}))["result"]["isError"], true);
+    assert_eq!(call(&mut server, "delete_network", json!({"name":"lab-a","confirm":true}))["result"]["isError"], true);
+
+    // Edit/rename updates attached machine; stop and start toggle active state.
+    assert_eq!(
+        data(&call(&mut server, "edit_network", json!({"name":"lab-a","rename":"subnet-a","dns_domain":""})))["name"],
+        "subnet-a"
+    );
+    assert_eq!(data(&call(&mut server, "get_machine", json!({"id":vm})))["config"]["virtual_network"], "subnet-a");
+    assert_eq!(
+        data(&call(&mut server, "set_network_active", json!({"name":"subnet-a","active":false})))["active"],
+        false
+    );
+    assert_eq!(
+        data(&call(&mut server, "set_network_active", json!({"name":"subnet-a","active":true})))["active"],
+        true
+    );
+
+    // Single-machine session cannot mutate library-wide networks.
+    let mut single = library(&dir, true, false);
+    single.machine = Some(vm.as_str().unwrap().parse().unwrap());
+    let mut scoped = Server::new(INFO, single);
+    for op in ["create_network", "edit_network", "set_network_active", "delete_network"] {
+        assert!(scoped.tools().execute(op, &json!({"name":"subnet-a","active":false,"confirm":true})).is_err());
+    }
+
+    // Detach machine and delete network cleanly.
+    call(&mut server, "edit_machine", json!({"id":vm,"network":"disconnected","virtual_network":""}));
+    assert_eq!(
+        data(&call(&mut server, "delete_network", json!({"name":"subnet-a","confirm":true})))["deleted"],
+        "subnet-a"
+    );
+    assert_eq!(data(&call(&mut server, "list_networks", json!({})))["networks"], json!([]));
 }

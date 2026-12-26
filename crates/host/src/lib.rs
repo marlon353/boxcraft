@@ -16,13 +16,19 @@ mod keys;
 mod live;
 mod macos;
 pub mod pointer;
+mod sandbox;
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) use console::check_send_file;
-pub use console::{Console, Control, Frame, Notice, Paste, clipboard_text_limit, clipboard_text_too_large};
+pub use console::{
+    Console, Control, DirtyRect, DisplayMetrics, Frame, FramePatch, Notice, Paste, SurfaceUpdate, clipboard_text_limit,
+    clipboard_text_too_large,
+};
 pub use devices::{
     Device, Gpu, GpuReadiness, GroupMember, HostSetup, NOT_CHECKED_ON_HARDWARE, Passthrough, SetupStep, devices,
     gpu_readiness,
 };
+#[cfg(any(test, qemu_host))]
+pub use emulation::arm_display;
 pub use emulation::{NO_QEMU, boot_emulated, emulates, find_qemu, find_qemu_for, hypervisor_qemu, live_compatibility};
 pub use gl::{GlArgs, QemuGl, Readiness3d, RenderNode, readiness_3d, renderer};
 pub use keys::{GuestKey, TYPE_LIMIT, typed_keys, typed_qcodes};
@@ -37,6 +43,7 @@ pub use live::{boot_with_devices, compatibility};
 pub use macos::{AppleGuest, MacAccount, RestoreImage};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use macos::{install_macos, restore_image};
+pub use sandbox::init_trampoline as init_sandbox_trampoline;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[path = "native.rs"]
 mod platform;
@@ -59,7 +66,16 @@ use std::env::consts::{ARCH, OS};
 pub struct Activity {
     pub state: String,
     pub cpus: usize,
+    /// Elapsed host CPU time of the guest's vCPU threads, in nanoseconds. Linux only, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcpu_time_ns: Option<u64>,
+    /// Compare samples within one QEMU session only. The session token is not public activity data.
+    #[serde(skip)]
+    pub vcpu_session: Option<boxcraft_model::MachineId>,
     pub memory_bytes: u64,
+    /// Resident host memory of the QEMU process, in bytes. Reported separately from guest memory when readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_rss_bytes: Option<u64>,
     /// What the balloon currently leaves the guest of `memory_bytes`. Absent in a session without a balloon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balloon_bytes: Option<u64>,
@@ -70,9 +86,33 @@ pub struct Activity {
     pub optical_media: bool,
     pub read_bytes: u64,
     pub written_bytes: u64,
+    /// Compare disk counters only while this same QEMU process has a system disk.
+    #[serde(skip)]
+    pub disk_session: Option<boxcraft_model::MachineId>,
     /// The address and port where other VNC clients can reach this guest. Absent while the remote display is closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_display: Option<String>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod vnc_probe;
+
+/// Capabilities advertised as enabled by a responding QEMU guest agent (`guest-info`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GuestAgentCapabilities {
+    pub file_transfer: bool,
+    pub exec: bool,
+    pub time_sync: bool,
+    pub shutdown: bool,
+}
+
+/// Path-free, hostname-free guest agent version and capability status returned by `guest-info`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GuestAgentStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<GuestAgentCapabilities>,
 }
 
 /// What the QEMU guest agent or Hyper-V's key-value daemon in a running guest reports. The guest writes every field.
@@ -82,6 +122,12 @@ pub struct GuestInfo {
     pub hostname: String,
     /// Without loopback and link-local addresses.
     pub addresses: Vec<String>,
+    /// Version string reported by `qemu-guest-agent`'s `guest-info`, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    /// Enabled capabilities reported by `qemu-guest-agent`'s `guest-info`, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_capabilities: Option<GuestAgentCapabilities>,
 }
 
 /// One finished guest command. Each output stream holds at most 1 MiB.
@@ -92,6 +138,14 @@ pub struct GuestExec {
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
+}
+
+/// Summary of one bounded host-to-guest directory transfer through the QEMU guest agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DirectoryTransfer {
+    pub files: usize,
+    pub directories: usize,
+    pub bytes: u64,
 }
 
 pub const NO_GUEST_AGENT: &str =
@@ -107,9 +161,15 @@ pub struct Host {
     /// The QEMU system emulator for this host's architecture that BoxCraft would start. Absent when none is found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qemu: Option<Qemu>,
+    /// Whether the Linux x86-64 emulator lists VNC. Absent if unknown or not probed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qemu_vnc: Option<bool>,
     /// Why guests use `backend` rather than QEMU, on a host where QEMU is the first choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// This computer's memory in MiB, when the OS reports it.
+    #[serde(skip_serializing_if = "Memory::is_empty")]
+    pub memory: Memory,
 }
 
 /// Which QEMU is in use and where it came from.
@@ -119,6 +179,12 @@ pub struct Qemu {
     /// The first line QEMU prints for `--version`, or why it printed none.
     pub version: String,
     pub origin: boxcraft_model::tools::Origin,
+    /// On Linux, whether this QEMU binary supports `-sandbox` seccomp filtering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seccomp_sandbox: Option<bool>,
+    /// On Linux, whether this kernel supports Landlock filesystem confinement for QEMU guests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landlock_sandbox: Option<bool>,
 }
 
 impl Qemu {
@@ -136,7 +202,12 @@ impl Qemu {
             .output()
             .map(|out| version_line(&String::from_utf8_lossy(&out.stdout)))
             .unwrap_or_else(|e| format!("could not run ({e})"));
-        Some(Self { path: found.path, version, origin: found.origin })
+        #[cfg(target_os = "linux")]
+        let (seccomp_sandbox, landlock_sandbox) =
+            (Some(sandbox::probe(&found.path)), Some(sandbox::landlock_available()));
+        #[cfg(not(target_os = "linux"))]
+        let (seccomp_sandbox, landlock_sandbox) = (None, None);
+        Some(Self { path: found.path, version, origin: found.origin, seccomp_sandbox, landlock_sandbox })
     }
 
     /// "11.1.4, bundled" for display.
@@ -196,14 +267,21 @@ impl Host {
         Self::with(backend, status, fallback)
     }
     fn with(backend: &'static str, status: Status, fallback: Option<String>) -> Self {
+        let qemu = Qemu::probe();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let qemu_vnc = qemu.as_ref().and_then(|qemu| vnc_probe::support(qemu.path.as_os_str()));
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let qemu_vnc = None;
         Self {
             os: OS,
             arch: ARCH,
             backend,
             parallelism: std::thread::available_parallelism().ok().map(usize::from),
             status,
-            qemu: Qemu::probe(),
+            qemu,
+            qemu_vnc,
             fallback,
+            memory: memory(),
         }
     }
 }
@@ -243,10 +321,18 @@ fn cpus_within(cpus: u16, host: Option<usize>) -> Result<(), String> {
 
 /// This computer's memory in MiB: all of it, and what the OS says programs can still be given without
 /// swapping. A figure the OS does not report is absent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Memory {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub available_mib: Option<u64>,
+}
+
+impl Memory {
+    pub fn is_empty(&self) -> bool {
+        self.total_mib.is_none() && self.available_mib.is_none()
+    }
 }
 
 /// One reading, taken now.
@@ -267,7 +353,7 @@ pub fn memory() -> Memory {
     }
 }
 
-#[cfg(any(target_os = "linux", all(test, qemu_host)))]
+#[cfg(any(target_os = "linux", test))]
 fn meminfo(text: &str) -> Memory {
     let mib = |name: &str| {
         let rest = text.lines().find_map(|line| line.strip_prefix(name))?;
@@ -301,7 +387,6 @@ fn memory_within(memory_mib: u32, total: Option<u64>) -> Result<(), String> {
 
 /// Refuse a guest larger than the memory the host says it can hand out without swapping, unless the
 /// machine allows it. An unknown figure refuses nothing.
-#[cfg(qemu_host)]
 pub(crate) fn memory_free(config: &boxcraft_model::Definition, available: Option<u64>) -> Result<(), String> {
     match available {
         Some(available) if !config.overcommit && u64::from(config.memory_mib) > available => Err(format!(
@@ -342,6 +427,21 @@ fn memory_is_bound_by_what_the_host_has_when_it_is_known() {
         assert_eq!(memory_exists(&config(total)), Ok(()));
         assert!(memory_exists(&config(total + 1)).unwrap_err().contains(&format!("has {total} MiB")));
     }
+    assert!(Memory::default().is_empty());
+    let populated = Memory { total_mib: Some(16384), available_mib: Some(8192) };
+    assert!(!populated.is_empty());
+    let encoded = serde_json::to_value(populated).unwrap();
+    assert_eq!(encoded, serde_json::json!({"total_mib": 16384, "available_mib": 8192}));
+    let probed = Host::probe();
+    if let (Some(total), Some(available)) = (probed.memory.total_mib, probed.memory.available_mib) {
+        assert!(available <= total, "{:?}", probed.memory);
+    }
+    let guest = |memory_mib, overcommit| boxcraft_model::Definition { memory_mib, overcommit, ..Default::default() };
+    assert_eq!(memory_free(&guest(4096, false), Some(4096)), Ok(()));
+    let over = memory_free(&guest(4097, false), Some(4096)).unwrap_err();
+    assert!(over.contains("4097 MiB") && over.contains("4096 MiB available") && over.contains("--overcommit true"));
+    assert_eq!(memory_free(&guest(4097, true), Some(4096)), Ok(()));
+    assert_eq!(memory_free(&guest(4097, false), None), Ok(()));
 }
 
 /// One pcap file in a machine's captures folder. Its contents are whatever the guest sent and received.

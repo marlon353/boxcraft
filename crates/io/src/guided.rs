@@ -276,12 +276,12 @@ pub fn validate(user: &str, hostname: &str, password: &str) -> Result<(), String
     {
         return Err("Use 1–32 lowercase letters, digits, hyphens or underscores. Start with a letter.".into());
     }
-    // System user and group names on the approved Server image plus names
-    // reserved by its installer (usr/lib/user-setup/reserved-usernames).
+    // System user and group names on the approved images (including Alpine's `guest` account) plus names
+    // reserved by installers (usr/lib/user-setup/reserved-usernames).
     const RESERVED: &str =
         "adm admin alias asterisk audio backup bin bind cdrom ceph crontab cupsys daemon dcc dhcp dhcpcd dialout dictd
 dip disk dnsmasq dovecot fax fetchmail firebird floppy ftn ftp fuse fwupd-refresh games gdm gnats grsec-proc
-grsec-sock-all grsec-sock-clt grsec-sock-srv grsec-tpe haclient hacluster haldaemon hplilp identd input irc
+grsec-sock-all grsec-sock-clt grsec-sock-srv grsec-tpe guest haclient hacluster haldaemon hplilp identd input irc
 jwhois klog kmem kvm landscape libvirt-qemu list lp lpadmin lxd maas mail man messagebus mysql mythtv netdev
 netplan news nobody nogroup opensrf operator plugdev polkitd pollinate powerdev proxy qmail qmaild qmaill
 qmailp qmailq qmailr qmails radvd rdma render root saned sasl sbuild scanner sgx shadow slocate slurm src ssh
@@ -522,6 +522,7 @@ mod tests {
         for name in [
             "",
             "root",
+            "guest",
             "sys",
             "www-data",
             "qmail",

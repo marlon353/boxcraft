@@ -5,6 +5,10 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 
 pub(crate) const MAX_DISK: u64 = 128 * 1024 * 1024 * 1024;
+pub(crate) const TOO_LARGE: Error = Error::Appliance("Disk images larger than 128 GiB cannot be imported");
+const MAX_AUX_META: u64 = 256 * 1024;
+const MAX_AUX_NVRAM: u64 = 16 * 1024 * 1024;
+const MAX_AUX_ISO: u64 = 8 * 1024 * 1024 * 1024;
 const TAR_BLOCK: usize = 512;
 const INVALID: Error = Error::Appliance("Expected one OVF virtual system with one raw or stream-optimized VMDK disk");
 const BAD_ARCHIVE: Error = Error::Appliance("Expected a complete descriptor-first OVA with simple regular members");
@@ -25,15 +29,51 @@ pub(crate) struct Descriptor {
     pub declared: super::Declared,
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub(super) fn basename(name: &str) -> Result<&str, Error> {
-    if name.len() <= 100
-        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && !name.ends_with(' ')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.starts_with('-')
+        || name.ends_with('.')
+        || name.chars().next().is_some_and(char::is_whitespace)
+        || name.chars().last().is_some_and(char::is_whitespace)
+        || is_windows_reserved_name(name)
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '%' | '*' | '?' | '"' | '<' | '>' | '|'))
     {
-        Ok(name)
-    } else {
         Err(BAD_NAME)
+    } else {
+        Ok(name)
     }
 }
 
@@ -91,11 +131,18 @@ pub(crate) fn check_disk(desc: &Descriptor, size: u64) -> Result<(), Error> {
     Ok(())
 }
 
+fn allowed_aux_member(name: &str, size: u64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (size <= MAX_AUX_META && (lower.ends_with(".mf") || lower.ends_with(".cert")))
+        || (size <= MAX_AUX_NVRAM && lower.ends_with(".nvram"))
+        || (size <= MAX_AUX_ISO && lower.ends_with(".iso"))
+}
+
 /// Use the shared TAR parser for checksum/name/length inspection, then seek
 /// over the padded data. No media is copied until the whole archive is checked.
 pub(crate) fn ova(input: &mut (impl Read + Seek)) -> Result<(Descriptor, u64, u64), Error> {
     let end = input.seek(SeekFrom::End(0))?;
-    if end > MAX_DISK + 8 * 1024 * 1024 {
+    if end > MAX_DISK + MAX_AUX_ISO + 32 * 1024 * 1024 {
         return Err(BAD_ARCHIVE);
     }
     input.seek(SeekFrom::Start(0))?;
@@ -139,7 +186,7 @@ pub(crate) fn ova(input: &mut (impl Read + Seek)) -> Result<(Descriptor, u64, u6
             if name == desc.file {
                 check_disk(desc, member.size)?;
                 found = Some((start, member.size));
-            } else if !(member.size <= 256 * 1024 && (name.ends_with(".mf") || name.ends_with(".cert"))) {
+            } else if !allowed_aux_member(name, member.size) {
                 return Err(BAD_ARCHIVE);
             }
         } else {
@@ -220,5 +267,72 @@ mod tests {
         assert_eq!(ova(&mut Cursor::new(bare)).unwrap().2, 1024);
         assert!(ova(&mut Cursor::new(&bare[..bare.len() - 512])).is_err());
         assert!(ova(&mut Cursor::new(&head)).is_err(), "a descriptor alone has no disk");
+
+        // Regular .nvram and .iso auxiliary members (as VirtualBox EFI/ISO exports include) are skipped.
+        for (aux_name, aux_data) in [("Lab.nvram", vec![0u8; 8684]), ("tools.iso", vec![0u8; 2048])] {
+            let mut with_aux = head.clone();
+            with_aux.extend(member("machine.raw", b'0', &disk));
+            with_aux.extend(member(aux_name, b'0', &aux_data));
+            with_aux.extend([0; 1024]);
+            let (_, off, len) = ova(&mut Cursor::new(&with_aux)).unwrap();
+            assert_eq!(&with_aux[off as usize..(off + len) as usize], &disk, "{aux_name}");
+        }
+
+        // Extra disk files or non-regular auxiliary members are still refused.
+        let mut extra_disk = head.clone();
+        extra_disk.extend(member("machine.raw", b'0', &disk));
+        extra_disk.extend(member("second.vmdk", b'0', &disk));
+        extra_disk.extend([0; 1024]);
+        assert!(ova(&mut Cursor::new(extra_disk)).is_err());
+
+        let mut symlink_nvram = head.clone();
+        symlink_nvram.extend(member("machine.raw", b'0', &disk));
+        symlink_nvram.extend(member("Lab.nvram", b'2', &[]));
+        symlink_nvram.extend([0; 1024]);
+        assert!(ova(&mut Cursor::new(symlink_nvram)).is_err());
+    }
+
+    #[test]
+    fn basename_accepts_ordinary_local_and_uuid_filenames_while_rejecting_paths_urls_and_reserved_names() {
+        for good in [
+            "machine.raw",
+            "Debian(1).vmdk",
+            "_lab.vmdk",
+            "Büro.vdi",
+            "Win10 Clone (1).vdi",
+            "{98c2bac9-1234-4567-89ab-cdef01234567}.vdi",
+            "disk[0]+backup.vhd",
+        ] {
+            assert_eq!(basename(good).unwrap(), good, "{good}");
+        }
+        let too_long = "a".repeat(256);
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden.vdi",
+            "-flag.vmdk",
+            "disk.vdi ",
+            " disk.vdi",
+            "disk.vdi.",
+            "../disk.raw",
+            "/abs.raw",
+            "a/b.raw",
+            "a\\b.raw",
+            "https://example.org/a.raw",
+            "C:disk.vmdk",
+            "%2e%2e.raw",
+            "bad\0.vdi",
+            "bad\n.vdi",
+            "bad*.vdi",
+            "bad?.vdi",
+            "bad\"quote.vmdk",
+            "CON.vmdk",
+            "nul.vdi",
+            "LPT1",
+            too_long.as_str(),
+        ] {
+            assert!(basename(bad).is_err(), "{bad:?}");
+        }
     }
 }

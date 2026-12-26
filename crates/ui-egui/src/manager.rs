@@ -16,6 +16,8 @@ enum Command {
     AddExisting,
     /// Every disk and disc of the library, with what uses each and what can be deleted.
     DisksAndMedia,
+    /// Library-defined named virtual networks (subnets, DHCP, isolated segments).
+    VirtualNetworks,
     Reload,
     Remove,
     About,
@@ -23,6 +25,8 @@ enum Command {
     Updates,
     Start,
     StartDisk,
+    /// Start a QEMU disk guest against temporary overlays that are discarded when it stops.
+    StartDisposable,
     /// Start from disk as `boxcraft-cli start` does: the guest runs without a console in this window.
     StartBackground,
     Install,
@@ -63,8 +67,8 @@ impl Command {
     fn group(self) -> u8 {
         use Command::*;
         match self {
-            Start | StartDisk | StartBackground | Install | Connect | Console | Pause | Shutdown | Suspend | Reset
-            | PowerOff | DiscardState => 1,
+            Start | StartDisk | StartDisposable | StartBackground | Install | Connect | Console | Pause | Shutdown
+            | Suspend | Reset | PowerOff | DiscardState => 1,
             Settings | Media | Eject | Forwarding | Shares | RemoteDisplay | RawConfig | GpuDrivers => 2,
             Snapshots | Clone | Export | Encryption | Reveal | Log | Captures => 3,
             Remove => 4,
@@ -147,12 +151,75 @@ pub(super) fn shortcuts(
                     host(if preferences.console.capture_on_click { "Click or Ctrl+G" } else { "Ctrl+G" }),
                     "Send input to the guest",
                 ),
-                (host("Ctrl+Alt"), "Release input"),
+                (host(preferences.console.release_shortcut.label()), "Release input"),
                 ("F10".into(), "Console menus"),
                 ("F11".into(), "Full screen"),
             ],
         ),
     ]
+}
+
+#[test]
+fn toolbar_settings_opens_for_a_running_machine_and_stays_off_without_selection() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("library.json");
+    let id = Manager::open(Some(library.clone()))
+        .unwrap()
+        .create(Definition { name: "Running Lab".into(), ..Default::default() })
+        .unwrap();
+    let app = Rc::new(RefCell::new(crate::shots::Late(None, library, None)));
+    let mut fixture = craft_ui::shell::app::fixture(Rc::clone(&app));
+    fixture.window(egui::vec2(1000., 700.));
+    fixture.settle();
+
+    // Simulate the selected machine running in the background.
+    {
+        let mut guard = app.borrow_mut();
+        let desktop = guard.0.as_mut().expect("desktop");
+        desktop.background.insert(id);
+        desktop.next_probe = Some(Instant::now() + Duration::from_secs(60));
+    }
+    fixture.settle();
+
+    let tree = fixture.tree();
+    let mut settings_buttons: Vec<_> = tree
+        .keys()
+        .into_iter()
+        .filter(|key| {
+            tree.name_of(*key) == Some("Settings")
+                && tree.role_of(*key).is_some_and(|role| format!("{role:?}").contains("Button"))
+        })
+        .filter_map(|key| Some((key, fixture.target(key)?)))
+        .collect();
+    settings_buttons.sort_by(|a, b| a.1.center().y.total_cmp(&b.1.center().y));
+    assert!(settings_buttons.len() >= 2, "expected both toolbar and machine-page Settings buttons");
+    let (toolbar_key, toolbar_target) = settings_buttons[0];
+    assert!(!tree.is_disabled_key(toolbar_key), "toolbar Settings button must be enabled for a running machine");
+    fixture.click(&toolbar_target);
+    fixture.settle();
+    {
+        let guard = app.borrow();
+        let desktop = guard.0.as_ref().expect("desktop");
+        let editor = desktop.editor.as_ref().expect("toolbar Settings button should open Settings");
+        assert!(editor.running, "Settings opened for a running machine must be in running mode");
+    }
+
+    // With no machine selected, the toolbar Settings button stays disabled.
+    app.borrow_mut().0.as_mut().expect("desktop").select(None);
+    fixture.settle();
+    let tree = fixture.tree();
+    let toolbar_key = tree
+        .keys()
+        .into_iter()
+        .find(|key| {
+            tree.name_of(*key) == Some("Settings")
+                && tree.role_of(*key).is_some_and(|role| format!("{role:?}").contains("Button"))
+        })
+        .expect("toolbar Settings button");
+    assert!(tree.is_disabled_key(toolbar_key), "toolbar Settings button must be disabled without a selection");
 }
 
 #[test]
@@ -234,6 +301,8 @@ struct ToolbarState {
     clone: bool,
     /// A start from this machine's disk can open a remote display on this computer.
     remote_display: bool,
+    /// This machine's disk has a QEMU launch and serial log on this computer.
+    log: bool,
     /// This machine's guest runs outside this window and takes power requests from here.
     connect: bool,
     /// That guest has a console this window can open.
@@ -298,6 +367,7 @@ impl ToolbarState {
             forwarding,
             no_console,
             remote_display,
+            log,
             macos,
         } = self;
         [
@@ -308,6 +378,12 @@ impl ToolbarState {
                 if suspended { "Resume VM" } else { "Start VM" },
                 StartDisk,
                 start && disk && MANAGED_DISK_HOST,
+            ),
+            (
+                "boxcraft.start-disposable",
+                "Start disposable",
+                StartDisposable,
+                start && disk && !no_console && !suspended && MANAGED_DISK_HOST && !cfg!(target_os = "windows"),
             ),
             // Listed on every host. Where no guest outlives its console the item is off and says why.
             (
@@ -362,7 +438,7 @@ impl ToolbarState {
             ("boxcraft.encryption", "Disk encryption…", Encryption, manage && PERSISTENT_HOST),
             ("boxcraft.reveal", "Show disk folder", Reveal, available && disk),
             ("boxcraft.captures", "Traffic captures…", Captures, available && disk && PERSISTENT_HOST),
-            ("boxcraft.log", "Troubleshooting log…", Log, available && disk && PERSISTENT_HOST),
+            ("boxcraft.log", "Troubleshooting log…", Log, available && disk && log),
             // In every state. A running guest is powered off first, after its own question.
             ("boxcraft.remove", "Remove…", Remove, idle || running || (available && background)),
         ]
@@ -383,14 +459,15 @@ impl ToolbarState {
         let live = background || running || connect;
         Some(match command {
             _ if !available => "Close the open page or wait for the current task first.",
-            Home | Download | Inspect | AddExisting | DisksAndMedia | Reload | About | Updates | Support | Detach
-            | Preferences => {
+            Home | Download | Inspect | AddExisting | DisksAndMedia | VirtualNetworks | Reload | About | Updates
+            | Support | Detach | Preferences => {
                 return None;
             }
             Pause | Shutdown | Reset | Connect if running => "This guest runs in this window. Use its console.",
             Pause | Shutdown | Reset | PowerOff | Connect if !live => "Select a machine that runs in the background.",
             Console if !self.console => "No guest runs in this window.",
             Reveal | Log | Captures | RemoteDisplay if !disk => "Select a machine that has a disk.",
+            Log if APPLE_MANAGED_HOST && !self.log => "Only QEMU disks keep a troubleshooting log.",
             Remove if !idle && !live => "Select a machine first.",
             // These work on a running machine too, or depend on more than this state knows.
             New | Pause | Shutdown | Reset | PowerOff | Connect | Console => return None,
@@ -416,7 +493,16 @@ impl ToolbarState {
             Start | Media if self.macos => MACOS_NO_ISO,
             Start if !media && !disk => "Choose an ISO first.",
             Eject if !media => "No ISO is chosen.",
-            StartDisk | StartBackground | Clone | Export if !disk => "Create the machine's disk first.",
+            StartDisposable if self.suspended => {
+                "This machine is suspended. Resume it normally or discard its saved state first."
+            }
+            StartDisposable if disk && cfg!(target_os = "windows") => {
+                "A disposable run of a QEMU disk needs a Linux or macOS host so far."
+            }
+            StartDisposable if disk && self.no_console => "Disposable disk runs are offered only for QEMU disks.",
+            StartDisk | StartDisposable | StartBackground | Clone | Export if !disk => {
+                "Create the machine's disk first."
+            }
             // A Mac has two engines, and only the machine's own says what its disk can do.
             Clone if APPLE_MANAGED_HOST && !self.clone => "A disk of Apple Virtualization cannot be cloned.",
             _ => return None,
@@ -449,6 +535,7 @@ impl ToolbarState {
         self.machine_items().into_iter().filter_map(move |(_, label, command, enabled)| match command {
             Command::New => None,
             _ if enabled => Some((label, command, None)),
+            Command::StartDisposable if self.disk => self.unavailable(command).map(|why| (label, command, Some(why))),
             Command::Settings | Command::Snapshots | Command::Clone | Command::Export => {
                 self.unavailable(command).map(|why| (label, command, Some(why)))
             }
@@ -507,6 +594,7 @@ impl Desktop {
             Linked::RemoteDisplay => Command::RemoteDisplay,
             Linked::Snapshots => Command::Snapshots,
             Linked::Encryption => Command::Encryption,
+            Linked::VirtualNetworks => Command::VirtualNetworks,
         }
     }
 
@@ -528,7 +616,9 @@ impl Desktop {
         let encrypted = (PERSISTENT_HOST && self.manager.get(id).is_ok_and(|machine| machine.disk.is_some()))
             .then(|| self.manager.disk_encrypted(id).ok())
             .flatten();
+        let networks = self.manager.networks().to_vec();
         if let (Some(editor), Ok(machine)) = (&mut self.editor, self.manager.get(id)) {
+            editor.virtual_networks = networks;
             editor.refresh(machine, encrypted, open, self.manager.forwarding(id));
         }
     }
@@ -544,10 +634,16 @@ impl Desktop {
         self.confirm_delete_files = None;
         self.confirm_power = None;
         self.files = None;
+        self.networks = None;
         self.message.clear();
         match cmd {
             Command::DisksAndMedia => self.open_media_library(),
-            Command::New => self.editor = Some(Editor::new(None, self.new_machine())),
+            Command::VirtualNetworks => self.open_virtual_networks(),
+            Command::New => {
+                let mut editor = Editor::new(None, self.new_machine());
+                editor.virtual_networks = self.manager.networks().to_vec();
+                self.editor = Some(editor);
+            }
             Command::Preferences => self.open_preferences(),
             Command::Download => self.catalog = Some(Default::default()),
             Command::Inspect => self.dialogs.ask(
@@ -688,7 +784,7 @@ impl Desktop {
                     && let Ok(m) = self.manager.get(id)
                 {
                     let prefix: String = m.config.name.chars().take(75).collect();
-                    self.page = Some(drives::Page::Clone(format!("{prefix} copy")));
+                    self.page = Some(drives::Page::Clone { name: format!("{prefix} copy"), with_snapshots: false });
                 }
             }
             Command::Encryption => {
@@ -715,6 +811,7 @@ impl Desktop {
             Command::Install
             | Command::Snapshots
             | Command::StartDisk
+            | Command::StartDisposable
             | Command::StartBackground
             | Command::Connect
             | Command::Eject => {
@@ -730,6 +827,9 @@ impl Desktop {
                             engine: Default::default(),
                         },
                     ),
+                    Command::StartDisposable => {
+                        self.begin(id, Request::StartDisposable { devices: self.selected_devices.clone() })
+                    }
                     Command::StartBackground => {
                         self.begin(id, Request::StartBackground { devices: self.selected_devices.clone() })
                     }
@@ -786,6 +886,7 @@ impl Desktop {
             && selection.is_some()
             && self.preview.is_none()
             && self.files.is_none()
+            && self.networks.is_none()
             && !self.about
             && !self.preferences.open;
         let guest = selection.and_then(|id| self.guest(id));
@@ -838,6 +939,7 @@ impl Desktop {
             clone: clone_supported(engine),
             forwarding: selection.is_some_and(|id| self.manager.forwarding(id).is_ok()),
             remote_display: selection.is_some_and(|id| self.manager.remote_display_offered(id).is_ok()),
+            log: (PERSISTENT_HOST || APPLE_MANAGED_HOST) && engine == Some(boxcraft_engine::DiskEngine::Qemu),
         }
     }
 
@@ -848,6 +950,7 @@ impl Desktop {
             && self.preview.is_none()
             && !self.about
             && self.files.is_none()
+            && self.networks.is_none()
             && !self.preferences.open
             && !self.dialogs.is_open()
             && self.dialogs.queued() == 0
@@ -983,6 +1086,7 @@ impl Desktop {
                             item(ui, "Inspect appliance…", Inspect, available);
                             item(ui, "Add existing machine or disk…", AddExisting, available);
                             item(ui, "Disks and media…", DisksAndMedia, available);
+                            item(ui, "Virtual networks…", VirtualNetworks, available);
                             item(ui, "Reload library", Reload, available);
                             Divider::horizontal().show(ui);
                             item(ui, "Preferences…", Preferences, available);
@@ -1017,7 +1121,7 @@ impl Desktop {
                 ("New", "plus", New, available),
                 ("Download ISO", "arrow_line_down", Download, available),
                 ("Inspect appliance", "file_text", Inspect, available),
-                ("Settings", "settings", Settings, idle),
+                ("Settings", "settings", Settings, state.settings()),
                 ("Choose ISO", "folder_open", Media, idle && !state.macos),
             ] {
                 let mut button = Button::new(name).icon(IconId::new(icon)).variant(Variant::GHOST).enabled(enabled);
@@ -1167,8 +1271,17 @@ impl Desktop {
         } else {
             self.session.as_mut().filter(|s| s.id == id && s.session.persistent() && !s.visible).map(|s| &mut s.meter)
         };
-        let (sample, agent) = meter
-            .map(|meter| (meter.sample(ui.ctx(), &self.manager, id).cloned(), meter.guest().cloned()))
+        let interval = self.preferences.get().activity.interval.duration();
+        let (sample, agent, cpu, disk, memory) = meter
+            .map(|meter| {
+                (
+                    meter.sample(ui.ctx(), &self.manager, id, interval).cloned(),
+                    meter.guest().cloned(),
+                    meter.cpu().clone(),
+                    meter.disk().clone(),
+                    meter.memory().clone(),
+                )
+            })
             .unwrap_or_default();
         let paused = background && self.paused(id);
         // The screen of a guest that runs outside this window, where it gives one.
@@ -1534,10 +1647,9 @@ impl Desktop {
                     if snapshots && offer(ui, "Snapshots", "camera", Variant::SECONDARY, state.manage, off) {
                         choice = Some(Choice::Run(Command::Snapshots));
                     }
-                    // A clone copies one disk, so a machine with data disks has no Clone button.
+                    // Clone copies the system disk and any attached data disks (not offered for Apple Virtualization disks).
                     if clone_supported(engine)
                         && attached
-                        && data_disks.is_empty()
                         && offer(ui, "Clone…", "cube", Variant::SECONDARY, state.manage, off)
                     {
                         choice = Some(Choice::Run(Command::Clone));
@@ -1700,31 +1812,68 @@ impl Desktop {
         let open_console = std::cell::Cell::new(false);
         // The Shared folders section's own button, acted on once the sections are drawn.
         let edit_shares = std::cell::Cell::new(false);
+        // The Guest tools rollback button, acted on once the sections are drawn.
+        let create_checkpoint = std::cell::Cell::new(false);
         let shares_state = self.toolbar_state(!self.busy());
         let shares_on = (shares_state.idle, shares_state.unavailable(Command::Shares));
+        let show_guest_tools =
+            PERSISTENT_HOST || HYPERV_MANAGED_HOST || engine == Some(boxcraft_engine::DiskEngine::Qemu);
+        let rollback_key =
+            RollbackKey { id, status: self.status(id), attached, data_disks: m.data_disks.len(), tpm: cfg.tpm };
+        if show_guest_tools && self.rollback.as_ref().is_none_or(|cached| cached.key != rollback_key) {
+            self.rollback = self
+                .manager
+                .driver_rollback_guidance(id)
+                .ok()
+                .map(|guidance| RollbackCache { key: rollback_key, guidance });
+        }
+        let rollback = show_guest_tools
+            .then(|| self.rollback.as_ref().filter(|cached| cached.key == rollback_key).map(|cached| &cached.guidance))
+            .flatten();
+        let can_checkpoint = !self.busy();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(column);
+                let idle_pause = cfg.idle_pause_minutes.map(crate::console::format_idle_minutes);
                 let mut general =
                     vec![("Guest OS", cfg.guest.as_str()), ("Architecture", cfg.architecture.resolved().label())];
                 if !cfg.group.is_empty() {
                     general.push(("Group", &cfg.group));
+                }
+                if let Some(idle) = idle_pause.as_deref() {
+                    general.push(("Pause when idle", idle));
                 }
                 // Machines saved before these times were recorded show neither.
                 general.extend(created.as_deref().map(|time| ("Created", time)));
                 general.extend(started.as_deref().map(|time| ("Last started", time)));
                 group(ui, "General", "cube", &general);
                 let (memory, mut cpus) = (format!("{} MiB", cfg.memory_mib), cfg.cpus.to_string());
-                let sockets = cfg.processor.sockets;
+                let (sockets, threads) = (cfg.processor.sockets, cfg.processor.threads);
                 let cpu = format!(
                     "{}, virtualization {}",
                     cfg.processor.model.label(),
                     if cfg.processor.exposes_virtualization(super::NESTED.is_ok()) { "exposed" } else { "hidden" }
                 );
-                if super::PERSISTENT_HOST && sockets > 1 {
-                    cpus = format!("{cpus} ({sockets} sockets × {} cores)", cfg.cpus / sockets);
+                if super::PERSISTENT_HOST && (sockets > 1 || threads > 1) {
+                    let per = sockets.saturating_mul(threads).max(1);
+                    let cores = cfg.cpus / per;
+                    cpus = if threads > 1 {
+                        format!("{cpus} ({sockets} sockets × {cores} cores × {threads} threads)")
+                    } else {
+                        format!("{cpus} ({sockets} sockets × {cores} cores)")
+                    };
                 }
+                let vram_label = cfg.vram_mib.map(|mib| {
+                    if mib >= 1024 { format!("{} GiB ({mib} MiB)", mib / 1024) } else { format!("{mib} MiB") }
+                });
+                let affinity_label = boxcraft_engine::format_cpu_affinity(&cfg.cpu_affinity);
                 let mut system = vec![("Memory", memory.as_str()), ("Processors", &cpus), ("Firmware", fw)];
+                if !cfg.cpu_priority.is_normal() {
+                    system.push(("CPU priority", cfg.cpu_priority.label()));
+                }
+                if !affinity_label.is_empty() {
+                    system.push(("CPU affinity", affinity_label.as_str()));
+                }
                 if macos {
                     system.push(("Engine", boxcraft_engine::DiskEngine::Apple.label()));
                 } else if boxcraft_engine::emulates(&cfg) {
@@ -1741,10 +1890,16 @@ impl Desktop {
                     // Linux has one engine. Elsewhere a disk stays with the engine that made it.
                     system.push(("Engine", engine.label()));
                 }
+                if cfg.microphone && (super::PERSISTENT_HOST || engine == Some(boxcraft_engine::DiskEngine::Qemu)) {
+                    system.push(("Microphone", "Shared with guest"));
+                }
                 // Only QEMU reads the processor model and display adapter settings.
                 if super::PERSISTENT_HOST {
                     system.insert(2, ("CPU", &cpu));
                     system.push(("Display", cfg.display.resolved(cfg.architecture).label()));
+                    if let Some(vram) = &vram_label {
+                        system.push(("Video memory", vram));
+                    }
                     if let Some(renderer) = &renderer {
                         system.push(("Renderer", renderer));
                     }
@@ -1819,9 +1974,9 @@ impl Desktop {
                 if SHARES_HOST && !boxcraft_engine::emulates(&cfg) {
                     edit_shares.set(shares_section(ui, &m.shares, shares_on));
                 }
-                // The engine names QEMU's packages or Hyper-V's daemons for this host. Apple guests have neither.
-                if PERSISTENT_HOST || HYPERV_MANAGED_HOST {
-                    guest_tools::show(ui, &cfg.guest, agent.as_ref());
+                // The engine names QEMU's packages or Hyper-V's daemons for this host. Apple Virtualization guests have neither.
+                if show_guest_tools {
+                    create_checkpoint.set(guest_tools::show(ui, &cfg.guest, agent.as_ref(), rollback, can_checkpoint));
                 }
             });
             if width >= 570. {
@@ -1872,7 +2027,7 @@ impl Desktop {
                     ui.add_space(10.);
                     if attached && (APPLE_MANAGED_HOST || running.is_none_or(|r| r.session.has_disk())) {
                         if let Some(sample) = &sample {
-                            activity::show(ui, sample);
+                            activity::show(ui, sample, &cpu, &disk, &memory);
                         } else {
                             section(ui, "Persistent storage");
                             if background && BACKGROUND_HOST {
@@ -1909,11 +2064,15 @@ impl Desktop {
             self.execute(Command::Shares);
             return;
         }
+        if create_checkpoint.get() {
+            self.begin(id, Request::DriverCheckpoint);
+            return;
+        }
         if running.is_some() {
             if width < 570.
                 && let Some(sample) = &sample
             {
-                activity::show(ui, sample);
+                activity::show(ui, sample, &cpu, &disk, &memory);
             }
             return;
         }
@@ -1989,7 +2148,11 @@ impl Desktop {
         let options = running.options();
         let menus = match self.views.get(&running.id) {
             Some(view) => view.entries(options),
-            None => crate::viewer::View::default().entries(options),
+            None => {
+                let mut view = crate::viewer::View::default();
+                view.apply_scaling(self.preferences.get().console.scaling, options.fullscreen);
+                view.entries(options)
+            }
         };
         let leave = !blocked && crate::commands::Command::Manager.enabled(options);
         (ToolbarState { nightly: self.nightly.is_some(), available: leave, ..Default::default() }, Some(menus))
@@ -2121,6 +2284,7 @@ fn native_command(id: &str, blocked: bool, state: ToolbarState) -> Option<Comman
         "boxcraft.inspect" if !blocked => Some(Inspect),
         "boxcraft.add-existing" if !blocked => Some(AddExisting),
         "boxcraft.disks-and-media" if !blocked => Some(DisksAndMedia),
+        "boxcraft.virtual-networks" if !blocked => Some(VirtualNetworks),
         "boxcraft.reload" if !blocked => Some(Reload),
         "boxcraft.about" if !blocked => Some(About),
         "boxcraft.help" if !blocked => Some(Shortcuts),
@@ -2170,6 +2334,7 @@ fn native_layout(
                 file("boxcraft.inspect", "Inspect Appliance…", Command::Inspect),
                 file("boxcraft.add-existing", "Add Existing Machine or Disk…", Command::AddExisting),
                 item("boxcraft.disks-and-media", "Disks and Media…"),
+                item("boxcraft.virtual-networks", "Virtual Networks…"),
                 item("boxcraft.home", "Get Started"),
                 Node::Separator,
                 item("boxcraft.reload", "Reload Library"),
@@ -2542,6 +2707,32 @@ fn a_disk_guest_is_suspended_from_the_console_or_the_background_and_a_suspended_
 }
 
 #[test]
+fn a_disposable_start_is_offered_for_a_powered_off_qemu_disk_and_says_why_elsewhere() {
+    let offered = |state: ToolbarState| state.context_items().any(|(_, command)| command == Command::StartDisposable);
+    let shown_off = |state: ToolbarState| {
+        state.context_menu_items().find(|item| item.1 == Command::StartDisposable).and_then(|item| item.2)
+    };
+    let off = ToolbarState { available: true, idle: true, disk: true, start: true, ..Default::default() };
+    assert_eq!(offered(off), MANAGED_DISK_HOST && !cfg!(target_os = "windows"));
+    // The row menu keeps the item, off, with the reason: another engine's disk, a saved state, a running guest.
+    let other_engine = ToolbarState { no_console: true, ..off };
+    let suspended = ToolbarState { suspended: true, ..off };
+    let running = ToolbarState { available: true, background: true, connect: true, disk: true, ..Default::default() };
+    let mut reasons = Vec::new();
+    for state in [other_engine, suspended, running] {
+        assert!(!offered(state));
+        reasons.push(shown_off(state).expect("a reason in the row menu"));
+    }
+    assert!(reasons[0].contains("QEMU") && reasons[1].contains("suspended"), "{reasons:?}");
+    reasons.sort_unstable();
+    reasons.dedup();
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    // A machine with no disk has nothing to protect, so the item is not listed at all.
+    let empty = ToolbarState { disk: false, ..off };
+    assert!(!offered(empty) && shown_off(empty).is_none());
+}
+
+#[test]
 fn a_disk_machine_starts_in_the_background_only_where_a_guest_outlives_its_console() {
     let item = |state: ToolbarState| {
         let found = state.machine_items().into_iter().find(|item| item.2 == Command::StartBackground);
@@ -2636,14 +2827,16 @@ fn double_click_runs_the_primary_action_and_disabled_commands_say_why() {
 fn clone_follows_the_selected_machines_engine_and_shared_folders_do_not() {
     let commands = |state: ToolbarState| state.context_items().map(|(_, command)| command).collect::<Vec<_>>();
     let apple = ToolbarState { available: true, idle: true, manage: true, disk: true, ..Default::default() };
-    let qemu = ToolbarState { clone: true, ..apple };
+    let qemu = ToolbarState { clone: true, log: true, ..apple };
     assert!(commands(qemu).contains(&Command::Clone) && !commands(apple).contains(&Command::Clone));
+    assert!(commands(qemu).contains(&Command::Log) && !commands(apple).contains(&Command::Log));
     // Both engines of a Mac serve folders: QEMU over 9p and Apple's framework over virtiofs.
     for state in [apple, qemu] {
         assert_eq!(commands(state).contains(&Command::Shares), SHARES_HOST);
     }
     // Where a host has both engines, the control that is off says which engine it needs.
     assert_eq!(apple.unavailable(Command::Clone).is_some(), APPLE_MANAGED_HOST);
+    assert_eq!(apple.unavailable(Command::Log).is_some(), APPLE_MANAGED_HOST);
     assert_eq!(qemu.unavailable(Command::Clone), None);
 }
 

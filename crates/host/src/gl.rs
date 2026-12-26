@@ -6,8 +6,8 @@ use boxcraft_model::{Architecture, Definition, DisplayAdapter};
 use serde::Serialize;
 use std::path::Path;
 
-/// Said with every 3D report until a 3D guest has run on real hardware.
-pub const NOT_CHECKED_ON_HARDWARE: &str = "3D displays have not yet been checked on physical GPU hardware. They follow QEMU's and Mesa's published documentation.";
+/// Hardware validation note shown with every 3D readiness report.
+pub const NOT_CHECKED_ON_HARDWARE: &str = "Host-side VirtIO 3D (OpenGL and Venus Vulkan) was checked on Linux Intel i915 hardware with QEMU 11.1; proprietary NVIDIA egl-headless failed EGL initialization, and AMD GPUs plus full guest-side 3D rendering remain unverified.";
 
 /// A GPU render node and the card behind it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -21,6 +21,15 @@ pub struct RenderNode {
     pub boot_display: bool,
     /// Whether BoxCraft could open the node for reading and writing, as QEMU will.
     pub accessible: bool,
+    /// True when the DRM kernel driver is a known software or non-3D driver.
+    #[serde(default)]
+    pub software_driver: bool,
+    /// Result of probing QEMU's zero-guest `egl-headless` initialization on this node, when probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egl_ready: Option<bool>,
+    /// Redacted single-line EGL error when `egl_ready` is `Some(false)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egl_error: Option<String>,
 }
 
 /// What QEMU's help text lists for 3D. A device or display that is a loadable module is listed only when the
@@ -62,6 +71,9 @@ pub struct Readiness3d {
     pub render_nodes: Vec<RenderNode>,
     /// The node a machine without its own choice draws with.
     pub default_node: Option<String>,
+    /// Software rendering environment override blocking hardware 3D, when detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_renderer_override: Option<String>,
     pub note: &'static str,
 }
 
@@ -107,6 +119,150 @@ fn kernel_at_least(release: &str, major: u32, minor: u32) -> bool {
     }
 }
 
+/// Known Linux DRM kernel drivers that provide software or 2D-only rendering rather than a hardware 3D GPU.
+const SOFTWARE_DRM_DRIVERS: &[&str] = &[
+    "ast",
+    "bochs",
+    "cirrus",
+    "efidrm",
+    "evdi",
+    "hyperv_drm",
+    "mgag200",
+    "ofdrm",
+    "qxl",
+    "simpledrm",
+    "udl",
+    "vesadrm",
+    "vgem",
+    "vkms",
+];
+
+/// Returns true when a DRM driver name is a known software or non-3D driver.
+pub(crate) fn is_software_driver(driver: Option<&str>) -> bool {
+    driver.is_some_and(|name| SOFTWARE_DRM_DRIVERS.iter().any(|sw| name.eq_ignore_ascii_case(sw)))
+}
+
+/// Checks whether host environment variables force a software OpenGL or Vulkan renderer.
+pub(crate) fn software_renderer_env_from(mut get: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    if let Some(val) = get("LIBGL_ALWAYS_SOFTWARE") {
+        let v = val.trim();
+        if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("on") {
+            return Some(format!("LIBGL_ALWAYS_SOFTWARE={v}"));
+        }
+    }
+    for var in ["GALLIUM_DRIVER", "MESA_LOADER_DRIVER_OVERRIDE"] {
+        if let Some(val) = get(var) {
+            let v = val.trim();
+            if ["llvmpipe", "softpipe", "swr", "swrast", "kms_swrast"].iter().any(|s| v.eq_ignore_ascii_case(s)) {
+                return Some(format!("{var}={v}"));
+            }
+        }
+    }
+    for var in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"] {
+        if let Some(val) = get(var) {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("lvp_icd") || lower.contains("lavapipe") {
+                return Some(format!("{var} selects lavapipe"));
+            }
+        }
+    }
+    None
+}
+
+fn software_renderer_env() -> Option<String> {
+    software_renderer_env_from(|key| std::env::var(key).ok())
+}
+
+/// Extracts a bounded, single-line EGL error reason from QEMU stderr.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn parse_egl_probe_error(stderr: &str) -> String {
+    let pick = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("egl") || lower.contains("render node") || lower.contains("dri") || lower.contains("gbm")
+        })
+        .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("EGL initialization failed");
+    let stripped =
+        pick.split_once(": ").map_or(pick, |(prefix, rest)| if prefix.contains("qemu") { rest.trim() } else { pick });
+    let clean: String = stripped.chars().filter(|c| !c.is_control()).take(180).collect();
+    if clean.is_empty() { "EGL initialization failed".to_owned() } else { clean }
+}
+
+/// Zero-guest probe: checks whether QEMU's `egl-headless` can initialize EGL on one render node.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_egl_node(qemu: &Path, node_path: &str) -> Result<(), String> {
+    probe_egl_node_with_timeout(qemu, node_path, std::time::Duration::from_secs(3))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_egl_node_with_timeout(qemu: &Path, node_path: &str, timeout: std::time::Duration) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let mut child = Command::new(qemu)
+        .args([
+            "-no-user-config",
+            "-nodefaults",
+            "-machine",
+            "none",
+            "-display",
+            &format!("egl-headless,rendernode={node_path}"),
+            "-qmp",
+            "stdio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to launch QEMU probe: {err}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        if let Some(out) = stdout {
+            let mut buf = BufReader::new(out);
+            let _ = buf.read_line(&mut line);
+        }
+        let _ = tx.send(line);
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(err) = stderr {
+            let _ = err.take(8192).read_to_string(&mut text);
+        }
+        text
+    });
+
+    let result = match rx.recv_timeout(timeout) {
+        Ok(line) if line.trim_start().starts_with("{\"QMP\":") => {
+            // Stop the zero-guest probe directly after QMP greeting; avoids slow driver teardown aborts.
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(())
+        }
+        Ok(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr_text = err_reader.join().unwrap_or_default();
+            Err(parse_egl_probe_error(&stderr_text))
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("QEMU egl-headless probe timed out".to_owned())
+        }
+    };
+    let _ = reader.join();
+    result
+}
+
 /// The render nodes under `root`/dev/dri, lowest number first, with the card each belongs to.
 pub(crate) fn render_nodes(root: &Path) -> Vec<RenderNode> {
     use crate::devices::{link, pci_ids, pci_name, read};
@@ -128,24 +284,33 @@ pub(crate) fn render_nodes(root: &Path) -> Vec<RenderNode> {
             let card = pci.as_ref().map(|a| root.join("sys/bus/pci/devices").join(a));
             let field = |key: &str| card.as_ref().map(|c| read(c, key)).unwrap_or_default();
             let device = root.join("dev/dri").join(&node);
+            let driver = card.as_ref().and_then(|c| link(c, "driver"));
+            let software_driver = is_software_driver(driver.as_deref());
             RenderNode {
                 path: format!("/dev/dri/{node}"),
                 name: pci_name(&names, &field("vendor"), &field("device")),
-                driver: card.as_ref().and_then(|c| link(c, "driver")),
+                driver,
                 boot_display: field("boot_vga") == "1",
                 // Opening a render node only makes a drawing context, which closing ends. It honours access
                 // lists that the owner, group and mode alone would not show.
                 accessible: std::fs::OpenOptions::new().read(true).write(true).open(&device).is_ok(),
+                software_driver,
+                egl_ready: None,
+                egl_error: None,
                 pci,
             }
         })
         .collect()
 }
 
-/// The node a machine without a choice uses: the host's boot GPU when it can be opened, else the first that can.
+fn node_usable(node: &RenderNode) -> bool {
+    node.accessible && !node.software_driver && node.egl_ready != Some(false)
+}
+
+/// The node a machine without a choice uses: the host's boot GPU when usable, else the first usable hardware node.
 fn default_node(nodes: &[RenderNode]) -> Option<String> {
-    let open = || nodes.iter().filter(|n| n.accessible);
-    open().find(|n| n.boot_display).or_else(|| open().next()).map(|n| n.path.clone())
+    let usable = || nodes.iter().filter(|n| node_usable(n));
+    usable().find(|n| n.boot_display).or_else(|| usable().next()).map(|n| n.path.clone())
 }
 
 /// What to install for QEMU's 3D modules by distribution family: the command, and the sentence that says it.
@@ -184,6 +349,7 @@ pub(crate) struct Facts {
     pub family: &'static str,
     pub kernel: Option<String>,
     pub nodes: Vec<RenderNode>,
+    pub software_env: Option<String>,
 }
 
 pub(crate) fn evaluate(facts: Facts) -> Readiness3d {
@@ -194,6 +360,7 @@ pub(crate) fn evaluate(facts: Facts) -> Readiness3d {
         note: NOT_CHECKED_ON_HARDWARE,
         kernel: facts.kernel.clone(),
         default_node: default_node(&facts.nodes),
+        software_renderer_override: facts.software_env.clone(),
         render_nodes: facts.nodes,
         ..Default::default()
     };
@@ -241,13 +408,34 @@ pub(crate) fn evaluate(facts: Facts) -> Readiness3d {
                 Some(format!("QEMU at {path} lacks {}.", missing.join(" and ")))
             }
         }
+        _ if facts.software_env.is_some() => Some(format!(
+            "Software rendering is forced by {}. Unset it to use a hardware GPU; BoxCraft refuses software rendering for 3D acceleration.",
+            facts.software_env.as_deref().unwrap_or_default()
+        )),
         _ if report.render_nodes.is_empty() => Some(
             "This computer has no GPU render node in /dev/dri. 3D needs a GPU with a Linux graphics driver.".to_owned(),
         ),
-        _ if report.default_node.is_none() => Some(format!(
-            "BoxCraft cannot open any render node ({}). Join the group that owns them, usually render: sudo usermod -aG render \"$USER\", then log out and in.",
-            report.render_nodes.iter().map(|n| n.path.as_str()).collect::<Vec<_>>().join(", ")
-        )),
+        _ if report.default_node.is_none() => {
+            if report.render_nodes.iter().all(|n| n.software_driver) {
+                Some(format!(
+                    "Only software or non-3D render nodes were found ({}). Hardware 3D acceleration requires a physical GPU driver.",
+                    report.render_nodes.iter().map(|n| n.path.as_str()).collect::<Vec<_>>().join(", ")
+                ))
+            } else if let Some(failed) =
+                report.render_nodes.iter().find(|n| n.accessible && !n.software_driver && n.egl_ready == Some(false))
+            {
+                let detail = failed.egl_error.as_deref().unwrap_or("EGL initialization failed");
+                Some(format!(
+                    "QEMU egl-headless could not initialize any accessible hardware render node ({}: {detail}).",
+                    failed.path
+                ))
+            } else {
+                Some(format!(
+                    "BoxCraft cannot open any hardware render node ({}). Join the group that owns them, usually render: sudo usermod -aG render \"$USER\", then log out and in.",
+                    report.render_nodes.iter().map(|n| n.path.as_str()).collect::<Vec<_>>().join(", ")
+                ))
+            }
+        }
         _ => None,
     };
     report.vulkan = match &opengl {
@@ -300,6 +488,18 @@ pub(crate) fn args(config: &Definition, ready: &Readiness3d) -> Result<Option<Gl
                     "BoxCraft cannot open {chosen}. Join the group that owns it, usually render: sudo usermod -aG render \"$USER\", then log out and in."
                 )));
             }
+            if node.software_driver {
+                let drv = node.driver.as_deref().unwrap_or("software");
+                return Err(refusal(&format!(
+                    "the chosen render node {chosen} uses software or non-3D driver {drv} and cannot provide hardware 3D acceleration."
+                )));
+            }
+            if node.egl_ready == Some(false) {
+                let detail = node.egl_error.as_deref().unwrap_or("EGL initialization failed");
+                return Err(refusal(&format!(
+                    "QEMU egl-headless could not initialize {chosen} ({detail}). Choose another render node, or Automatic."
+                )));
+            }
             node
         }
         None => ready
@@ -312,12 +512,22 @@ pub(crate) fn args(config: &Definition, ready: &Readiness3d) -> Result<Option<Gl
     if arm && !ready.capabilities.pci_gl {
         return Err(refusal("this QEMU has no virtio-gpu-gl-pci adapter for an Arm64 guest."));
     }
-    let mut device = String::from(if arm { "virtio-gpu-gl-pci" } else { "virtio-vga-gl" });
     // Vulkan always shares host memory with the guest. OpenGL does when the host allows it, which lifts the
-    // guest's OpenGL from 4.3 to 4.6.
+    // guest's OpenGL from 4.3 to 4.6. Without blob resources, QEMU's `max_hostmem` only bounds 2D allocations
+    // and does not bound virglrenderer 3D resources, so refuse an explicit budget rather than overclaiming it.
     let blob = vulkan || ready.blob;
+    if config.vram_mib.is_some() && !blob {
+        return Err(refusal(
+            "a custom video memory budget for VirtIO 3D (OpenGL) requires QEMU blob resource support, which this QEMU or kernel does not provide. Set Video memory to Automatic.",
+        ));
+    }
+    let mut device = String::from(if arm { "virtio-gpu-gl-pci" } else { "virtio-vga-gl" });
+    if let Some(mib) = config.vram_mib {
+        device.push_str(&format!(",max_hostmem={mib}M"));
+    }
     if blob {
-        device.push_str(&format!(",blob=true,hostmem={HOSTMEM}"));
+        let hostmem = config.vram_mib.map_or_else(|| HOSTMEM.to_owned(), |mib| format!("{mib}M"));
+        device.push_str(&format!(",blob=true,hostmem={hostmem}"));
     }
     if vulkan {
         device.push_str(",venus=true");
@@ -330,6 +540,7 @@ pub(crate) fn args(config: &Definition, ready: &Readiness3d) -> Result<Option<Gl
         (None, Some(driver)) => format!(", {driver}"),
         (None, None) => String::new(),
     };
+    let budget = config.vram_mib.map_or_else(String::new, |mib| format!(", {mib} MiB hostmem budget"));
     let api = match (vulkan, blob) {
         (true, _) => "OpenGL 4.6 and Vulkan",
         (false, true) => "OpenGL up to 4.6",
@@ -340,7 +551,7 @@ pub(crate) fn args(config: &Definition, ready: &Readiness3d) -> Result<Option<Gl
         // The node path is checked by the model to be /dev/dri/renderD and digits, so it holds no comma.
         display: format!("egl-headless,rendernode={}", node.path),
         memory,
-        renderer: format!("{api} on {}{card}", node.path),
+        renderer: format!("{api} on {}{card}{budget}", node.path),
     }))
 }
 
@@ -386,10 +597,12 @@ fn probe() -> Readiness3d {
         family: crate::devices::distribution(root).0,
         kernel: None,
         nodes: Vec::new(),
+        software_env: None,
     };
     if linux {
         use boxcraft_model::tools::{self, Origin, Tool};
         facts.kernel = Some(crate::devices::read(&root.join("proc/sys/kernel"), "osrelease")).filter(|k| !k.is_empty());
+        facts.software_env = software_renderer_env();
         facts.nodes = render_nodes(root);
         if let Some(found) = tools::find(Tool::QemuX86_64) {
             let ask = |args: &[&str]| {
@@ -410,6 +623,20 @@ fn probe() -> Readiness3d {
                 };
                 QemuGl { vga_gl, pci_gl, egl_headless, blob, hostmem, venus }
             });
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if facts.software_env.is_none() && facts.capabilities.as_ref().is_some_and(|c| c.egl_headless) {
+                for node in &mut facts.nodes {
+                    if node.accessible && !node.software_driver {
+                        match probe_egl_node(&found.path, &node.path) {
+                            Ok(()) => node.egl_ready = Some(true),
+                            Err(err) => {
+                                node.egl_ready = Some(false);
+                                node.egl_error = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
             facts.qemu = Some((found.path.display().to_string(), found.origin == Origin::Bundled));
         }
     }
@@ -432,6 +659,9 @@ mod tests {
             name: Some("Intel Graphics".into()),
             boot_display,
             accessible,
+            software_driver: false,
+            egl_ready: Some(true),
+            egl_error: None,
         }
     }
 
@@ -447,6 +677,7 @@ mod tests {
             family: "fedora",
             kernel: Some(kernel.into()),
             nodes: vec![node("/dev/dri/renderD128", true, false), node("/dev/dri/renderD129", true, true)],
+            software_env: None,
         }
     }
 
@@ -588,5 +819,165 @@ mod tests {
         if !nodes[0].accessible {
             assert_eq!(default_node(&nodes).as_deref(), Some("/dev/dri/renderD129"));
         }
+    }
+
+    #[test]
+    fn rejects_software_drivers_software_env_and_failed_egl_render_nodes() {
+        assert!(is_software_driver(Some("vgem")));
+        assert!(is_software_driver(Some("vkms")));
+        assert!(is_software_driver(Some("simpledrm")));
+        assert!(!is_software_driver(Some("i915")));
+        assert!(!is_software_driver(Some("amdgpu")));
+        assert!(!is_software_driver(Some("nvidia")));
+        assert!(!is_software_driver(None));
+
+        // Software renderer environment overrides refuse hardware 3D.
+        assert_eq!(
+            software_renderer_env_from(|k| (k == "LIBGL_ALWAYS_SOFTWARE").then(|| "1".into())),
+            Some("LIBGL_ALWAYS_SOFTWARE=1".into())
+        );
+        assert_eq!(software_renderer_env_from(|k| (k == "LIBGL_ALWAYS_SOFTWARE").then(|| "0".into())), None);
+        assert_eq!(
+            software_renderer_env_from(|k| (k == "GALLIUM_DRIVER").then(|| "llvmpipe".into())),
+            Some("GALLIUM_DRIVER=llvmpipe".into())
+        );
+        assert_eq!(software_renderer_env_from(|k| (k == "GALLIUM_DRIVER").then(|| "iris".into())), None);
+        assert_eq!(
+            software_renderer_env_from(|k| (k == "MESA_LOADER_DRIVER_OVERRIDE").then(|| "swrast".into())),
+            Some("MESA_LOADER_DRIVER_OVERRIDE=swrast".into())
+        );
+        assert!(
+            software_renderer_env_from(
+                |k| (k == "VK_ICD_FILENAMES").then(|| "/usr/share/vulkan/icd.d/lvp_icd.json".into())
+            )
+            .is_some()
+        );
+
+        let forced_sw = evaluate(Facts {
+            software_env: Some("LIBGL_ALWAYS_SOFTWARE=1".into()),
+            ..facts(DEVICES, DISPLAYS, PROPERTIES, "6.14")
+        });
+        assert!(forced_sw.opengl.as_deref().unwrap().contains("LIBGL_ALWAYS_SOFTWARE=1"));
+        assert!(forced_sw.vulkan.as_deref().unwrap().contains("LIBGL_ALWAYS_SOFTWARE=1"));
+        assert!(args(&gl(DisplayAdapter::Virgl), &forced_sw).unwrap_err().contains("Software rendering"));
+
+        // A host with only a software DRM driver refuses 3D.
+        let sw_node = RenderNode {
+            driver: Some("vkms".into()),
+            software_driver: true,
+            egl_ready: None,
+            ..node("/dev/dri/renderD128", true, true)
+        };
+        let sw_only = evaluate(Facts { nodes: vec![sw_node.clone()], ..facts(DEVICES, DISPLAYS, PROPERTIES, "6.14") });
+        assert_eq!(sw_only.default_node, None);
+        assert!(sw_only.opengl.as_deref().unwrap().contains("software or non-3D"));
+
+        // Hybrid GPU host: boot GPU succeeds EGL while secondary GPU fails EGL -> automatic picks boot GPU,
+        // and explicitly selecting the failed node refuses cleanly with the parsed EGL error.
+        let err = parse_egl_probe_error(
+            "qemu-system-x86_64: egl: eglInitialize failed: EGL_NOT_INITIALIZED\nqemu-system-x86_64: egl: render node init failed\n",
+        );
+        assert_eq!(err, "egl: eglInitialize failed: EGL_NOT_INITIALIZED");
+        assert_eq!(parse_egl_probe_error(""), "EGL initialization failed");
+
+        let failed_gpu = RenderNode {
+            driver: Some("nvidia".into()),
+            name: Some("NVIDIA GPU".into()),
+            egl_ready: Some(false),
+            egl_error: Some(err.clone()),
+            ..node("/dev/dri/renderD129", true, false)
+        };
+        let sw_extra = RenderNode {
+            driver: Some("vkms".into()),
+            software_driver: true,
+            egl_ready: None,
+            ..node("/dev/dri/renderD130", true, false)
+        };
+        let hybrid = evaluate(Facts {
+            nodes: vec![node("/dev/dri/renderD128", true, true), failed_gpu.clone(), sw_extra],
+            ..facts(DEVICES, DISPLAYS, PROPERTIES, "6.14")
+        });
+        assert_eq!(hybrid.default_node.as_deref(), Some("/dev/dri/renderD128"));
+        assert_eq!((hybrid.opengl.as_deref(), hybrid.vulkan.as_deref()), (None, None));
+        let bad_choice = Definition { render_node: Some("/dev/dri/renderD129".into()), ..gl(DisplayAdapter::Virgl) };
+        let refused = args(&bad_choice, &hybrid).unwrap_err();
+        assert!(refused.contains("EGL_NOT_INITIALIZED") && refused.contains("/dev/dri/renderD129"), "{refused}");
+        let sw_choice = Definition { render_node: Some("/dev/dri/renderD130".into()), ..gl(DisplayAdapter::Virgl) };
+        let sw_refused = args(&sw_choice, &hybrid).unwrap_err();
+        assert!(sw_refused.contains("vkms") && sw_refused.contains("/dev/dri/renderD130"), "{sw_refused}");
+
+        // When every accessible hardware node fails EGL init, readiness refuses with the EGL error.
+        let all_failed = evaluate(Facts { nodes: vec![failed_gpu], ..facts(DEVICES, DISPLAYS, PROPERTIES, "6.14") });
+        assert_eq!(all_failed.default_node, None);
+        assert!(all_failed.opengl.as_deref().unwrap().contains("EGL_NOT_INITIALIZED"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn probe_egl_node_handles_qmp_greeting_egl_failure_timeout_and_missing_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Sibling tests in this binary fork child processes in parallel, which can briefly hold a
+        // newly written script's writable fd open until `exec` closes it (Linux ETXTBSY).
+        let run = |f: &dyn Fn() -> Result<(), String>| {
+            for _ in 0..20 {
+                let res = f();
+                if !res.as_ref().is_err_and(|e| e.contains("Text file busy")) {
+                    return res;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            f()
+        };
+
+        let ok_bin = make("fake-qemu-ok", "printf '{\"QMP\":{\"version\":{}}}\\n'; exec sleep 5");
+        assert_eq!(run(&|| probe_egl_node(&ok_bin, "/dev/dri/renderD128")), Ok(()));
+
+        let fail_bin = make(
+            "fake-qemu-fail",
+            "echo 'qemu-system-x86_64: egl: eglInitialize failed: EGL_NOT_INITIALIZED' >&2; exit 1",
+        );
+        let err = run(&|| probe_egl_node(&fail_bin, "/dev/dri/renderD129")).unwrap_err();
+        assert!(err.contains("EGL_NOT_INITIALIZED"), "{err}");
+
+        let slow_bin = make("fake-qemu-slow", "exec sleep 5");
+        let err = run(&|| probe_egl_node_with_timeout(&slow_bin, "/dev/dri/renderD128", Duration::from_millis(80)))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+
+        let missing = dir.path().join("no-such-qemu");
+        let err = probe_egl_node(&missing, "/dev/dri/renderD128").unwrap_err();
+        assert!(err.contains("failed to launch QEMU probe"), "{err}");
+    }
+
+    #[test]
+    fn vram_budget_bounds_3d_max_hostmem_and_blob_hostmem() {
+        let ready = evaluate(facts(DEVICES, DISPLAYS, PROPERTIES, "6.14"));
+        let mut cfg = gl(DisplayAdapter::Venus);
+        cfg.vram_mib = Some(512);
+        let built = args(&cfg, &ready).unwrap().unwrap();
+        assert_eq!(built.device, "virtio-vga-gl,max_hostmem=512M,blob=true,hostmem=512M,venus=true");
+        assert!(built.renderer.contains("512 MiB hostmem budget"), "{}", built.renderer);
+
+        // Without blob support, an explicit OpenGL VRAM budget is refused honestly rather than overclaiming enforcement.
+        let no_blob = evaluate(facts(DEVICES, DISPLAYS, "", "6.14"));
+        let mut virgl = gl(DisplayAdapter::Virgl);
+        virgl.vram_mib = Some(256);
+        let refused = args(&virgl, &no_blob).unwrap_err();
+        assert!(refused.contains("blob resource support"), "{refused}");
+        // Leaving VRAM Automatic on a non-blob OpenGL host still starts normally.
+        virgl.vram_mib = None;
+        let default_virgl = args(&virgl, &no_blob).unwrap().unwrap();
+        assert_eq!(default_virgl.device, "virtio-vga-gl");
+        assert!(default_virgl.memory.is_none());
     }
 }

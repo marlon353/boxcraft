@@ -14,8 +14,11 @@ chrono = { workspace = true, features = ["now"] }
 serde.workspace = true
 boxcraft-model.workspace = true
 
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 tempfile.workspace = true
 kvm-ioctls.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -40,5 +43,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # Tests on every host use temporary folders; the Linux build also needs it at run time.
 [dev-dependencies]
+# Dev-only model of the terminal reader and output drain, MIT.
+loom = "0.7.3"
 tempfile.workspace = true
 serde_json.workspace = true

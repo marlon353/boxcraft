@@ -419,7 +419,7 @@ mod tests {
             created: None,
         };
         let before = Library::default();
-        let after = Library { machines: vec![machine.clone()] };
+        let after = Library { machines: vec![machine.clone()], ..Default::default() };
         let dir = directory(&path, id).unwrap();
 
         // A failed image leaves nothing behind and no inventory entry.
@@ -484,7 +484,7 @@ mod tests {
             data_disks: vec![],
             created: None,
         };
-        let library = Library { machines: vec![machine.clone()] };
+        let library = Library { machines: vec![machine.clone()], ..Default::default() };
         allocate_with(path, &Library::default(), &library, machine.id, |image, _| {
             Ok(fs::write(image, [SIGNATURE.as_slice(), content].concat())?)
         })
@@ -596,6 +596,7 @@ mod tests {
                 data_disks: vec![],
                 created: None,
             }],
+            ..Default::default()
         };
         assert!(allocate_with(&path, &Library::default(), &after, id, fake).unwrap_err().to_string().contains("x86"));
         assert!(!directory(&path, id).unwrap().exists());

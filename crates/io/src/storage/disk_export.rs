@@ -117,11 +117,7 @@ fn prepare(lease: &DiskLease, destination: &Path) -> Result<(PathBuf, tempfile::
     if !absent(&destination)? {
         return Err(Error::Disk("The requested disk export destination already exists".into()));
     }
-    // A stale PID is not positive proof of a clean shutdown. The caller
-    // also checks provider state while holding this disk's exclusive lease.
-    if !absent(&lease.dir.join("qemu.pid"))? {
-        return Err(Error::Disk("Confirm the VM has shut down normally before exporting its disk".into()));
-    }
+    super::check_export_pid(&lease.dir, "disk")?;
     platform::recheck(lease)?;
     let virtual_bytes = u64::from(lease.disk.gib) * GIB;
     // Conservatively reserve the full logical disk plus conversion overhead.

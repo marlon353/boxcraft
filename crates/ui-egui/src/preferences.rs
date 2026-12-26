@@ -2,7 +2,10 @@
 //! their limits and the file belong to the engine, so `boxcraft-cli preferences` shows and changes the
 //! same ones. A change is saved as it is made.
 use super::{Desktop, Pick, action, caption, gaps, heading, section};
-use boxcraft_engine::{Control, Definition, Manager, Network, OnClose, PreferenceStore, Preferences};
+use boxcraft_engine::{
+    ConsoleReleaseShortcut, ConsoleScaling, Control, Definition, Manager, Network, OnClose, PreferenceStore,
+    Preferences,
+};
 use craft_dialogs::FileDialog;
 use craft_theme::Variant;
 use craft_theme::variant::Tone;
@@ -265,11 +268,14 @@ impl Desktop {
         let preferences = self.preferences.get();
         let rules = crate::console::Rules {
             click_captures: preferences.console.capture_on_click,
+            release_shortcut: preferences.console.release_shortcut,
             ask_before_reset: preferences.asks_before(&Control::Reset),
             ask_before_power_off: preferences.asks_before(&Control::PowerOff),
         };
         for running in self.session.iter_mut().chain(&mut self.parked) {
             running.rules = rules;
+            running.idle_pause_minutes =
+                self.manager.get(running.id).ok().and_then(|machine| machine.config.idle_pause_minutes);
         }
     }
 
@@ -494,16 +500,40 @@ impl Desktop {
                     );
                 }
                 ui.add_space(gaps(ui).section);
+                section(ui, "Activity overview");
+                let choices = boxcraft_engine::ActivityInterval::ALL.map(|choice| Entry::new(choice, choice.label()));
+                Field::new("Sample activity every")
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text("Applies to the selected running machine's overview. Three seconds is the default; a longer interval asks the guest less often.".into()))
+                    .show(ui, |ui, _| {
+                        Segmented::new("Sample activity every", Bind::bound(&mut draft.activity.interval), &choices).show(ui)
+                    });
+                ui.add_space(gaps(ui).section);
                 section(ui, "Console");
+                let choices = ConsoleScaling::ALL.map(|choice| Entry::new(choice, choice.label()));
+                Field::new("Fit guest display to the window")
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text("Always is the default. When the display is not fitted, it shows at actual size. The console's View menu can override the preference for that machine until BoxCraft closes or you change the preference.".into()))
+                    .show(ui, |ui, _| {
+                        Segmented::new("Fit guest display to the window", Bind::bound(&mut draft.console.scaling), &choices).show(ui)
+                    });
                 Checkbox::new(Bind::bound(&mut draft.console.capture_on_click))
                     .label("Click the guest display to send it input")
                     .show(ui);
                 caption(
                     ui,
                     &crate::commands::host_keys(
-                        "On by default. Off: a click on the display does nothing until you press Ctrl+G, so a stray click cannot hand the keyboard and pointer to the guest. Ctrl+Alt releases them either way.",
+                        "On by default. Off: a click on the display does nothing until you press Ctrl+G, so a stray click cannot hand the keyboard and pointer to the guest.",
                     ),
                 );
+                let choices = ConsoleReleaseShortcut::ALL
+                    .map(|choice| Entry::new(choice, crate::commands::host_keys(choice.label())));
+                Field::new("Release input shortcut")
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text("Hold these keys together to take the keyboard and pointer back from the guest, or to return from the serial terminal.".into()))
+                    .show(ui, |ui, _| {
+                        Segmented::new("Release input shortcut", Bind::bound(&mut draft.console.release_shortcut), &choices).show(ui)
+                    });
                 ui.add_space(gaps(ui).section);
                 section(ui, "Questions");
                 Checkbox::new(Bind::bound(&mut draft.confirmations.reset))
@@ -655,6 +685,8 @@ mod tests {
     #[test]
     fn a_change_on_the_page_is_saved_at_once_refused_when_out_of_range_and_undone_by_restore_defaults() {
         let (folder, app, mut fixture) = desktop("");
+        // This test covers saving, not scrolling. Leave room for the reset question below the other controls.
+        fixture.window(egui::vec2(1000., 1000.));
         let file = folder.path().join("preferences").join("config.toml");
         let with = |app: &Rc<RefCell<Late>>, read: &dyn Fn(&mut Desktop)| read(app.borrow_mut().0.as_mut().unwrap());
         // The preferences key opens the page, and looking at it writes nothing.

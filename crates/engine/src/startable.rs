@@ -1,6 +1,53 @@
 //! Settings a start from disk refuses on this host, refused already when they are saved.
 use super::{Definition, MachineId, Manager};
 
+pub(crate) fn tpm_non_qemu_error(engine: crate::DiskEngine) -> String {
+    match engine {
+        crate::DiskEngine::Apple => {
+            "Apple's Virtualization framework does not provide a TPM. Turn the TPM off, or use a QEMU disk on an Arm64 machine."
+                .into()
+        }
+        _ => "BoxCraft provides a TPM for QEMU disks on Linux x86-64 and Arm64 on Apple silicon only. Turn the TPM off to use this disk."
+            .into(),
+    }
+}
+
+fn tpm_refusal(
+    saved: Option<&Definition>,
+    next: &Definition,
+    engine: Option<crate::DiskEngine>,
+) -> Option<(&'static str, String)> {
+    if next.tpm
+        && !saved.is_some_and(|config| config.tpm)
+        && let Some(engine) = engine
+        && engine != crate::DiskEngine::Qemu
+    {
+        return Some(("tpm", tpm_non_qemu_error(engine)));
+    }
+    None
+}
+
+fn watchdog_refusal(
+    saved: Option<&Definition>,
+    next: &Definition,
+    resolved_arch: crate::Architecture,
+    engine: Option<crate::DiskEngine>,
+) -> Option<(&'static str, String)> {
+    if !next.watchdog {
+        return None;
+    }
+    let had_watchdog = saved.is_some_and(|config| config.watchdog);
+    if !had_watchdog && engine.is_some_and(|engine| engine != crate::DiskEngine::Qemu) {
+        return Some(("watchdog", super::storage::WATCHDOG_QEMU.into()));
+    }
+    let was_arm_watchdog =
+        had_watchdog && saved.is_some_and(|config| config.architecture.resolved() == crate::Architecture::Aarch64);
+    if resolved_arch == crate::Architecture::Aarch64 && !was_arm_watchdog {
+        return Some(("watchdog", boxcraft_model::Invalid::WatchdogArchitecture.to_string()));
+    }
+    None
+}
+
 impl Manager {
     /// The first setting of `next` that a start from this machine's disk refuses here and that `saved` did not
     /// already have: the member of the definition it is about and the reason `start` gives. A definition saved on
@@ -12,6 +59,38 @@ impl Manager {
         saved: Option<&Definition>,
         next: &Definition,
     ) -> Option<(&'static str, String)> {
+        let engine = id.and_then(|id| self.disk_engine(id));
+        if let Some(refused) = watchdog_refusal(saved, next, next.architecture.resolved(), engine) {
+            return Some(refused);
+        }
+        if let Some(refused) = tpm_refusal(saved, next, engine) {
+            return Some(refused);
+        }
+        if next.network == crate::Network::Named {
+            let was_named = saved.is_some_and(|config| config.network == crate::Network::Named);
+            if !was_named && engine.is_some_and(|e| e != crate::DiskEngine::Qemu) {
+                return Some((
+                    "network",
+                    "Named virtual networks are offered for QEMU disk guests only. Choose Disconnected, NAT or another supported mode."
+                        .into(),
+                ));
+            }
+            let was_named_internal = was_named
+                && saved.is_some_and(|config| {
+                    self.network(&config.virtual_network).is_some_and(|n| n.mode == crate::VirtualNetworkMode::Internal)
+                });
+            if !cfg!(target_os = "linux")
+                && !was_named_internal
+                && self.network(&next.virtual_network).is_some_and(|n| n.mode == crate::VirtualNetworkMode::Internal)
+                && self.qemu_runs(id, next)
+            {
+                return Some((
+                    "network",
+                    "An Internal virtual network for a QEMU disk guest needs a Linux x86-64 host so far. Choose another network to start it here."
+                        .into(),
+                ));
+            }
+        }
         let before = saved.map(unsupported).unwrap_or_default();
         let added = unsupported(next).into_iter().find(|refusal| !before.contains(refusal))?;
         self.qemu_runs(id, next).then_some(added)
@@ -101,5 +180,63 @@ mod tests {
             vec![crate::DataDisk { id: crate::MachineId::new_v4(), gib: 1 }];
         let refused = manager.lease(id).unwrap_err();
         assert!(refused.contains("data disks") && refused.contains("runs this machine's disk"), "{refused}");
+        // Turning TPM on for a non-QEMU disk (Apple Virtualization or Hyper-V) is refused on edit.
+        let tpm_refused = manager.unstartable(Some(id), Some(&config), &Definition { tpm: true, ..config.clone() });
+        assert!(matches!(tpm_refused, Some(("tpm", ref msg)) if msg.contains("TPM")), "{tpm_refused:?}");
+        // Existing TPM machines keep other edits working.
+        let with_tpm = Definition { tpm: true, ..config.clone() };
+        assert!(
+            manager
+                .unstartable(Some(id), Some(&with_tpm), &Definition { name: "Renamed".into(), ..with_tpm.clone() })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn non_qemu_tpm_errors_name_apple_virtualization_accurately() {
+        let base = Definition { name: "Arm".into(), ..Default::default() };
+        let with_tpm = Definition { tpm: true, ..base.clone() };
+        let renamed = Definition { name: "Renamed".into(), ..with_tpm.clone() };
+
+        let apple = super::tpm_refusal(Some(&base), &with_tpm, Some(crate::DiskEngine::Apple)).unwrap();
+        assert_eq!(apple.0, "tpm");
+        assert!(apple.1.contains("Apple's Virtualization framework") && apple.1.contains("QEMU disk"), "{}", apple.1);
+
+        let hyperv = super::tpm_refusal(Some(&base), &with_tpm, Some(crate::DiskEngine::HyperV)).unwrap();
+        assert_eq!(hyperv.0, "tpm");
+        assert!(hyperv.1.contains("QEMU disks") && !hyperv.1.contains("Linux x86-64 hosts only"), "{}", hyperv.1);
+
+        assert!(super::tpm_refusal(Some(&with_tpm), &renamed, Some(crate::DiskEngine::Apple)).is_none());
+        assert!(super::tpm_refusal(Some(&base), &with_tpm, Some(crate::DiskEngine::Qemu)).is_none());
+        assert!(super::tpm_refusal(Some(&base), &with_tpm, None).is_none());
+        assert!(super::tpm_refusal(Some(&base), &base, Some(crate::DiskEngine::Apple)).is_none());
+    }
+
+    #[test]
+    fn watchdog_is_refused_for_diskless_arm64_and_non_qemu_disks_while_preserving_existing_edits() {
+        use crate::{Architecture, DiskEngine};
+        let base = Definition { name: "Arm".into(), ..Default::default() };
+        let with_wd = Definition { watchdog: true, ..base.clone() };
+        let explicit_arm = Definition { architecture: Architecture::Aarch64, watchdog: true, ..base.clone() };
+
+        // Diskless create or edit resolving to Arm64 refuses enabling the watchdog.
+        let on_create = super::watchdog_refusal(None, &with_wd, Architecture::Aarch64, None).unwrap();
+        assert_eq!(on_create.0, "watchdog");
+        assert!(on_create.1.contains("Arm64"), "{}", on_create.1);
+        assert!(super::watchdog_refusal(Some(&base), &with_wd, Architecture::Aarch64, None).is_some());
+
+        // Control: x86-64 diskless machine accepts watchdog; turning watchdog off always succeeds.
+        assert!(super::watchdog_refusal(None, &with_wd, Architecture::X86_64, None).is_none());
+        assert!(super::watchdog_refusal(Some(&explicit_arm), &base, Architecture::Aarch64, None).is_none());
+
+        // Existing Arm64 watchdog definition stays editable for unrelated fields.
+        let renamed = Definition { name: "Renamed".into(), ..explicit_arm.clone() };
+        assert!(super::watchdog_refusal(Some(&explicit_arm), &renamed, Architecture::Aarch64, None).is_none());
+
+        // Non-QEMU disk refuses enabling watchdog.
+        let apple =
+            super::watchdog_refusal(Some(&base), &with_wd, Architecture::X86_64, Some(DiskEngine::Apple)).unwrap();
+        assert_eq!(apple.0, "watchdog");
+        assert!(apple.1.contains("x86 QEMU"), "{}", apple.1);
     }
 }

@@ -436,6 +436,23 @@ mod tests {
         let (status, refusal) = authorized(&writer, "POST", &power, off);
         assert_eq!(status, 409, "{refusal}");
         assert_eq!(authorized(&writer, "POST", &power, r#"{"action":"pause"}"#).0, 409);
+        assert_eq!(authorized(&writer, "GET", &format!("/v1/machines/{}/activity", writer.machines[0]), "").0, 409);
+        assert_eq!(authorized(&writer, "POST", &format!("/v1/machines/{}/start", writer.machines[0]), "").0, 409);
+
+        // Unknown machine IDs return 404 across every machine route, not 409.
+        let unknown = MachineId::nil();
+        for (method, path, body) in [
+            ("GET", format!("/v1/machines/{unknown}"), ""),
+            ("GET", format!("/v1/machines/{unknown}/state"), ""),
+            ("GET", format!("/v1/machines/{unknown}/activity"), ""),
+            ("POST", format!("/v1/machines/{unknown}/start"), ""),
+            ("POST", format!("/v1/machines/{unknown}/power"), r#"{"action":"pause"}"#),
+            ("POST", format!("/v1/machines/{unknown}/power"), r#"{"action":"suspend"}"#),
+        ] {
+            let (status, reply) = authorized(&writer, method, &path, body);
+            assert_eq!(status, 404, "{method} {path}: {reply}");
+            assert_eq!(reply["error"], "No such machine");
+        }
     }
 
     #[test]

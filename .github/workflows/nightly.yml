@@ -1,11 +1,11 @@
 name: BoxCraft unsigned nightly
 
-# Enabled for supervised manual runs by the reviewed manual actors only; no schedule yet.
-# The shared producer builds only for an app with a reviewed row in craft-common-actions'
-# nightly-apps.json: until BoxCraft has one, every job after admission skips. A later explicit
-# opt-in adds the cadence, and nightly-dispatch.yml with it, once a manual run has produced
-# every platform below.
+# Scheduled daily at 09:00 UTC, after the other craft apps (00:00-08:30), and runnable by the
+# reviewed manual actors. Manual runs produced and published every platform below (12-23, 12-24),
+# so the cadence is on, with nightly-dispatch.yml, which hands each scheduled run to the signer.
 on:
+  schedule:
+    - cron: '0 9 * * *'
   workflow_dispatch:
 
 permissions:
