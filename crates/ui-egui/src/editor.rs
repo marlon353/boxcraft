@@ -256,10 +256,10 @@ const CATEGORY_LIST_WIDTH: f32 = 148.;
 
 /// Ends the line about a setting this computer does not read.
 /// What a Hyper-V disk does with the saved TPM and Secure Boot.
-const HYPERV_SECURITY: &str = "On this computer a Hyper-V disk on a UEFI machine starts with the saved TPM and Secure Boot. Enforcing uses Microsoft's Windows template for a Windows guest and the Microsoft UEFI Certificate Authority template for others, and Supported, not enforcing is refused. The TPM is new at every start, so turn off BitLocker device encryption in the guest or keep its recovery key. Disk encryption is offered for QEMU disk guests on Linux x86-64. The Configuration page and boxcraft-cli edit can change these settings.";
+const HYPERV_SECURITY: &str = "On this computer a Hyper-V disk on a UEFI machine starts with the saved TPM and Secure Boot. Enforcing uses Microsoft's Windows template for a Windows guest and the Microsoft UEFI Certificate Authority template for others, and Supported, not enforcing is refused. The TPM is new at every start, so turn off BitLocker device encryption in the guest or keep its recovery key. Disk encryption is offered for QEMU disk guests on Linux x86-64. Use the optional Raw tab in Machine settings or boxcraft-cli edit to change these settings.";
 /// Said at the top of Settings while the machine's guest runs.
 const RUNNING: &str = "This machine is running. Group, notes, favorite and the starting and closing choices can be changed now. The rest shows what is saved: power off the machine first to change it.";
-const ELSEWHERE: &str = "This computer keeps what is saved and does not use it. The Configuration page and boxcraft-cli edit can change it.";
+const ELSEWHERE: &str = "This computer keeps what is saved and does not use it. Use the optional Raw tab in Machine settings or boxcraft-cli edit to change it.";
 
 pub struct Editor {
     pub id: Option<MachineId>,
@@ -303,6 +303,7 @@ pub struct Editor {
     expanded: bool,
     category: Category,
     pub(super) raw: Option<Result<Box<crate::raw::Raw>, String>>,
+    raw_visible: bool,
     problem: Problem,
     links: Links,
     suggested: Definition,
@@ -448,6 +449,7 @@ impl Editor {
             expanded: true,
             category: Category::default(),
             raw: None,
+            raw_visible: false,
             problem: Problem::default(),
             links: Links::default(),
             suggested: config.clone(),
@@ -521,6 +523,34 @@ impl Editor {
     /// Show the category that owns a setting.
     pub(super) fn open_on(&mut self, place: Place) {
         self.category = Category::of(place).unwrap_or_default();
+    }
+
+    /// A hidden tab keeps any draft so it can be recovered by showing Raw again.
+    pub(super) fn sync_raw_preference(&mut self, manager: &Manager, show: bool) {
+        let Some(id) = self.id else { return };
+        self.raw_visible = show;
+        if show {
+            self.raw.get_or_insert_with(|| crate::raw::Raw::for_settings(manager, id).map(Box::new));
+        } else {
+            if !self.raw_edited() {
+                self.raw = None;
+            }
+            if self.category == Category::Raw {
+                self.category = Category::General;
+            }
+        }
+    }
+
+    fn raw_edited(&self) -> bool {
+        matches!(&self.raw, Some(Ok(raw)) if raw.edited())
+    }
+
+    pub(super) fn raw_save_blocker(&self) -> Option<&'static str> {
+        self.raw_edited().then_some(if self.raw_visible {
+            "Discard the unsaved JSON in the Raw tab before saving the other settings. Copy it first if you want to keep it."
+        } else {
+            "There is unsaved JSON in the hidden Raw tab. Show Raw in Preferences and discard the draft before saving these settings. Copy it first if you want to keep it."
+        })
     }
 
     /// Show why Save changes was refused: beside its field, in the category that holds it, with the focus moved
@@ -902,6 +932,10 @@ impl Editor {
             refusal(ui, &refused.message);
             ui.add_space(super::gaps(ui).stack);
         }
+        let raw_blocker = self.raw_save_blocker();
+        if let Some(reason) = raw_blocker {
+            refusal(ui, reason);
+        }
         ui.horizontal_wrapped(|ui| {
             let start = matches!(boot, Ok(BootOffer::Live | BootOffer::LiveAndInstall));
             let install = matches!(boot, Ok(BootOffer::LiveAndInstall | BootOffer::Install));
@@ -918,18 +952,14 @@ impl Editor {
             {
                 event = Some(Event::Save(Some(AfterSave::Start)));
             }
-            if action(
-                ui,
-                if start {
-                    "Create only"
-                } else if new {
-                    "Create machine"
-                } else {
-                    "Save changes"
-                },
-                "save",
-                if start { Variant::SECONDARY } else { Variant::PRIMARY },
-            ) {
+            let label = if start { "Create only" } else if new { "Create machine" } else { "Save changes" };
+            if Button::new(label)
+                .icon(IconId::new("save"))
+                .variant(if start { Variant::SECONDARY } else { Variant::PRIMARY })
+                .enabled(raw_blocker.is_none())
+                .show(ui)
+                .clicked()
+            {
                 event = Some(Event::Save(None));
             }
             if super::cancel(ui) {
@@ -1064,11 +1094,17 @@ impl Editor {
                     if let (Some(id), Some((manager, saved_iso))) = (self.id, raw_context) {
                         let form_clean = self.iso.as_ref() == saved_iso
                             && self.floppy == self.saved_floppy
-                            && manager
-                                .get(id)
-                                .is_ok_and(|machine| self.checked().is_ok_and(|config| config == machine.config));
+                            && manager.get(id).is_ok_and(|machine| {
+                                let mut saved = machine.config.clone();
+                                // Match the normalization in checked() without changing the saved definition.
+                                saved.guest_agent =
+                                    saved.guest_agent.filter(|&on| on != agent_by_default(saved.guest.trim()));
+                                self.checked().is_ok_and(|config| config == saved)
+                            });
                         match &mut self.raw {
-                            Some(Ok(raw)) => *event = raw.show_json(ui, manager, id, form_clean).map(Event::SaveRaw),
+                            Some(Ok(raw)) => {
+                                *event = raw.show_json(ui, manager, id, form_clean, self.running).map(Event::SaveRaw);
+                            }
                             Some(Err(error)) => refusal(ui, error),
                             None => {}
                         }
@@ -1084,7 +1120,7 @@ impl Editor {
     /// `focus` it takes the focus, as the first control of the page.
     fn category_list(&mut self, ui: &mut Ui, focus: bool) {
         let mut categories = Category::ALL.to_vec();
-        if self.raw.is_some() {
+        if self.raw_visible {
             categories.push(Category::Raw);
         }
         let rows = keyed(&categories, |category| *category).with_text(|category| category.label().into());
@@ -2405,7 +2441,7 @@ fn sound_view(macos: bool, apple_host: bool, qemu_sound: bool, macos_guest: bool
         })
     } else if apple_host && macos_guest {
         SoundView::ReadOnly(
-            "A macOS guest on Apple's Virtualization framework attaches a playback-only VirtIO sound device when Sound is turned on under Configuration or with boxcraft-cli edit --sound true (not yet checked in a guest)."
+            "A macOS guest on Apple's Virtualization framework attaches a playback-only VirtIO sound device when Sound is turned on in the optional Raw tab in Machine settings or with boxcraft-cli edit --sound true (not yet checked in a guest)."
                 .into(),
         )
     } else if apple_host && fixed_disk {

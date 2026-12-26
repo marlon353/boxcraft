@@ -12,6 +12,8 @@ pub(super) struct Raw {
     saved: String,
     /// The text the engine last checked.
     checked: String,
+    /// Guest state the last validation used, from the desktop's background probe.
+    checked_running: Option<bool>,
     /// The edited definition in plain words, once the engine accepts it.
     draft: Option<Vec<Setting>>,
     /// Why the engine refuses the edited definition.
@@ -142,6 +144,7 @@ impl Raw {
         Ok(Self {
             text: saved.clone(),
             checked: saved.clone(),
+            checked_running: None,
             saved,
             draft: None,
             refusal: None,
@@ -151,17 +154,29 @@ impl Raw {
         })
     }
 
-    /// Ask the engine about the edited JSON, once per edit and never per frame.
-    fn check(&mut self, manager: &Manager, id: MachineId) {
-        if self.text == self.checked {
+    pub(super) fn edited(&self) -> bool {
+        self.text != self.saved
+    }
+
+    /// Ask the engine again when the draft or the observed guest state changes, never every frame.
+    fn check(&mut self, manager: &Manager, id: MachineId, running: bool) {
+        self.check_on_change(running, |text| manager.check_raw_config(id, text));
+    }
+
+    fn check_on_change(&mut self, running: bool, validate: impl FnOnce(&str) -> Result<Machine, Refusal>) {
+        if self.text == self.checked && self.checked_running == Some(running) {
             return;
         }
         self.checked.clone_from(&self.text);
+        self.checked_running = Some(running);
         self.error.clear();
-        (self.draft, self.refusal) = match manager.check_raw_config(id, &self.text) {
-            _ if self.text == self.saved => (None, None),
-            Ok(edited) => (Some(describe_for(&edited, self.runner)), None),
-            Err(refusal) => (None, Some(refusal)),
+        (self.draft, self.refusal) = if !self.edited() {
+            (None, None)
+        } else {
+            match validate(&self.text) {
+                Ok(edited) => (Some(describe_for(&edited, self.runner)), None),
+                Err(refusal) => (None, Some(refusal)),
+            }
         };
     }
 
@@ -275,7 +290,14 @@ impl Raw {
     }
 
     /// Render the same engine-validated JSON editor inline, without another settings pane.
-    pub fn show_json(&mut self, ui: &mut Ui, manager: &Manager, id: MachineId, form_clean: bool) -> Option<String> {
+    pub fn show_json(
+        &mut self,
+        ui: &mut Ui,
+        manager: &Manager,
+        id: MachineId,
+        form_clean: bool,
+        running: bool,
+    ) -> Option<String> {
         let machine = manager.get(id).ok()?;
         caption(
             ui,
@@ -293,12 +315,12 @@ impl Raw {
             .limit(65_536)
             .sizing(Sizing::FillWidth)
             .show(ui);
-        self.check(manager, id);
+        self.check(manager, id, running);
         let saved = describe_for(machine, self.runner);
         let changed = self.draft.as_ref().map_or_else(Vec::new, |draft| changes(&saved, draft));
         let edited = self.text != self.saved;
         if !form_clean {
-            problem(ui, "Save your changes in the other settings tabs or close Settings before saving JSON.");
+            problem(ui, "Other Settings tabs have unsaved changes. Undo those changes to save JSON, or copy and discard the JSON draft before saving the other settings.");
         }
         if let Some(refusal) = &self.refusal {
             let setting = refusal.setting.as_deref().and_then(|path| saved.iter().find(|setting| setting.holds(path)));
@@ -361,6 +383,23 @@ mod tests {
     }
 
     #[test]
+    fn settings_review_rechecks_unchanged_json_on_guest_state_changes_only() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(folder.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), memory_mib: 512, ..Default::default() }).unwrap();
+        let mut raw = Raw::for_settings(&manager, id).unwrap();
+        raw.text = raw.saved.replace("Lab", "JSON draft");
+        raw.check_on_change(true, |_| Err(Refusal { message: "Guest running".into(), setting: None }));
+        assert!(raw.refusal.is_some());
+        raw.check_on_change(true, |_| panic!("the same running state and draft are already checked"));
+        raw.check_on_change(false, |text| manager.check_raw_config(id, text));
+        assert!(raw.refusal.is_none() && raw.draft.is_some(), "a stopped guest allows the unchanged draft");
+        raw.check_on_change(false, |_| panic!("the same stopped state and draft are already checked"));
+        raw.check_on_change(true, |_| Err(Refusal { message: "Guest running".into(), setting: None }));
+        assert!(raw.refusal.is_some() && raw.draft.is_none());
+    }
+
+    #[test]
     fn preview_quotes_arguments_that_a_shell_would_split() {
         let argv = ["qemu", "-m", "64M", "-blockdev", "{\"a\":\"it's\"}", "-name", ""].map(String::from);
         assert_eq!(shell(&argv), "qemu \\\n  -m 64M \\\n  -blockdev '{\"a\":\"it'\\''s\"}' \\\n  -name ''");
@@ -373,17 +412,17 @@ mod tests {
         let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
         let mut page = Raw::new(&manager, id).unwrap();
         let saved = describe_for(manager.get(id).unwrap(), manager.runner(id));
-        page.check(&manager, id);
+        page.check(&manager, id, false);
         assert!(page.draft.is_none() && page.refusal.is_none(), "an untouched page shows the saved settings");
 
         page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 2").replace("\"nat\"", "\"disconnected\"");
-        page.check(&manager, id);
+        page.check(&manager, id, false);
         let draft = page.draft.as_deref().expect("a valid edit is described");
         assert_eq!(changes(&saved, draft), [("Virtual CPUs", "1", "2"), ("Network", "NAT", "Disconnected")]);
         assert_eq!(manager.get(id).unwrap().config.cpus, 1, "describing an edit saves nothing");
 
         page.text = page.saved.replace("\"cpus\": 1", "\"cpus\": 0");
-        page.check(&manager, id);
+        page.check(&manager, id, false);
         assert!(page.draft.is_none(), "a refused edit is never shown as the machine's settings");
         let refusal = page.refusal.as_ref().expect("the refusal");
         let about: Vec<_> = saved.iter().filter(|s| refusal.setting.as_deref().is_some_and(|p| s.holds(p))).collect();
@@ -392,10 +431,10 @@ mod tests {
 
         // Different spacing is the same definition: nothing to save, and nothing marked as changed.
         page.text = page.saved.replace("  ", " ");
-        page.check(&manager, id);
+        page.check(&manager, id, false);
         assert!(changes(&saved, page.draft.as_deref().expect("still valid")).is_empty());
         page.text.clone_from(&page.saved);
-        page.check(&manager, id);
+        page.check(&manager, id, false);
         assert!(page.draft.is_none() && page.refusal.is_none());
     }
 }

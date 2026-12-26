@@ -851,6 +851,9 @@ impl Desktop {
 
     fn save(&mut self) -> Result<(), editor::Refused> {
         let Some(editor) = &self.editor else { return Ok(()) };
+        if let Some(reason) = editor.raw_save_blocker() {
+            return Err(reason.to_owned().into());
+        }
         let mut config = editor.checked()?;
         let mut grow = None;
         let id = if let Some(id) = editor.id {
@@ -1104,6 +1107,11 @@ impl Desktop {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
+            if let Some(id) = editor.id {
+                // Reuse the desktop's session and background probe; don't probe the guest each frame.
+                editor.running = self.background.contains(&id)
+                    || self.session.iter().chain(&self.parked).any(|guest| guest.id == id);
+            }
             let raw_context = editor.id.map(|id| (&self.manager, self.media.get(&id)));
             let event = ui.push_id(editor.id, |ui| editor.show(ui, raw_context)).inner.or(self.editor_action.take());
             match event {

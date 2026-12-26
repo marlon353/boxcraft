@@ -682,9 +682,7 @@ impl Desktop {
                     && let Ok(m) = self.manager.get(id)
                 {
                     let mut editor = Editor::new(Some(id), m.config.clone());
-                    if self.preferences.get().machine_settings.show_raw {
-                        editor.raw = Some(crate::raw::Raw::for_settings(&self.manager, id).map(Box::new));
-                    }
+                    editor.sync_raw_preference(&self.manager, self.preferences.get().machine_settings.show_raw);
                     editor.fixed_disk = m.disk.is_some();
                     editor.running = self.guest(id).is_some() || self.background.contains(&id);
                     editor.qemu_disk = self.manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu);
