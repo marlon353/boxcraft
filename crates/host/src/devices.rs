@@ -212,6 +212,56 @@ pub struct GpuReadiness {
     pub partitioning: Option<crate::gpu_partition::GpuPartitioning>,
 }
 
+/// One host PCI function as reported by Linux, without a passthrough verdict.
+#[derive(Debug, Clone, Serialize)]
+pub struct PciFunction {
+    pub address: String,
+    pub class: String,
+    pub vendor: String,
+    pub device: String,
+    pub name: Option<String>,
+    pub driver: Option<String>,
+    pub iommu_group: Option<String>,
+}
+
+/// Inspect Linux PCI devices without opening a guest, binding drivers or changing privileges.
+pub fn pci_devices() -> std::io::Result<Vec<PciFunction>> {
+    #[cfg(target_os = "linux")]
+    return pci_devices_at(std::path::Path::new("/"));
+    #[cfg(not(target_os = "linux"))]
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "PCI device inventory requires a Linux host"))
+}
+
+#[cfg(target_os = "linux")]
+fn pci_devices_at(root: &std::path::Path) -> std::io::Result<Vec<PciFunction>> {
+    let names = pci_ids(root);
+    let mut devices = Vec::new();
+    let entries = std::fs::read_dir(root.join("sys/bus/pci/devices"))
+        .map_err(|error| std::io::Error::new(error.kind(), format!("Cannot read the Linux PCI inventory: {error}")))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let class = read(&path, "class");
+        let vendor = read(&path, "vendor");
+        let device = read(&path, "device");
+        // A function removed while scanning may no longer have any readable attributes.
+        if class.is_empty() && vendor.is_empty() && device.is_empty() {
+            continue;
+        }
+        devices.push(PciFunction {
+            address: entry.file_name().to_string_lossy().into_owned(),
+            name: pci_name(&names, &vendor, &device),
+            driver: link(&path, "driver"),
+            iommu_group: link(&path, "iommu_group"),
+            class,
+            vendor,
+            device,
+        });
+    }
+    devices.sort_by(|a, b| a.address.cmp(&b.address));
+    Ok(devices)
+}
+
 /// Every passthrough report says this until the steps have been followed on a real card.
 pub const NOT_CHECKED_ON_HARDWARE: &str = "GPU passthrough and these steps have not yet been checked on physical hardware. They come from published kernel, QEMU and distribution documentation.";
 
@@ -946,6 +996,22 @@ mod sysfs_tests {
             fs::create_dir_all(root.join("dev/vfio")).unwrap();
             fs::write(root.join("dev/vfio").join(group), "").unwrap();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inventory_keeps_non_display_functions_and_distinguishes_unreported_groups() {
+        let root = tempfile::tempdir().unwrap();
+        let nic = "0000:02:00.0";
+        function(root.path(), nic, "0x020000", None, Some("igb"), None);
+        function(root.path(), AUDIO, "0x040300", None, Some("snd_hda_intel"), Some("7"));
+        function(root.path(), GPU, "0x030000", Some("0"), Some("nvidia"), Some("7"));
+        let list = pci_devices_at(root.path()).unwrap();
+        assert_eq!(list.iter().map(|d| d.address.as_str()).collect::<Vec<_>>(), [GPU, AUDIO, nic]);
+        assert_eq!(list[0].iommu_group, list[1].iommu_group);
+        assert!(list[0].iommu_group.is_some());
+        assert_ne!(list[0].driver, list[1].driver);
+        assert!(list[2].iommu_group.is_none());
     }
 
     fn only(root: &Path) -> Gpu {
