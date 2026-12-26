@@ -1,7 +1,11 @@
 //! The sampler belongs to a single attached console. Discard its inbox when the view changes.
 use super::*;
 use boxcraft_engine::{Activity, DiskHistory, DiskRate, GuestInfo};
-use std::{collections::VecDeque, sync::mpsc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::mpsc,
+    time::Instant,
+};
 
 const CPU_INTERVALS: usize = 10;
 const MEMORY_SAMPLES: usize = 10;
@@ -87,14 +91,7 @@ impl Meter {
                 Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
                 Ok(Sample::Activity(time, sample)) => {
                     let running = sample.as_ref().filter(|sample| sample.state == "running");
-                    self.cpu.observe(running.and_then(|sample| {
-                        Some(CpuReading {
-                            at: time,
-                            session: sample.vcpu_session?,
-                            ns: sample.vcpu_time_ns?,
-                            cpus: sample.cpus,
-                        })
-                    }));
+                    self.cpu.observe(running.and_then(|sample| CpuReading::from_activity(time, sample)));
                     self.disk.sample(time, running);
                     self.memory.observe(running);
                     if sample.as_ref().is_none_or(|sample| sample.state != "running") {
@@ -113,6 +110,109 @@ struct CpuReading {
     session: MachineId,
     ns: u64,
     cpus: usize,
+}
+
+impl CpuReading {
+    fn from_activity(at: Instant, sample: &Activity) -> Option<Self> {
+        (sample.state == "running").then_some(())?;
+        Some(Self { at, session: sample.vcpu_session?, ns: sample.vcpu_time_ns?, cpus: sample.cpus })
+    }
+}
+
+type ListBatch = Vec<(MachineId, Option<CpuReading>)>;
+
+/// List samples never ask the guest agent, and one worker serves all visible running rows.
+#[derive(Default)]
+pub(super) struct ListCpu {
+    pending: Option<mpsc::Receiver<ListBatch>>,
+    last_started: Option<Instant>,
+    history: HashMap<MachineId, CpuHistory>,
+    wanted: HashSet<MachineId>,
+}
+
+impl ListCpu {
+    pub fn clear(&mut self) {
+        // Keep the worker slot until its sender is done, even across a rapid off/on toggle.
+        self.history.clear();
+        self.wanted.clear();
+        self.last_started = None;
+    }
+
+    pub fn sample(&mut self, ctx: &Context, manager: &Manager, running: HashSet<MachineId>, interval: Duration) {
+        self.history.retain(|id, _| running.contains(id));
+        self.wanted.retain(|id| running.contains(id));
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    self.pending = None;
+                    for (id, reading) in batch {
+                        if self.wanted.contains(&id) {
+                            self.history.entry(id).or_default().observe(reading);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if running.is_empty() {
+            self.clear();
+            return;
+        }
+        let now = Instant::now();
+        if self.pending.is_none() && next_sample_in(self.last_started, now, interval).is_zero() {
+            let path = manager.path().to_owned();
+            let wake = ctx.clone();
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some(rx);
+            self.last_started = Some(now);
+            self.wanted.clone_from(&running);
+            std::thread::spawn(move || {
+                let manager = Manager::open(Some(path)).ok();
+                let batch = running
+                    .into_iter()
+                    .map(|id| {
+                        let reading = manager
+                            .as_ref()
+                            .and_then(|manager| manager.activity(id).ok())
+                            .and_then(|sample| CpuReading::from_activity(Instant::now(), &sample));
+                        (id, reading)
+                    })
+                    .collect();
+                let _ = tx.send(batch);
+                wake.request_repaint();
+            });
+        }
+        let left = next_sample_in(self.last_started, now, interval);
+        ctx.request_repaint_after(if left.is_zero() { interval } else { left });
+    }
+
+    pub fn picture(&self, id: MachineId, name: &str) -> Option<craft_ui::display::Picture<'_>> {
+        use craft_ui::{display::Picture, list::ThumbAspect, primitives::StrokeWidth};
+        let samples = &self.history.get(&id)?.percent;
+        if samples.len() < 2 {
+            return None;
+        }
+        let values = samples.iter().map(|p| format!("{p}%")).collect::<Vec<_>>().join(", ");
+        let label = format!("{name} CPU history, oldest first: {values}");
+        Some(Picture::painter(label, ThumbAspect::new(2, 1), move |cx, rect| {
+            let width = cx.stroke_width(StrokeWidth::Medium);
+            let rect = rect.shrink(width);
+            if rect.is_positive() {
+                let points = samples
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        egui::pos2(
+                            rect.left() + rect.width() * i as f32 / (samples.len() - 1) as f32,
+                            rect.bottom() - rect.height() * f32::from(*p) / 100.,
+                        )
+                    })
+                    .collect();
+                cx.data_shapes([egui::Shape::line(points, egui::Stroke::new(width, cx.ink()))]);
+            }
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -328,6 +428,20 @@ mod tests {
         assert!(history.percent.is_empty());
         history.observe(None);
         assert!(history.previous.is_none());
+    }
+
+    #[test]
+    fn clearing_list_cpu_ignores_a_batch_started_before_the_option_was_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::open(Some(dir.path().join("library.json"))).unwrap();
+        let id = MachineId::new_v4();
+        let (tx, rx) = mpsc::channel();
+        let mut list = ListCpu { pending: Some(rx), wanted: HashSet::from([id]), ..Default::default() };
+        list.clear();
+        tx.send(vec![(id, Some(CpuReading { at: Instant::now(), session: id, ns: 42, cpus: 1 }))]).unwrap();
+        list.last_started = Some(Instant::now());
+        list.sample(&Context::default(), &manager, HashSet::from([id]), Duration::from_secs(3));
+        assert!(!list.history.contains_key(&id));
     }
 
     #[test]
