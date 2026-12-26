@@ -501,6 +501,11 @@ impl Desktop {
                 }
                 ui.add_space(gaps(ui).section);
                 section(ui, "Activity overview");
+                if cfg!(target_os = "linux") {
+                    Checkbox::new(Bind::bound(&mut draft.activity.show_list_cpu))
+                        .label("Show CPU graphs in the machine list")
+                        .show(ui);
+                }
                 let choices = boxcraft_engine::ActivityInterval::ALL.map(|choice| Entry::new(choice, choice.label()));
                 Field::new("Sample activity every")
                     .layout(FieldLayout::Above)

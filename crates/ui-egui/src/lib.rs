@@ -186,6 +186,7 @@ pub struct Desktop {
     remove_when_off: Option<RemoveWhenOff>,
     /// Samples the selected background guest. Reset it whenever the selection changes.
     meter: activity::Meter,
+    list_cpu: activity::ListCpu,
     /// Cached driver/guest-tools rollback readiness for the selected machine so `details` does not probe sockets every frame.
     rollback: Option<RollbackCache>,
     message: String,
@@ -369,6 +370,7 @@ impl Desktop {
             confirm_power: None,
             remove_when_off: None,
             meter: Default::default(),
+            list_cpu: Default::default(),
             rollback: None,
             message: String::new(),
             announced: String::new(),
@@ -546,6 +548,7 @@ impl Desktop {
             .filter(|m| m.config.name.to_lowercase().contains(&query) || m.config.guest.to_lowercase().contains(&query))
             .collect();
         if visible.is_empty() {
+            self.list_cpu.clear();
             caption(
                 ui,
                 if self.manager.machines().is_empty() {
@@ -560,6 +563,20 @@ impl Desktop {
         let tokens = craft_ui::runtime::env::Env::of(ui).tokens.clone();
         let dot = |tone: Tone| craft_ui::style::DataColor::new(craft_ui::style::rgba_color(tone.ink(tokens.tokens())));
         let rows = Rows::new(&visible, &self.closed_groups);
+        let activity = &self.preferences.get().activity;
+        if cfg!(target_os = "linux") && activity.show_list_cpu {
+            let running = rows
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Machine(id) if matches!(self.status(*id), "Running" | "In background") => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            self.list_cpu.sample(ui.ctx(), &self.manager, running, activity.interval.duration());
+        } else {
+            self.list_cpu.clear();
+        }
         // No row shows as selected while a page for a machine still to be made is open.
         let shown = self.preview.is_none() && self.editor.as_ref().is_none_or(|e| e.id.is_some());
         let mut selection =
@@ -579,6 +596,11 @@ impl Desktop {
                     let status = self.status(machine.id);
                     let row = ListRow::new(cfg.name.clone()).depth(usize::from(!cfg.group.is_empty()));
                     let row = if cfg.favorite { row.trailing_icon(IconId::new("star"), "Favorite") } else { row };
+                    let row = if let Some(picture) = self.list_cpu.picture(*id, &cfg.name) {
+                        row.optional_field(picture, |_| {})
+                    } else {
+                        row
+                    };
                     row.detail(format!("{}   ·   {status}", cfg.guest))
                         .icon({
                             let icon = guest_icons::icon(&cfg.guest);
