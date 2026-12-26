@@ -725,6 +725,8 @@ impl Manager {
                     ),
                     state => format!("Used by {}{others}, which is {state}. Power it off first.", user.name),
                 })
+            } else if catalog::is_downloading(&path) {
+                Some("Part of a download that is still running. Cancel the download or let it finish first.".into())
             } else {
                 None
             };
@@ -1171,6 +1173,37 @@ mod tests {
         // Once the machine lets go of it, the same request deletes it.
         manager.remove_media_file("used.iso", &[]).unwrap();
         assert!(!used.exists());
+    }
+
+    #[test]
+    fn a_running_download_is_kept_and_an_interrupted_one_can_be_deleted() {
+        let (_tmp, manager) = library();
+        // What the catalog downloader keeps in the folder: the bytes so far and the file it holds locked.
+        let part = media(&manager, "alpine.iso.4096.part", 64);
+        let claim = media(&manager, "alpine.iso.boxcraft-lock", 0);
+        let direct = media(&manager, "own.iso.boxcraft-partial", 64);
+        let other = media(&manager, "debian.iso.4096.part", 64);
+        let held = [&claim, &direct].map(|path| {
+            let file = fs::File::open(path).unwrap();
+            file.lock().unwrap();
+            file
+        });
+        let listed = manager.media_inventory(&[]);
+        for path in [&part, &claim, &direct] {
+            assert!(!item(&listed, path).deletable(), "{}", path.display());
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let refused = manager.remove_media_file(name, &[]).unwrap_err();
+            assert!(refused.contains("download") && path.exists(), "{refused}");
+        }
+        assert!(item(&listed, &other).deletable(), "nothing downloads this one");
+        // Once the download has stopped, what it left can go. Unlocked first, because a process that another test
+        // starts can hold a copy of the open files for a moment.
+        held.iter().for_each(|file| file.unlock().unwrap());
+        drop(held);
+        for name in ["alpine.iso.4096.part", "own.iso.boxcraft-partial"] {
+            manager.remove_media_file(name, &[]).unwrap();
+        }
+        assert!(!part.exists() && !direct.exists());
     }
 
     #[test]

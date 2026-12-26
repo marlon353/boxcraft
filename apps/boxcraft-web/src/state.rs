@@ -2091,18 +2091,18 @@ mod tests {
         assert!(!state.live.as_ref().unwrap().input_armed && state.notice.as_deref().unwrap().contains("Re-enable"));
 
         // Input enabled again before that frame releases the keys first, and only once.
-        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+        assert!(state.apply(Incoming::Input { generation, id, live_session: session, result: Ok(()) }).is_none());
         assert!(state.set_input_armed(true).is_none());
         assert!(state.queue_input(RemoteInput::Key { key: "a".into(), confirm: false }).is_some());
         let dropped = Err(RpcError::Transport("network dropped".into()));
-        assert!(state.apply(Incoming::Input { generation, id, result: dropped }).is_none());
+        assert!(state.apply(Incoming::Input { generation, id, live_session: session, result: dropped }).is_none());
         let release = state.set_input_armed(true);
         assert!(matches!(release, Some(Outgoing::Input { input: RemoteInput::ReleaseKeys, .. })));
         assert!(state.queue_input(RemoteInput::Key { key: "b".into(), confirm: false }).is_none());
-        let next = state.apply(Incoming::Input { generation, id, result: Ok(()) });
+        let next = state.apply(Incoming::Input { generation, id, live_session: session, result: Ok(()) });
         assert!(matches!(next, Some(Outgoing::Input { input: RemoteInput::Key { key, .. }, .. }) if key == "b"));
         assert!(!state.live.as_ref().unwrap().needs_release_on_reconnect);
-        assert!(state.apply(Incoming::Input { generation, id, result: Ok(()) }).is_none());
+        assert!(state.apply(Incoming::Input { generation, id, live_session: session, result: Ok(()) }).is_none());
 
         // Exhausting MAX_RECONNECT_ATTEMPTS stops the live console cleanly.
         let mut t = 20.0;
