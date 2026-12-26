@@ -638,6 +638,8 @@ enum Command {
     Bridges,
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
+    /// List PCI functions, drivers and IOMMU group numbers on Linux. Reads only.
+    PciDevices,
     /// Report what GPU passthrough still needs on this Linux host, with the host steps for each adapter and
     /// what is already done, or on Windows which GPUs Hyper-V can partition for a guest. Reads only and changes
     /// nothing: you run the steps. Not yet checked on physical GPUs.
@@ -1029,6 +1031,10 @@ struct Options {
     /// Arm64 guests have VirtIO block, or NVMe for Windows, whatever is saved.
     #[arg(long)]
     disk_controller: Option<boxcraft_engine::DiskController>,
+    /// The QEMU system disk serial, up to 20 ASCII letters, digits, dots, underscores or hyphens.
+    /// An empty value restores the controller default.
+    #[arg(long)]
+    disk_serial: Option<String>,
     /// true or false. Give a QEMU disk guest a VirtIO random number generator fed from the host's /dev/urandom,
     /// at PCI slot 4. On for a new machine; a machine saved before it existed has it off. A guest without the
     /// driver ignores it.
@@ -1222,6 +1228,7 @@ impl Options {
             boot_order: self.boot_order.unwrap_or(current.boot_order),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
+            disk_serial: self.disk_serial.unwrap_or(current.disk_serial),
             guest_agent: self.guest_agent.or(current.guest_agent),
             rng: self.rng.unwrap_or(current.rng),
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
@@ -1529,7 +1536,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                         return Err("Supply one password line through a pipe with --password-stdin".into());
                     }
                     let mut text = Zeroizing::new(String::new());
-                    std::io::stdin().lock().take(131).read_to_string(&mut text)?;
+                    // 129 characters of up to four bytes and a line ending: enough to tell a line that is too long.
+                    std::io::stdin().lock().take(129 * 4 + 2).read_to_string(&mut text)?;
                     let line = Zeroizing::new(text.lines().next().unwrap_or_default().to_owned());
                     if text.lines().count() != 1 || line.contains('\r') || line.chars().count() > 128 {
                         return Err("Supply exactly one password line of at most 128 characters".into());
@@ -2114,9 +2122,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Bridges => json!(boxcraft_engine::bridging()),
         Command::Devices => json!(boxcraft_engine::devices()),
+        Command::PciDevices => json!(boxcraft_engine::pci_devices()?),
         Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
         Command::GpuReadiness { steps: true } => {
-            print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
+            emit(&passthrough_steps(&boxcraft_engine::gpu_readiness()))?;
             return Ok(None);
         }
         Command::Readiness3d => json!(boxcraft_engine::readiness_3d(true)),

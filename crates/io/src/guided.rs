@@ -287,7 +287,9 @@ netplan news nobody nogroup opensrf operator plugdev polkitd pollinate powerdev 
 qmailp qmailq qmailr qmails radvd rdma render root saned sasl sbuild scanner sgx shadow slocate slurm src ssh
 sshd ssl-cert sslwrap staff statd sudo sync sys syslog systemd-journal systemd-network systemd-resolve
 systemd-timesync tac-plus tape tcpdump telnetd tftpd tss tty users utmp uucp uuidd vchkpw video voice vpopmail
-www-data chrony dbus halt lock mem polkitd shutdown sssd systemd-coredump systemd-oom utempter wheel";
+www-data chrony dbus halt lock mem polkitd shutdown sssd systemd-coredump systemd-oom utempter wheel
+auditdistd audit authpf dialer hast idletime mailnull network ntpd pop realtime smmsp tests toor u2f unbound
+http log power proc";
     if RESERVED.split_ascii_whitespace().any(|name| name == user) {
         return Err("Choose a username that is not reserved for a system account.".into());
     }
@@ -529,6 +531,14 @@ mod tests {
             "dhcpcd",
             "tss",
             "kvm",
+            // Accounts and groups of FreeBSD's base system and of Arch's filesystem package.
+            "toor",
+            "ntpd",
+            "unbound",
+            "tests",
+            "http",
+            "log",
+            "network",
             "1name",
             "Ab",
             "a:b",

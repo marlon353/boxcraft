@@ -20,9 +20,9 @@ enum Escape {
     Start,
     /// Inside `ESC [`, with the parameter bytes so far.
     Csi(String),
-    /// Inside `ESC ]` (an operating system command), up to BEL or `ESC \`.
-    Osc { escaped: bool },
-    /// After an ESC that takes one more byte, such as a character set choice.
+    /// Inside a control string (`ESC ]`, `ESC P` and the like), up to the ESC of `ESC \`. BEL ends some too.
+    Text { bell: bool },
+    /// After an ESC that takes more bytes, such as a character set choice.
     Skip,
 }
 
@@ -90,28 +90,44 @@ impl Screen {
     }
 
     fn put(&mut self, c: char) {
+        // ESC starts a new sequence and CAN or SUB gives up, wherever the guest left the last one.
+        if matches!(c, '\u{1b}' | '\u{18}' | '\u{1a}') {
+            self.escape = if c == '\u{1b}' { Escape::Start } else { Escape::None };
+            return;
+        }
+        // Other control characters act as usual in the middle of a sequence, but not of a string.
+        if c.is_control() && !matches!(self.escape, Escape::Text { .. }) {
+            return self.plain(c);
+        }
         match std::mem::replace(&mut self.escape, Escape::None) {
             Escape::None => self.plain(c),
             Escape::Start => {
                 self.escape = match c {
                     '[' => Escape::Csi(String::new()),
-                    ']' => Escape::Osc { escaped: false },
-                    '(' | ')' | '*' | '+' | '#' | '%' => Escape::Skip,
+                    ']' | 'P' | 'X' | '^' | '_' => Escape::Text { bell: c == ']' },
+                    ' '..='/' => Escape::Skip,
                     _ => Escape::None,
                 }
             }
-            Escape::Skip => {}
-            Escape::Osc { escaped } => {
-                if !(c == '\u{7}' || escaped && c == '\\') {
-                    self.escape = Escape::Osc { escaped: c == '\u{1b}' };
+            Escape::Skip => {
+                if (' '..='/').contains(&c) {
+                    self.escape = Escape::Skip;
+                }
+            }
+            Escape::Text { bell } => {
+                if !(bell && c == '\u{7}') {
+                    self.escape = Escape::Text { bell };
                 }
             }
             Escape::Csi(mut params) => {
+                // A sequence too long to be a real one is still read to its end, then dropped.
+                let fits = params.len() < 32;
                 if ('\u{40}'..='\u{7e}').contains(&c) {
-                    self.csi(&params, c);
+                    if fits {
+                        self.csi(&params, c);
+                    }
                 } else {
-                    // A sequence too long to be a real one is still read to its end, then dropped.
-                    if params.len() < 32 {
+                    if fits {
                         params.push(c);
                     }
                     self.escape = Escape::Csi(params);
@@ -127,7 +143,6 @@ impl Screen {
             '\n' | '\u{b}' | '\u{c}' => self.newline(),
             '\u{8}' => self.column = self.column.saturating_sub(1),
             '\t' => self.column = ((self.column / 8 + 1) * 8).min(WIDTH - 1),
-            '\u{1b}' => self.escape = Escape::Start,
             c if c.is_control() => {}
             c => {
                 let column = self.column;
@@ -149,6 +164,10 @@ impl Screen {
     fn csi(&mut self, params: &str, end: char) {
         // A private sequence (`ESC [ ?`) sets a mode this screen does not have.
         if params.starts_with(['?', '>', '<', '=']) {
+            return;
+        }
+        // A byte such as a space before the end makes it another sequence, none of which this screen has.
+        if params.ends_with(|c| (' '..='/').contains(&c)) {
             return;
         }
         let first = params.split(';').next().and_then(|n| n.parse::<usize>().ok());
@@ -174,6 +193,17 @@ impl Screen {
                     line.drain(column..end);
                 }
             }
+            // Make room at the cursor, as a line editor does before it prints a letter typed mid-line.
+            '@' => {
+                let line = self.line();
+                if column < line.len() {
+                    let room = count.min(WIDTH.saturating_sub(column));
+                    line.splice(column..column, std::iter::repeat_n(' ', room));
+                    line.truncate(WIDTH);
+                }
+            }
+            // Erase characters from the cursor on without moving the rest.
+            'X' => self.line().iter_mut().skip(column).take(count).for_each(|c| *c = ' '),
             // Clearing the screen starts a fresh page and keeps what was there for scrolling back.
             'J' if first.unwrap_or(0) >= 2 => {
                 if !self.line().is_empty() {
@@ -245,6 +275,28 @@ fn a_line_editor_and_colours_leave_the_text_a_reader_sees() {
 }
 
 #[test]
+fn text_typed_inside_a_line_moves_the_rest_along() {
+    // What a shell sends when a letter is added in the middle of the line: make room, then print it.
+    let mut screen = Screen::default();
+    screen.feed(b"kest> ct\x08\x1b[@a");
+    assert_eq!(screen.text(), "kest> cat");
+    screen.feed(b"\x08\x08\x1b[2@ro");
+    assert_eq!(screen.text(), "kest> rocat");
+    // Erasing characters blanks them and leaves the rest where it is.
+    screen.feed(b"\r\x1b[4X");
+    assert_eq!(screen.text(), "    > rocat");
+    // With a space before the end it is another sequence, which scrolls the screen sideways.
+    screen.feed(b"\x1b[2 @");
+    assert_eq!(screen.text(), "    > rocat");
+    // One too long to be real is dropped whole, not read without its end.
+    screen.feed(&[b"\x1b[".as_slice(), &[b'0'; 32], b" @"].concat());
+    assert_eq!(screen.text(), "    > rocat");
+    // A count the guest chooses never makes the line longer than a line may be.
+    screen.feed(b"\x1b[18446744073709551615@\x1b[18446744073709551615X");
+    assert!(screen.text().chars().count() <= WIDTH);
+}
+
+#[test]
 fn a_character_split_between_reads_and_invalid_bytes_are_kept_apart() {
     let mut screen = Screen::default();
     let word = "caf\u{e9}".as_bytes();
@@ -252,6 +304,31 @@ fn a_character_split_between_reads_and_invalid_bytes_are_kept_apart() {
     screen.feed(&word[4..]);
     screen.feed(b" \xff!");
     assert_eq!(screen.text(), "caf\u{e9} \u{fffd}!");
+}
+
+#[test]
+fn control_strings_are_dropped_whole_and_an_unfinished_one_does_not_hide_what_follows() {
+    let shown = |bytes: &[u8]| {
+        let mut screen = Screen::default();
+        screen.feed(bytes);
+        screen.text()
+    };
+    // Device control, privacy, application and start-of-string payloads are not text.
+    for introducer in ["P", "X", "^", "_", "]"] {
+        assert_eq!(shown(format!("a\x1b{introducer}payload\x1b\\b").as_bytes()), "ab", "ESC {introducer}");
+    }
+    // An escape sequence with an intermediate byte takes one more.
+    assert_eq!(shown(b"a\x1b Fb"), "ab");
+    assert_eq!(shown(b"a\x1b$(Bb"), "ab");
+    // BEL ends a title. In the other strings it is content.
+    assert_eq!(shown(b"a\x1b]0;title\x07b"), "ab");
+    assert_eq!(shown(b"a\x1bPx\x07y\x1b\\b"), "ab");
+    // A title cut off by a reset ends at the next sequence, and a cancelled one at the cancel.
+    assert_eq!(shown(b"a\x1b]0;tit\x1b[0mb"), "ab");
+    assert_eq!(shown(b"a\x1b]0;tit\x18b"), "ab");
+    // So does a colour cut off half way. A line break inside a sequence still breaks the line.
+    assert_eq!(shown(b"a\x1b[1;3\x1b[0mb"), "ab");
+    assert_eq!(shown(b"a\x1b[1;3\r\n1mb"), "a\nb");
 }
 
 #[test]

@@ -50,11 +50,13 @@ pub fn default_display_threshold(frame: &Frame) -> usize {
     (frame.width * frame.height / 1000).max(1)
 }
 
-/// Whether two frames differ in at least `threshold` pixels. Frames of different sizes always differ.
-fn differs(a: &Frame, b: &Frame, threshold: usize) -> bool {
+/// Whether two frames differ in at least `threshold` pixels, by default a share of the display as it is
+/// now, whose size a guest can change during the wait. Frames of different sizes always differ.
+fn differs(a: &Frame, b: &Frame, threshold: Option<usize>) -> bool {
     if (a.width, a.height) != (b.width, b.height) || a.pixels.len() != b.pixels.len() {
         return true;
     }
+    let threshold = threshold.unwrap_or_else(|| default_display_threshold(a));
     let mut count = 0;
     for (left, right) in a.pixels.as_chunks::<4>().0.iter().zip(b.pixels.as_chunks::<4>().0) {
         // The fourth byte is padding in some display formats.
@@ -88,7 +90,6 @@ fn watch(
         ));
     }
     let first = frame()?;
-    let threshold = threshold.unwrap_or_else(|| default_display_threshold(&first));
     let mut last = first.clone();
     let mut changed = false;
     let mut still_since = elapsed();
@@ -184,15 +185,36 @@ mod tests {
     }
 
     #[test]
+    fn the_default_threshold_follows_the_display_when_the_guest_changes_its_mode() {
+        // A guest leaves a small boot screen for a larger one, where a cursor covers more pixels.
+        let sized = |side: usize, lit: usize| {
+            let mut pixels = vec![0; side * side * 4];
+            pixels.as_chunks_mut::<4>().0.iter_mut().take(lit).for_each(|pixel| pixel[1] = 255);
+            Frame { width: side, height: side, pixels }
+        };
+        let cursor = super::default_display_threshold(&sized(400, 0)) / 2;
+        assert!(cursor >= super::default_display_threshold(&sized(100, 0)));
+        let (clock, taken) = (Cell::new(Duration::ZERO), Cell::new(0));
+        let blinking = || {
+            let at = taken.replace(taken.get() + 1);
+            Ok(if at == 0 { sized(100, 0) } else { sized(400, at % 2 * cursor) })
+        };
+        let (timeout, quiet) = (Duration::from_secs(20), Duration::from_secs(2));
+        let pause = |step| clock.set(clock.get() + step);
+        let waited = watch(DisplayWait::Settle, timeout, quiet, None, blinking, || clock.get(), pause).unwrap();
+        assert!(waited.reached && waited.changed);
+    }
+
+    #[test]
     fn frames_differ_by_size_or_by_enough_pixels_and_limits_are_refused() {
-        assert!(!differs(&frame(0), &frame(3), 4));
-        assert!(differs(&frame(0), &frame(4), 4));
-        assert!(differs(&frame(0), &frame(1), 0));
+        assert!(!differs(&frame(0), &frame(3), Some(4)));
+        assert!(differs(&frame(0), &frame(4), Some(4)));
+        assert!(differs(&frame(0), &frame(1), Some(0)));
         let wide = Frame { width: 200, height: 50, pixels: vec![0; 100 * 100 * 4] };
-        assert!(differs(&frame(0), &wide, usize::MAX));
+        assert!(differs(&frame(0), &wide, Some(usize::MAX)));
         let mut padded = frame(0);
         padded.pixels[3] = 255;
-        assert!(!differs(&frame(0), &padded, 1));
+        assert!(!differs(&frame(0), &padded, Some(1)));
         let none = || -> Result<Frame, String> { Err("unreachable".into()) };
         let long = MAX_DISPLAY_WAIT + Duration::from_secs(1);
         assert!(watch(DisplayWait::Change, long, Duration::ZERO, None, none, || Duration::ZERO, |_| {}).is_err());

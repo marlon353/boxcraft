@@ -845,7 +845,8 @@ mod tests {
             Outgoing::Input { input: RemoteInput::Key { key, confirm: false }, .. } if key == "f2"
         )));
 
-        state.borrow_mut().apply(crate::state::Incoming::Input { generation, id, result: Ok(()) });
+        let live_session = state.borrow().live.as_ref().unwrap().session;
+        state.borrow_mut().apply(crate::state::Incoming::Input { generation, id, live_session, result: Ok(()) });
         let stop = fixture.by_label("Stop live console").expect("Stop live console button");
         fixture.click(&stop);
         fixture.settle();

@@ -99,6 +99,12 @@ fn token(path: &Path) -> Result<Zeroizing<String>, Failure> {
     }
 }
 
+/// The token of a `Bearer` authorization. The name of the scheme has no case (RFC 9110, section 11.1).
+fn bearer_token(value: &[u8]) -> Option<&[u8]> {
+    let (scheme, token) = value.split_at_checked(b"Bearer ".len())?;
+    scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
+}
+
 fn header<'a>(request: &httparse::Request<'_, 'a>, name: &str) -> Result<Option<&'a [u8]>, Reply> {
     let mut found = request.headers.iter().filter(|header| header.name.eq_ignore_ascii_case(name));
     let first = found.next().map(|header| header.value);
@@ -224,7 +230,7 @@ impl Api {
         if header(request, "origin")?.is_some() {
             return Err(error(403, "Requests with an Origin header are refused"));
         }
-        let sent = header(request, "authorization")?.and_then(|value| value.strip_prefix(b"Bearer "));
+        let sent = header(request, "authorization")?.and_then(bearer_token);
         if !sent.is_some_and(|sent| bool::from(sent.ct_eq(self.token.as_bytes()))) {
             return Err(error(401, "A valid bearer token is required"));
         }
@@ -374,6 +380,10 @@ mod tests {
         assert_eq!(send(&server, "GET", "/v1/machines", "", "").0, 401);
         assert_eq!(send(&server, "GET", "/v1/machines", "Authorization: Bearer 0123456789abcdef\r\n", "").0, 401);
         assert_eq!(send(&server, "GET", "/v1/machines", &format!("Authorization: Basic {TOKEN}\r\n"), "").0, 401);
+        // The name of the scheme has no case. The token has.
+        assert_eq!(send(&server, "GET", "/v1/machines", &format!("Authorization: bearer {TOKEN}\r\n"), "").0, 200);
+        let upper = format!("Authorization: Bearer {}\r\n", TOKEN.to_uppercase());
+        assert_eq!(send(&server, "GET", "/v1/machines", &upper, "").0, 401);
         assert_eq!(send(&server, "GET", "/v1/machines", &format!("{auth}Origin: http://127.0.0.1\r\n"), "").0, 403);
         assert_eq!(send(&server, "OPTIONS", "/v1/machines", "Origin: https://example.com\r\n", "").0, 403);
         for host in ["evil.example", "evil.example:80", "127.0.0.1.evil.example", "127.0.0.1:1", ""] {

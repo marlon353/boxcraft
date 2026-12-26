@@ -5,6 +5,7 @@ mod web;
 
 use boxcraft_engine::MachineId;
 use clap::{Parser, Subcommand};
+use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -189,22 +190,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ttl_seconds: scope.ttl_seconds,
                     },
                 )?;
-                println!("{}", serde_json::to_string_pretty(&issued)?);
+                print_line(&serde_json::to_string_pretty(&issued)?).map_err(|error| {
+                    format!("The grant was created but not shown: {error}. Revoke {} and try again.", issued.id)
+                })?;
                 Ok(())
             }
             GrantAction::List { grants_file } => {
                 let listing = grants::list_grants(&grants_file)?;
-                println!("{}", serde_json::to_string_pretty(&listing)?);
+                emit(&serde_json::to_string_pretty(&listing)?)?;
                 Ok(())
             }
             GrantAction::Revoke(revoke) => {
                 let outcome = grants::revoke_grant(&revoke.grants_file, revoke.id.as_deref(), revoke.all)?;
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                emit(&serde_json::to_string_pretty(&outcome)?)?;
                 Ok(())
             }
             GrantAction::Fingerprint { grants_file } => {
                 let host_fingerprint = grants::read_fingerprint(&grants_file)?;
-                println!("{}", serde_json::json!({ "host_fingerprint": host_fingerprint }));
+                emit(&serde_json::json!({ "host_fingerprint": host_fingerprint }).to_string())?;
                 Ok(())
             }
         },
@@ -222,20 +225,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         code_ttl_seconds,
                     },
                 )?;
-                println!("{}", serde_json::to_string_pretty(&issued)?);
+                print_line(&serde_json::to_string_pretty(&issued)?).map_err(|error| {
+                    format!("The pairing code was created but not shown: {error}. Revoke {} and try again.", issued.id)
+                })?;
                 Ok(())
             }
             PairAction::List { grants_file } => {
                 let listing = grants::list_pair_codes(&grants_file)?;
-                println!("{}", serde_json::to_string_pretty(&listing)?);
+                emit(&serde_json::to_string_pretty(&listing)?)?;
                 Ok(())
             }
             PairAction::Revoke(revoke) => {
                 let outcome = grants::revoke_pair_code(&revoke.grants_file, revoke.id.as_deref(), revoke.all)?;
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                emit(&serde_json::to_string_pretty(&outcome)?)?;
                 Ok(())
             }
         },
+    }
+}
+
+fn print_line(text: &str) -> std::io::Result<()> {
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{text}")?;
+    output.flush()
+}
+
+/// Print one line to standard output. When its reader is gone, as in `grant list | head`, nobody
+/// wants the rest, so that is no error.
+fn emit(text: &str) -> std::io::Result<()> {
+    match print_line(text) {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
 }
 
