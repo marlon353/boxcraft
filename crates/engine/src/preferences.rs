@@ -17,6 +17,7 @@ pub struct Preferences {
     pub console: ConsoleInput,
     pub activity: ActivityPreferences,
     pub confirmations: Confirmations,
+    pub machine_settings: MachineSettings,
     pub library: LibraryChoice,
 }
 
@@ -167,6 +168,13 @@ impl Default for ConsoleInput {
             release_shortcut: ConsoleReleaseShortcut::default(),
         }
     }
+}
+
+/// Advanced controls for a machine's saved definition.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineSettings {
+    pub show_raw: bool,
 }
 
 /// Questions asked before a running guest loses unsaved work. Removing a machine, discarding a
@@ -608,6 +616,19 @@ mod tests {
             "three-seconds"
         );
         assert!(store.get().with_text("activity.interval", "not-a-choice").is_err());
+    }
+
+    #[test]
+    fn raw_tab_is_off_for_older_profiles_and_round_trips() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(file(folder.path()), "schema_version = 1\n[new_machines]\nmemory_mib = 512\n").unwrap();
+        let mut store = PreferenceStore::open_at(folder.path());
+        assert_eq!(store.get().json()["machine_settings"]["show_raw"], false);
+        store.replace(store.get().with_text("machine_settings.show_raw", "true").unwrap()).unwrap();
+        let mut reloaded = PreferenceStore::open_at(folder.path());
+        assert_eq!(reloaded.get().json()["machine_settings"]["show_raw"], true);
+        reloaded.replace(reloaded.get().reset(Some("machine_settings.show_raw")).unwrap()).unwrap();
+        assert_eq!(PreferenceStore::open_at(folder.path()).get().json()["machine_settings"]["show_raw"], false);
     }
 
     #[test]
