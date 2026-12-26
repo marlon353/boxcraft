@@ -1375,6 +1375,7 @@ impl Desktop {
 
     fn draw(&mut self, ui: &mut Ui) {
         if self.remote.is_open() {
+            self.list_cpu.clear();
             egui::CentralPanel::default().show(ui, |ui| self.remote.show(ui));
             return;
         }
@@ -1395,6 +1396,7 @@ impl Desktop {
         if let Some(running) = &mut self.session
             && running.visible
         {
+            self.list_cpu.clear();
             if should_sample_console_exposure(PERSISTENT_HOST, APPLE_MANAGED_HOST, running.session.persistent()) {
                 // Keep sampling while the console shows, so its status line can say when the guest is exposed.
                 // The overview preference must not slow down the remote display exposure warning.
