@@ -41,6 +41,8 @@ pub(super) struct Launch {
     /// The start kept a serial log to answer the disc's key prompt, which is part of its hardware.
     #[serde(default)]
     pub(super) disc_prompt: bool,
+    #[serde(default)]
+    pub(super) pxe: bool,
     /// Why this session cannot be suspended, as the end of "because …".
     blocker: Option<String>,
 }
@@ -126,7 +128,7 @@ pub fn block(dir: &Path, reason: &str) {
 }
 
 impl Launch {
-    pub(super) fn new(plan: &Boot<'_>, run: &Instance, cmd: &Command) -> Self {
+    pub(super) fn new(plan: &Boot<'_>, run: &Instance, cmd: &Command, pxe: bool) -> Self {
         let name = run.name();
         let blocker = [
             (plan.setup.is_some(), "guided setup is running in it"),
@@ -145,6 +147,7 @@ impl Launch {
             optical: plan.optical.map(Path::to_path_buf),
             installer: plan.installer,
             disc_prompt: plan.disc_prompt,
+            pxe,
             blocker,
         }
     }
@@ -373,6 +376,7 @@ fn launch(args: &[&str]) -> Launch {
         optical: None,
         installer: false,
         disc_prompt: false,
+        pxe: false,
         blocker: None,
     }
 }
