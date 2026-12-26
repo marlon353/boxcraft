@@ -1049,8 +1049,10 @@ impl Desktop {
         let pick = std::cell::Cell::new(None);
         // A command key is the manager's only while nothing else has the keys: not an open menu, not a dialog,
         // and not a text field, where Ctrl+P or Ctrl+R pressed by habit must not pause or remove a machine.
-        let keys_free =
-            !craft_ui::menu::bar::is_open(ui.ctx()) && !ui.ctx().text_edit_focused() && !self.dialogs.is_open();
+        let keys_free = !ui.is_sizing_pass()
+            && !craft_ui::menu::bar::is_open(ui.ctx())
+            && !ui.ctx().text_edit_focused()
+            && !self.dialogs.is_open();
         let show_window_menu = {
             #[cfg(target_os = "macos")]
             {
@@ -1075,7 +1077,7 @@ impl Desktop {
                 }
             };
             ui.horizontal(|ui| {
-                ui.add_space(8.);
+                ui.add_space(gaps(ui).stack);
                 MenuBar::new(
                     "Main menu",
                     vec![
@@ -1116,7 +1118,7 @@ impl Desktop {
         }
         ui.horizontal_wrapped(|ui| {
             let width = ui.available_width();
-            ui.add_space(7.);
+            ui.add_space(gaps(ui).inline);
             for (name, icon, cmd, enabled) in [
                 ("New", "plus", New, available),
                 ("Download ISO", "arrow_line_down", Download, available),
@@ -1185,16 +1187,16 @@ impl Desktop {
                 }
             }
         });
-        if let Some(cmd) = pick.get() {
+        if let Some(cmd) = pick.get().filter(|_| !ui.is_sizing_pass()) {
             self.execute(cmd)
         }
     }
 
     pub(super) fn welcome(&mut self, ui: &mut Ui) {
-        ui.add_space(14.);
+        ui.add_space(space(ui).inset.page_gap);
         heading(ui, "Get started with BoxCraft");
         caption(ui, "Create a machine, download an operating system, or bring a machine from VirtualBox or VMware.");
-        ui.add_space(18.);
+        ui.add_space(gaps(ui).section);
         // Open the remote page after the loop: it is not a manager command.
         let mut remote = false;
         for (label, icon, variant, command, about) in [
@@ -1240,13 +1242,13 @@ impl Desktop {
                 });
                 caption(ui, about);
             });
-            ui.add_space(6.);
+            ui.add_space(gaps(ui).inline);
         }
         if remote {
             self.remote.open();
         }
         if !self.manager.machines().is_empty() {
-            ui.add_space(12.);
+            ui.add_space(space(ui).pad.regular);
             Divider::horizontal().show(ui);
             caption(ui, "Select a machine in the list to see its details and start it.");
         }
@@ -1322,7 +1324,7 @@ impl Desktop {
             let usage = if attached { self.manager.disk_usage(id).ok() } else { None };
             let size = usage.as_ref().map_or_else(|| "its space".to_owned(), |(_, used)| activity::bytes(*used));
             let deleting = self.confirm_delete_files == Some(id);
-            let focus = std::mem::take(&mut self.focus_question);
+            let focus = !ui.is_sizing_pass() && std::mem::take(&mut self.focus_question);
             let mut result = None;
             // Power off a running guest, and remove it once it has stopped. True deletes its files then.
             let mut stop = None;
@@ -1982,49 +1984,24 @@ impl Desktop {
             if width >= 570. {
                 ui.vertical(|ui| {
                     section(ui, "Preview");
-                    let size = egui::vec2(ui.available_width(), ui.available_width() * 0.60);
                     // What a screen reader is told the picture is: the machine and its state, which the
                     // placeholder shows as text and a frame of the guest does not show at all.
                     let pictured = format!("Preview of {}: {}", cfg.name, self.status(id));
                     let frame = running.and_then(|r| r.texture.as_ref()).or(picture.as_ref());
-                    let preview = if let Some(t) = frame {
-                        let fit = t.size_vec2() * (size.x / t.size_vec2().x).min(size.y / t.size_vec2().y);
-                        ui.add(egui::Image::new((t.id(), fit)).alt_text(pictured.as_str()))
-                    } else {
-                        let radius = craft_ui::runtime::env::Env::of(ui).tokens.shape.radius.surface;
-                        let frame = egui::Frame::NONE.fill(UNLIT_SCREEN).corner_radius(radius);
-                        frame
-                            .show(ui, |ui| {
-                                ui.set_min_size(size);
-                                ui.vertical_centered(|ui| {
-                                    ui.add_space(size.y * 0.35);
-                                    Icon::new(IconId::new("monitor").into()).show(ui);
-                                    Text::new(self.status(id)).show(ui);
-                                });
-                            })
-                            .response
-                    };
                     // Only while there is a console to open. The buttons below do the same by keyboard.
                     let reachable = running.is_some_and(|r| r.session.console().is_some()) || reconnect;
-                    let region = ui.scope_id().with("preview");
-                    if reachable {
-                        // A button by role and name, so a screen reader and a click by name reach it.
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "the preview is drawn here, not a craft-ui component yet, so it has no tooltip prop"
-                        )]
-                        let preview = ui
-                            .interact(preview.rect, region, egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Open the console");
-                        preview.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Open the console"));
-                        open_console.set(preview.clicked());
-                    } else if frame.is_none() {
-                        // The drawn placeholder is a picture too. A frame or a saved picture is named above.
-                        ui.interact(preview.rect, region, egui::Sense::hover())
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &pictured));
-                    }
-                    ui.add_space(10.);
+                    let texture = frame.map(|t| (t.id(), t.size_vec2()));
+                    let preview = if reachable {
+                        MachinePreview::new(texture, self.status(id))
+                            .reachable()
+                            .label("Open the console")
+                            .tooltip("Open the console")
+                            .show(ui)
+                    } else {
+                        MachinePreview::new(texture, self.status(id)).label(pictured).show(ui)
+                    };
+                    open_console.set(reachable && preview.activated);
+                    ui.add_space(gaps(ui).item);
                     if attached && (APPLE_MANAGED_HOST || running.is_none_or(|r| r.session.has_disk())) {
                         if let Some(sample) = &sample {
                             activity::show(ui, sample, &cpu, &disk, &memory);
@@ -2440,7 +2417,138 @@ fn group(ui: &mut Ui, name: &'static str, icon: &'static str, items: &[(&str, &s
             Text::new(value.to_string()).show(ui);
         });
     }
-    ui.add_space(3.);
+    ui.add_space(gaps(ui).tight);
+}
+
+/// The style of the machine preview card on the overview page.
+#[derive(Clone, Debug, PartialEq, craft_ui::style::ComponentStyle)]
+struct MachinePreviewStyle {
+    #[style(metrics)]
+    metrics: craft_behavior::Metrics,
+    #[style(focus)]
+    focus: craft_ui::style::FocusLook,
+    radius: f32,
+    icon_side: f32,
+    icon_gap: f32,
+    unbounded: f32,
+}
+
+/// What [`MachinePreview`] reports.
+struct MachinePreviewOutput {
+    response: egui::Response,
+    activated: bool,
+}
+
+impl craft_ui::contract::Outcome for MachinePreviewOutput {
+    type Value = craft_ui::contract::NoValue;
+
+    fn response(&self) -> &egui::Response {
+        &self.response
+    }
+}
+
+/// The guest screen preview (or unlit placeholder) on the overview page. When [`reachable`](Self::reachable),
+/// it acts as a button that opens the console and carries a craft-ui tooltip.
+#[derive(craft_ui::contract::Component, craft_ui::contract::Props)]
+#[component(content_painter, unregistered)]
+struct MachinePreview {
+    #[common]
+    common: craft_ui::contract::Common,
+    texture: Option<(egui::TextureId, egui::Vec2)>,
+    status: &'static str,
+    /// Whether activating the preview opens the guest console.
+    #[prop(flag)]
+    reachable: bool,
+}
+
+impl MachinePreview {
+    fn new(texture: Option<(egui::TextureId, egui::Vec2)>, status: &'static str) -> Self {
+        Self { common: craft_ui::contract::Common::new(), texture, status, reachable: false }
+    }
+}
+
+impl craft_ui::contract::Component for MachinePreview {
+    const ROLE: craft_ui::contract::Role = craft_ui::contract::Role::IMAGE;
+    const ALT_ROLES: &'static [craft_ui::contract::Role] = &[craft_ui::contract::Role::BUTTON];
+    const PARTS: bool = false;
+    const SHOWS_LABEL: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = MachinePreviewStyle;
+    type Output = MachinePreviewOutput;
+
+    fn style(cx: &craft_ui::style::StyleCx<'_>, _: MachinePreviewStyleKey) -> MachinePreviewStyle {
+        MachinePreviewStyle {
+            metrics: craft_behavior::Metrics::new(),
+            focus: cx.focus_look(),
+            radius: cx.tokens.shape.radius.surface,
+            icon_side: cx.tokens.size.icon.md,
+            icon_gap: cx.tokens.space.gap.inline,
+            unbounded: cx.tokens.size.thumb.card,
+        }
+    }
+
+    fn measure(&mut self, cx: &craft_ui::contract::MeasureCx<'_, Self>) -> egui::Vec2 {
+        let width = cx.room.filter(|room| room.is_finite()).unwrap_or(cx.style.unbounded).max(0.0);
+        egui::Vec2::new(width, width * 0.60)
+    }
+
+    fn sense(&self) -> craft_behavior::Sense {
+        if self.reachable {
+            craft_behavior::Sense::CLICK | craft_behavior::Sense::FOCUS | craft_behavior::Sense::TAKE_FOCUS
+        } else {
+            craft_behavior::Sense::HOVER
+        }
+    }
+
+    fn access(&self, access: &mut craft_ui::contract::Access, _: &craft_ui::contract::Cx<'_, Self>) {
+        if self.reachable {
+            access.role(craft_ui::contract::Role::BUTTON);
+        }
+    }
+
+    fn paint(&mut self, ui: &mut craft_ui::contract::PaintUi<'_>, cx: &craft_ui::contract::Cx<'_, Self>) {
+        let rect = cx.content_rect;
+        if !rect.is_positive() {
+            return;
+        }
+        let painter = ui.content_painter(cx);
+        if let Some((tex_id, tex_size)) = self.texture {
+            let target = craft_ui::primitives::fit_rect(rect, tex_size);
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            painter.picture(tex_id, target, uv, cx.style.radius);
+        } else {
+            let corner = craft_ui::style::UiTokens::corner(cx.style.radius);
+            painter.painter.rect_filled(rect, corner, UNLIT_SCREEN);
+            let icon_side = cx.style.icon_side;
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.top() + rect.height() * 0.42),
+                egui::Vec2::splat(icon_side),
+            );
+            painter.icon(icon_rect, &IconId::new("monitor").into());
+            let label_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), icon_rect.bottom() + cx.style.icon_gap),
+                rect.right_bottom(),
+            );
+            painter.with_draw(|draw| {
+                let run = craft_ui::primitives::TextRun::new(self.status)
+                    .role(TypeRole::Body)
+                    .color(draw.role(|c| c.text.normal))
+                    .align(craft_ui::primitives::HAlign::Center);
+                draw.text(label_rect, &run);
+            });
+        }
+    }
+
+    fn finish(self, cx: craft_ui::contract::Cx<'_, Self>) -> MachinePreviewOutput {
+        use craft_ui::contract::Pointer as _;
+        let activated = self.reachable && cx.activation().is_some();
+        let response = if self.reachable {
+            cx.response.clone().on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            cx.response.clone()
+        };
+        MachinePreviewOutput { response, activated }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

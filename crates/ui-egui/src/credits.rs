@@ -1,6 +1,6 @@
 //! The contributor credits on the About page: who made BoxCraft, and the AI models that helped.
 //! The tables come from the engine, which the build bakes in. Nothing is read or fetched here.
-use super::{caption, section};
+use super::{caption, gaps, section};
 use boxcraft_engine::credits::{
     CONTRIBUTORS, Contributor, MODELS, NameMode, SortKey, TOTAL_COMMITS, day, grouped, sorted,
 };
@@ -9,7 +9,7 @@ use craft_behavior::IconId;
 use craft_theme::Variant;
 use craft_ui::buttons::{Button, Link};
 use craft_ui::choice::Segmented;
-use craft_ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft_ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _};
 use craft_ui::display::Text;
 use craft_ui::layout::GridFit;
 use craft_ui::layout_components::Grid;
@@ -37,7 +37,7 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 impl View {
     pub(super) fn show(&mut self, ui: &mut Ui) {
         self.contributors(ui, CONTRIBUTORS, TOTAL_COMMITS);
-        ui.add_space(10.);
+        ui.add_space(gaps(ui).item);
         models(ui);
     }
 
@@ -61,14 +61,11 @@ impl View {
             SortKey::ALL.into_iter().map(|key| Entry::new(key.label().to_owned(), key.label())).collect();
         ui.horizontal_wrapped(|ui| {
             Segmented::new("Contributor names", Bind::bound(&mut self.names), &names).show(ui);
-            ui.add_space(8.);
+            ui.add_space(gaps(ui).stack);
             let mut chosen = self.key.label().to_owned();
-            ui.allocate_ui(egui::vec2(170., 30.), |ui| {
-                ComboBox::new("Sort contributors by", Bind::bound(&mut chosen), &keys)
-                    .id_salt("Sort contributors by")
-                    .sizing(Sizing::Fill)
-                    .show(ui);
-            });
+            ComboBox::new("Sort contributors by", Bind::bound(&mut chosen), &keys)
+                .id_salt("Sort contributors by")
+                .show(ui);
             if let Some(key) = SortKey::ALL.into_iter().find(|key| key.label() == chosen && *key != self.key) {
                 self.key = key;
                 self.ascending = key.default_ascending();
@@ -80,7 +77,7 @@ impl View {
                 self.ascending = !self.ascending;
             }
         });
-        ui.add_space(4.);
+        ui.add_space(gaps(ui).tight);
         table(7).show(ui, |ui, _| {
             for title in
                 ["Name", "Merged PRs", "Commits", "Lines added", "Lines deleted", "First commit", "Last commit"]

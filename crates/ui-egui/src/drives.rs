@@ -209,7 +209,7 @@ impl Job {
 
     pub fn show(&self, ui: &mut Ui) {
         heading(ui, &self.machine.config.name);
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         if let Ok(phase) = self.phase.lock() {
             // The spinner says the work goes on while the words stay the same.
             ui.horizontal(|ui| {
@@ -1051,7 +1051,7 @@ impl Snapshots {
                 "A snapshot of a powered-off guest records its system disk, attached data disks, UEFI variables and hardware settings. One taken while a single-disk BIOS guest runs in the background also records memory and devices, and restoring it there resumes from that moment."
             },
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         if let Some((operation, name)) = &self.confirm {
             let restore = matches!(operation, SnapshotAction::Restore);
             let prompt = if restore {
@@ -1078,9 +1078,7 @@ impl Snapshots {
         if let Some((from, to)) = &mut self.rename {
             Text::new(format!("Rename “{from}”. Its saved disk contents and the current disk stay unchanged."))
                 .show(ui);
-            ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-                TextField::new("New snapshot name", Bind::bound(to)).sizing(Sizing::Fill).show(ui);
-            });
+            TextField::new("New snapshot name", Bind::bound(to)).sizing(Sizing::FillWidth).show(ui);
             caption(ui, "Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.");
             let ready = !to.trim().is_empty() && to.trim() != from;
             let mut result = Response::None;
@@ -1116,13 +1114,11 @@ impl Snapshots {
         });
         Divider::horizontal().show(ui);
         section(ui, "New snapshot");
-        ui.horizontal_wrapped(|ui| {
-            ui.allocate_ui(egui::vec2((ui.available_width() - 140.).max(190.), 32.), |ui| {
-                TextField::new("Snapshot name", Bind::bound(&mut self.proposal))
-                    .placeholder("Before updates")
-                    .sizing(Sizing::Fill)
-                    .show(ui);
-            });
+        craft_ui::layout_components::Row::new().fill_width().gap(craft_ui::contract::Gap::Inline).show(ui, |ui, _| {
+            TextField::new("Snapshot name", Bind::bound(&mut self.proposal))
+                .placeholder("Before updates")
+                .sizing(Sizing::FillWidth)
+                .show(ui);
             if Button::new("Create")
                 .icon(IconId::new("plus"))
                 .variant(Variant::PRIMARY)
@@ -1139,7 +1135,7 @@ impl Snapshots {
         );
         // Windows snapshots are full disk copies, so the policy is for the QEMU disks of Linux and a Mac.
         if PERSISTENT_HOST || APPLE_MANAGED_HOST {
-            ui.add_space(12.);
+            ui.add_space(space(ui).pad.regular);
             section(ui, "Automatic snapshots");
             ui.horizontal_wrapped(|ui| {
                 for (label, count) in [("Off", 0), ("Keep 3", 3), ("Keep 5", 5), ("Keep 10", 10)] {
@@ -1157,7 +1153,7 @@ impl Snapshots {
                 "When on, BoxCraft saves the powered-off disk before each start from disk, named “Auto” with the date and time in UTC, and deletes the oldest automatic snapshots beyond the number kept. Snapshots you create or rename are never deleted. If space is low or the snapshot fails, the guest still starts and the troubleshooting log says why. Nothing is saved while the guest runs. Change this while the guest is powered off.",
             );
         }
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Snapshot tree");
         if let Some(note) = &self.tree.note {
             ui.horizontal_top(|ui| {
@@ -1265,8 +1261,17 @@ impl Snapshots {
             if let Some((_, Some(texture))) = &self.preview {
                 let label = format!("Guest display before the snapshot {}", node.name);
                 let size = texture.size_vec2();
-                let fit = (ui.available_width() / size.x).clamp(0., 1.);
-                ui.add(egui::Image::new((texture.id(), size * fit)).alt_text(label));
+                let tex_id = texture.id();
+                let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+                let aspect = craft_ui::list::ThumbAspect::of_size(size.x, size.y);
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width().min(size.x));
+                    craft_ui::display::Picture::painter(label, aspect, move |painter, rect| {
+                        painter.picture(tex_id, rect, uv, 0.);
+                    })
+                    .extent(craft_ui::display::PictureSize::Fill)
+                    .show(ui);
+                });
             } else if !node.memory {
                 caption(ui, "No guest display preview for this snapshot.");
             } else {
@@ -1384,7 +1389,7 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
             "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting. Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded. Kept in the VM's folder, up to 128 KiB."
         },
     );
-    ui.add_space(12.);
+    ui.add_space(space(ui).pad.regular);
     let mut result = Response::None;
     ui.horizontal_wrapped(|ui| {
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -1481,7 +1486,7 @@ impl Captures {
                 activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
             ),
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {
             if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -1587,16 +1592,14 @@ fn clone_view_with_engine(
         ui,
         "Copy the virtual disks and machine settings into an independent machine. Port forwarding rules, shared folders and TPM state stay with the original.",
     );
-    ui.add_space(12.);
+    ui.add_space(space(ui).pad.regular);
     section(ui, "Name of copy");
     // Opened from Clone or its shortcut, the page starts in its one field.
     let focus = super::opened(ui, ui.make_persistent_id("clone opened"));
-    ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-        let field =
-            TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::Fill);
-        if focus { field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { field }.show(ui);
-    });
-    ui.add_space(12.);
+    let field =
+        TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::FillWidth);
+    if focus { field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { field }.show(ui);
+    ui.add_space(space(ui).pad.regular);
     section(ui, "Full clone");
     let extra = match source.data_disks.len() {
         0 => String::new(),
@@ -1637,7 +1640,7 @@ fn clone_view_with_engine(
         caption(ui, "Choose a name that isn’t already in your library.");
     }
     let mut result = Response::None;
-    ui.add_space(12.);
+    ui.add_space(space(ui).pad.regular);
     ui.horizontal_wrapped(|ui| {
         if Button::new("Create full clone")
             .icon(IconId::new("drive"))

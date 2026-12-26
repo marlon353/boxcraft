@@ -170,7 +170,7 @@ impl Form {
             ui,
             "Write a copy of this powered-off machine for another program or computer. The machine and its disk stay as they are.",
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Formats");
         for (extension, about) in [
             (
@@ -193,7 +193,7 @@ impl Form {
             ui,
             "Encrypted disks are refused. Machines with attached data disks can be exported as a .boxcraft archive (OVA/OVF holds one disk only; bare disk files write the system disk only).",
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         // The engine's own account of this machine, for the format chosen so far.
         let is_archive = self.target.as_ref().is_some_and(|target| target.kind == Kind::Archive);
         let appliance = self.target.as_ref().is_none_or(|target| target.kind != Kind::Disk);
@@ -215,12 +215,12 @@ impl Form {
         for line in carried {
             Text::new(line).show(ui);
         }
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         section(ui, "Not exported");
         for line in left {
             Text::new(line).show(ui);
         }
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Destination");
         let mut result = Response::None;
         let foreign = engine.filter(|engine| *engine != DiskEngine::Qemu);
@@ -255,14 +255,14 @@ impl Form {
         }
         let tpm = machine.config.tpm;
         if tpm {
-            ui.add_space(8.);
+            ui.add_space(gaps(ui).stack);
             Checkbox::new(Bind::bound(&mut self.without_tpm)).label("Export without the TPM and its state").show(ui);
             caption(
                 ui,
                 "TPM state is never exported, so this machine is exported only with this ticked. The copy arrives with the TPM off and its guest loses what is listed above. This machine keeps its TPM.",
             );
         }
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         ui.horizontal_wrapped(|ui| {
             let choose = if self.target.is_some() { Variant::SECONDARY } else { Variant::PRIMARY };
             if action(ui, "Choose file…", "save", choose) {

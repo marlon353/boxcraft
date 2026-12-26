@@ -108,9 +108,12 @@ impl SerialView {
         }
         let area = ui.available_rect_before_wrap();
         let text = if captured { self.screen.text_with_cursor(CURSOR) } else { self.screen.text() };
-        ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            drop(SelectableText::new("Serial terminal", &text).mono().multiline().show(ui));
-        });
+        craft_ui::layout_components::Stack::new()
+            .fill()
+            .scroll(craft_ui::contract::Scroll::vertical().anchored_end())
+            .show(ui, |ui, _| {
+                drop(SelectableText::new("Serial terminal", &text).mono().multiline().show(ui));
+            });
         (area, retry)
     }
 }

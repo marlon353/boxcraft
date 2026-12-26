@@ -428,7 +428,7 @@ impl Review {
         if let Some(path) = self.iso.as_ref() {
             caption(ui, &format!("Installer   ·   {}", path.file_name().unwrap_or_default().to_string_lossy()));
         }
-        ui.add_space(5.);
+        ui.add_space(gaps(ui).inline);
         if !existing && self.iso.is_some() {
             let eligibility = self.eligibility(cfg);
             // Linux runs the x86-64 recipes. A Mac runs the Arm64 ones and Windows on Arm, through QEMU;
@@ -664,13 +664,11 @@ pub(super) fn entry(
             ui.set_width(106.);
             Text::new(label).show(ui);
         });
-        ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-            let field = TextField::new(label, Bind::bound(value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
-            let field = if secret { field.masked() } else { field };
-            let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };
-            field.show(ui).submitted
-        })
-        .inner
+        let field =
+            TextField::new(label, Bind::bound(value)).id_salt(label).placeholder(hint).sizing(Sizing::FillWidth);
+        let field = if secret { field.masked() } else { field };
+        let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };
+        field.show(ui).submitted
     })
     .inner
 }

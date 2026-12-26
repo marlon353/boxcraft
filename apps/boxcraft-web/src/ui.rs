@@ -6,15 +6,23 @@ use boxcraft_model::MachineId;
 use boxcraft_remote::RemotePointerButton;
 use craft_behavior::IconId;
 use craft_theme::variant::Tone;
-use craft_theme::{TypeRole, Variant};
+use craft_theme::{SpaceTokens, TypeRole, Variant};
 use craft_ui::buttons::Button;
 use craft_ui::choice::Checkbox;
-use craft_ui::contract::{Bind, Props as _, Show as _, Sizing};
-use craft_ui::display::{Badge, Divider, Icon, Text};
+use craft_ui::contract::{Bind, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft_ui::display::{Badge, Divider, Icon, Picture, PictureSize, Text};
+use craft_ui::layout_components::Stack;
+use craft_ui::list::ThumbAspect;
 use craft_ui::notices::Notice;
+use craft_ui::runtime::env::Env;
+use craft_ui::style::SurfaceKind;
 use craft_ui::text::{SelectableText, TextField};
-use egui::{ScrollArea, Ui};
+use egui::Ui;
 use std::time::Duration;
+
+fn space(ui: &Ui) -> SpaceTokens {
+    Env::of(ui).tokens.space
+}
 
 pub fn show(ui: &mut Ui, state: &mut AppState, now_secs: f64) -> Vec<Outgoing> {
     let mut outgoing = Vec::new();
@@ -27,27 +35,27 @@ pub fn show(ui: &mut Ui, state: &mut AppState, now_secs: f64) -> Vec<Outgoing> {
     }
     state.was_focused = focused;
 
-    ScrollArea::vertical().show(ui, |ui| {
-        egui::Frame::NONE.inner_margin(20).show(ui, |ui| {
-            ui.set_max_width(ui.available_width().min(820.0));
-            header(ui, state, &mut outgoing);
-            ui.add_space(10.0);
-            Divider::horizontal().show(ui);
-            ui.add_space(12.0);
-            if let Some(error) = &state.error {
-                Notice::new(Tone::Bad, error.clone()).show(ui);
-                ui.add_space(10.0);
-            }
-            if let Some(notice) = &state.notice {
-                Notice::new(Tone::Info, notice.clone()).show(ui);
-                ui.add_space(10.0);
-            }
-            if state.connected.is_some() {
-                connected_view(ui, state, now_secs, &mut outgoing);
-            } else {
-                connect_view(ui, state, &mut outgoing);
-            }
-        });
+    let column_max = Env::of(ui).tokens.size.page.column;
+    Stack::new().fill().pad(Pad::Roomy).surface(SurfaceKind::Panel).scroll(Scroll::vertical()).show(ui, |ui, _| {
+        ui.set_max_width(ui.available_width().min(column_max));
+        let sp = space(ui);
+        header(ui, state, &mut outgoing);
+        ui.add_space(sp.gap.item);
+        Divider::horizontal().show(ui);
+        ui.add_space(sp.pad.regular);
+        if let Some(error) = &state.error {
+            Notice::new(Tone::Bad, error.clone()).show(ui);
+            ui.add_space(sp.gap.item);
+        }
+        if let Some(notice) = &state.notice {
+            Notice::new(Tone::Info, notice.clone()).show(ui);
+            ui.add_space(sp.gap.item);
+        }
+        if state.connected.is_some() {
+            connected_view(ui, state, now_secs, &mut outgoing);
+        } else {
+            connect_view(ui, state, &mut outgoing);
+        }
     });
 
     if let Some(poll) = state.tick_live(now_secs) {
@@ -98,30 +106,28 @@ fn connect_field(
     masked: bool,
     busy: bool,
 ) -> bool {
-    ui.allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-        let mut field = TextField::new(label, Bind::bound(value))
-            .id_salt(widget_id)
-            .placeholder(placeholder)
-            .sizing(Sizing::Fill)
-            .enabled(!busy)
-            .submits();
-        if masked {
-            field = field.masked();
-        }
-        field.show(ui).submitted
-    })
-    .inner
+    let mut field = TextField::new(label, Bind::bound(value))
+        .id_salt(widget_id)
+        .placeholder(placeholder)
+        .sizing(Sizing::FillWidth)
+        .enabled(!busy)
+        .submits();
+    if masked {
+        field = field.masked();
+    }
+    field.show(ui).submitted
 }
 
 fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>) {
+    let sp = space(ui);
     Text::new("Connect to a remote BoxCraft server").role(TypeRole::Title).show(ui);
-    ui.add_space(4.0);
+    ui.add_space(sp.gap.tight);
     Text::new(
         "Web browsers cannot run local hypervisors. BoxCraft Web connects to a remote `boxcraft-server web` instance over authenticated HTTP(S) to inspect and control its virtual machines.",
     )
     .role(TypeRole::Caption)
     .show(ui);
-    ui.add_space(14.0);
+    ui.add_space(sp.inset.page_gap);
 
     let busy = state.busy;
     ui.horizontal_wrapped(|ui| {
@@ -136,7 +142,7 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
             state.error = None;
         }
     });
-    ui.add_space(10.0);
+    ui.add_space(sp.gap.item);
 
     let url_submit = connect_field(
         ui,
@@ -147,7 +153,7 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
         false,
         busy,
     );
-    ui.add_space(8.0);
+    ui.add_space(sp.gap.stack);
     if state.pair_mode {
         let fingerprint_submit = connect_field(
             ui,
@@ -158,7 +164,7 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
             false,
             busy,
         );
-        ui.add_space(8.0);
+        ui.add_space(sp.gap.stack);
         let code_submit = connect_field(
             ui,
             "One-time pairing code",
@@ -168,7 +174,7 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
             true,
             busy,
         );
-        ui.add_space(12.0);
+        ui.add_space(sp.pad.regular);
         let clicked = Button::new("Pair and connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
         if (clicked || url_submit || fingerprint_submit || code_submit)
             && let Some(req) = state.request_pair()
@@ -185,7 +191,7 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
             true,
             busy,
         );
-        ui.add_space(8.0);
+        ui.add_space(sp.gap.stack);
         let fingerprint_submit = connect_field(
             ui,
             "Host fingerprint (optional)",
@@ -195,7 +201,7 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
             false,
             busy,
         );
-        ui.add_space(12.0);
+        ui.add_space(sp.pad.regular);
         let clicked = Button::new("Connect").variant(Variant::PRIMARY).enabled(!busy).show(ui).clicked();
         if (clicked || url_submit || token_submit || fingerprint_submit)
             && let Some(req) = state.request_connect()
@@ -204,20 +210,20 @@ fn connect_view(ui: &mut Ui, state: &mut AppState, outgoing: &mut Vec<Outgoing>)
         }
     }
 
-    ui.add_space(18.0);
+    ui.add_space(sp.gap.section);
     Divider::horizontal().show(ui);
-    ui.add_space(12.0);
+    ui.add_space(sp.pad.regular);
     ui.horizontal(|ui| {
         Icon::new(IconId::new("terminal").into()).show(ui);
         Text::new("Start a server on your virtualization host").role(TypeRole::Title).show(ui);
     });
-    ui.add_space(4.0);
+    ui.add_space(sp.gap.tight);
     Text::new(
         "Serve both the RPC API and this browser app on the same origin (no CORS needed), or pass --allow-origin for a separately hosted page. Use --grants-file and `pair create` for short-lived scoped pairing codes:",
     )
     .role(TypeRole::Caption)
     .show(ui);
-    ui.add_space(6.0);
+    ui.add_space(sp.gap.inline);
     let command = if state.pair_mode {
         "boxcraft-server pair create --grants-file ~/.config/boxcraft-grants.json --label \"Browser\" --allow-preview --allow-input"
     } else {
@@ -231,14 +237,15 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
     let Some(host) = state.connected.as_mut() else {
         return;
     };
+    let sp = space(ui);
     let interactive_console = host.report.operations.interactive_console;
     host_summary(ui, host);
-    ui.add_space(14.0);
+    ui.add_space(sp.inset.page_gap);
     Divider::horizontal().show(ui);
-    ui.add_space(12.0);
+    ui.add_space(sp.pad.regular);
 
     Text::new(format!("Remote machines ({})", host.machines.len())).role(TypeRole::Title).show(ui);
-    ui.add_space(6.0);
+    ui.add_space(sp.gap.inline);
     if host.machines.is_empty() {
         Text::new("This server's library currently has no virtual machines.").role(TypeRole::Caption).show(ui);
         return;
@@ -256,7 +263,7 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
         let is_selected = host.selected == Some(id);
         let is_live = state.live.as_ref().is_some_and(|live| live.id == id);
         ui.push_id(id, |ui| {
-            egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+            Stack::new().fill_width().pad(Pad::Control).show(ui, |ui, _| {
                 ui.horizontal_wrapped(|ui| {
                     Text::new(machine.config.name.clone()).role(TypeRole::Title).show(ui);
                     if !machine.config.guest.is_empty() {
@@ -288,7 +295,7 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                         .show(ui);
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(sp.gap.tight);
                 let fresh_viewable = host
                     .fresh_status(id, now_secs)
                     .is_some_and(|status| matches!(status.state.as_deref(), Some("running" | "paused")));
@@ -334,11 +341,17 @@ fn connected_view(ui: &mut Ui, state: &mut AppState, now_secs: f64, outgoing: &m
                             egui::TextureOptions::LINEAR,
                         )
                     });
-                    let width = (frame.width as f32).min(ui.available_width());
-                    let height = width * frame.height as f32 / frame.width as f32;
-                    ui.add(
-                        egui::Image::new((texture.id(), egui::vec2(width, height))).alt_text("Guest screen preview"),
-                    );
+                    let tex_id = texture.id();
+                    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                    let aspect = ThumbAspect::of_size(frame.width as f32, frame.height as f32);
+                    ui.scope(|ui| {
+                        ui.set_max_width(ui.available_width().min(frame.width as f32));
+                        Picture::painter("Guest screen preview", aspect, move |painter, rect| {
+                            painter.picture(tex_id, rect, uv, 0.0);
+                        })
+                        .extent(PictureSize::Fill)
+                        .show(ui);
+                    });
                 }
             });
             Divider::horizontal().show(ui);
@@ -427,10 +440,11 @@ fn live_console_section(
     actions: &mut LiveActions,
 ) {
     let Some(live) = live else { return };
-    ui.add_space(6.0);
+    let sp = space(ui);
+    ui.add_space(sp.gap.inline);
     Text::new("Live guest console").role(TypeRole::Title).show(ui);
     if let Some(reason) = &live.reconnecting_reason {
-        ui.add_space(4.0);
+        ui.add_space(sp.gap.tight);
         Notice::new(
             Tone::Warn,
             format!(
@@ -439,11 +453,11 @@ fn live_console_section(
             ),
         )
         .show(ui);
-        ui.add_space(4.0);
+        ui.add_space(sp.gap.tight);
         if Button::new("Retry now").variant(Variant::SECONDARY).enabled(!live.in_flight).show(ui).clicked() {
             actions.retry_live = true;
         }
-        ui.add_space(4.0);
+        ui.add_space(sp.gap.tight);
     }
     if interactive_console {
         let mut armed = live.input_armed;
@@ -473,7 +487,7 @@ fn live_console_section(
 
     if let Some(error) = &live.last_input_error {
         Notice::new(Tone::Bad, error.clone()).show(ui);
-        ui.add_space(4.0);
+        ui.add_space(sp.gap.tight);
     }
 
     let mut screen_id: Option<egui::Id> = None;
@@ -488,14 +502,22 @@ fn live_console_section(
         let max_w = ui.available_width().clamp(1.0, 780.0);
         let scale = (max_w / frame.width as f32).min(440.0 / frame.height as f32).min(1.5);
         let width = (frame.width as f32 * scale).max(1.0);
-        let height = (frame.height as f32 * scale).max(1.0);
-        let response = ui.add(
-            egui::Image::new((texture.id(), egui::vec2(width, height)))
-                .sense(egui::Sense::click_and_drag())
-                .alt_text("Live guest console screen"),
-        );
+        let tex_id = texture.id();
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        let aspect = ThumbAspect::of_size(frame.width as f32, frame.height as f32);
+        let pic = ui
+            .scope(|ui| {
+                ui.set_max_width(width);
+                Picture::painter("Live guest console screen", aspect, move |painter, rect| {
+                    painter.picture(tex_id, rect, uv, 0.0);
+                })
+                .extent(PictureSize::Fill)
+                .show(ui)
+            })
+            .inner;
+        let response = ui.interact(pic.rect, ui.scope_id().with("live-console-screen"), egui::Sense::click_and_drag());
         screen_id = Some(response.id);
-        if live.input_armed && response.rect.width() > 0.0 && response.rect.height() > 0.0 {
+        if live.input_armed && !ui.is_sizing_pass() && response.rect.width() > 0.0 && response.rect.height() > 0.0 {
             let map_pos = |pos: egui::Pos2| {
                 let nx = (pos.x - response.rect.left()) / response.rect.width();
                 let ny = (pos.y - response.rect.top()) / response.rect.height();
@@ -552,7 +574,7 @@ fn live_console_section(
             } else {
                 live.scroll_accum = 0.0;
             }
-        } else {
+        } else if !ui.is_sizing_pass() {
             live.drag_origin = None;
         }
     } else {
@@ -560,7 +582,7 @@ fn live_console_section(
     }
 
     if interactive_console && live.input_armed {
-        ui.add_space(6.0);
+        ui.add_space(sp.gap.inline);
         ui.horizontal_wrapped(|ui| {
             for (label, key) in [
                 ("Esc", "esc"),
@@ -577,18 +599,14 @@ fn live_console_section(
                 actions.queued_inputs.push(RemoteInput::ReleaseKeys);
             }
         });
-        ui.add_space(6.0);
-        let submitted = ui
-            .allocate_ui(egui::vec2(ui.available_width(), 30.0), |ui| {
-                TextField::new("Type ASCII text into guest", Bind::bound(&mut live.type_buffer))
-                    .id_salt("remote_type_text")
-                    .placeholder("Type text and press Enter or Send text")
-                    .sizing(Sizing::Fill)
-                    .submits()
-                    .show(ui)
-                    .submitted
-            })
-            .inner;
+        ui.add_space(sp.gap.inline);
+        let submitted = TextField::new("Type ASCII text into guest", Bind::bound(&mut live.type_buffer))
+            .id_salt("remote_type_text")
+            .placeholder("Type text and press Enter or Send text")
+            .sizing(Sizing::FillWidth)
+            .submits()
+            .show(ui)
+            .submitted;
         let send_clicked = Button::new("Send text")
             .variant(Variant::SECONDARY)
             .enabled(!live.type_buffer.is_empty())
@@ -600,8 +618,8 @@ fn live_console_section(
 
         // Capture direct keyboard input when either nothing or the guest screen itself owns focus,
         // leaving browser form fields and buttons free to receive keyboard interaction normally.
-        let guest_owns_keyboard =
-            ui.ctx().memory(|memory| memory.focused().is_none_or(|focused| screen_id == Some(focused)));
+        let guest_owns_keyboard = !ui.is_sizing_pass()
+            && ui.ctx().memory(|memory| memory.focused().is_none_or(|focused| screen_id == Some(focused)));
         if guest_owns_keyboard {
             let events = ui.ctx().input(|input| input.events.clone());
             for event in events {
@@ -622,13 +640,14 @@ fn live_console_section(
 }
 
 fn host_summary(ui: &mut Ui, host: &ConnectedHost) {
+    let sp = space(ui);
     let info = &host.report.host;
     let ops = &host.report.operations;
     Text::new("Remote host").role(TypeRole::Title).show(ui);
-    ui.add_space(4.0);
+    ui.add_space(sp.gap.tight);
     Text::new(format!("{} ({}) · Backend: {} · {}", info.os, info.arch, info.backend, describe_backend(&info.status)))
         .show(ui);
-    ui.add_space(4.0);
+    ui.add_space(sp.gap.tight);
     ui.horizontal_wrapped(|ui| {
         Badge::new(if ops.managed_state { "Managed state" } else { "Definitions only" }).show(ui);
         Badge::new(if ops.power { "Power enabled" } else { "Read-only" }).show(ui);
@@ -647,7 +666,7 @@ fn host_summary(ui: &mut Ui, host: &ConnectedHost) {
         }
     });
     if let Some(fingerprint) = &host.host_fingerprint {
-        ui.add_space(6.0);
+        ui.add_space(sp.gap.inline);
         SelectableText::new("Host fingerprint", fingerprint.as_str()).mono().show(ui);
     }
 }

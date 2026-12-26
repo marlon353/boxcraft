@@ -279,7 +279,7 @@ impl Catalog {
         }
         heading(ui, "Download an operating system");
         caption(ui, "Find an installer for your virtual machine.");
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         if let Some(job) = &mut self.job {
             let (phase, n, total) = *job.progress.lock().unwrap();
             let pinned = job.pinned;
@@ -358,16 +358,14 @@ impl Catalog {
                 if previous != self.filters {
                     self.osinfo_page = 0;
                 }
-                ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-                    let search = Env::of(ui).words::<DownloadWords>().search.clone();
-                    let search = TextField::search(search.clone(), Bind::bound(&mut self.query))
-                        .placeholder(search)
-                        .sizing(Sizing::Fill)
-                        .show(ui);
-                    if search.response.changed() {
-                        self.osinfo_page = 0;
-                    }
-                });
+                let search = Env::of(ui).words::<DownloadWords>().search.clone();
+                let search = TextField::search(search.clone(), Bind::bound(&mut self.query))
+                    .placeholder(search)
+                    .sizing(Sizing::FillWidth)
+                    .show(ui);
+                if search.response.changed() {
+                    self.osinfo_page = 0;
+                }
                 false
             })
             .inner
@@ -438,7 +436,7 @@ impl Catalog {
                 continue;
             }
             found = true;
-            ui.add_space(8.);
+            ui.add_space(gaps(ui).stack);
             heading(ui, section);
             let mut picked = None;
             installer_rows(ui, &rows, columns, |ui, installer| match *installer {
@@ -506,7 +504,7 @@ impl Catalog {
             let pages = matching.len().div_ceil(PAGE);
             self.osinfo_page = self.osinfo_page.min(pages.saturating_sub(1));
             if !matching.is_empty() {
-                ui.add_space(8.);
+                ui.add_space(gaps(ui).stack);
                 heading(ui, "More downloads");
 
                 if pages > 1 {
@@ -637,17 +635,19 @@ fn installer_rows<T>(ui: &mut Ui, entries: &[T], columns: usize, mut row: impl F
             row(ui, entry);
         }
     } else {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 24.;
-            for pair in entries.chunks(2) {
-                ui.columns(2, |cells| {
-                    for (cell, entry) in cells.iter_mut().zip(pair) {
-                        cell.spacing_mut().item_spacing.x = 8.;
-                        row(cell, entry);
-                    }
-                });
-            }
-        });
+        const TWO_COLUMNS: &[craft_behavior::ColumnWidth] =
+            &[craft_behavior::ColumnWidth::fill(1.0), craft_behavior::ColumnWidth::fill(1.0)];
+        craft_ui::layout_components::Grid::new(TWO_COLUMNS)
+            .fit(craft_ui::layout::GridFit::Fixed)
+            .gap(craft_ui::contract::Gap::CardColumn)
+            .show(ui, |ui, _| {
+                for entry in entries {
+                    craft_ui::layout_components::Stack::new()
+                        .fill_width()
+                        .gap(craft_ui::contract::Gap::Row)
+                        .show(ui, |ui, _| row(ui, entry));
+                }
+            });
     }
 }
 

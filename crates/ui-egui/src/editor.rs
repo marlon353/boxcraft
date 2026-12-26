@@ -892,7 +892,7 @@ impl Editor {
         } else if self.fixed_disk {
             caption(ui, "CPU, memory and network changes apply at the next disk boot.");
         }
-        ui.add_space(8.);
+        ui.add_space(super::gaps(ui).stack);
         // A refusal about no one field, such as the library changing on disk, is said here, where it was asked.
         if let Some(refused) = self.problem.refused.as_ref().filter(|refused| refused.field.is_none()) {
             refusal(ui, &refused.message);
@@ -964,7 +964,7 @@ impl Editor {
                 "Choose an installer for suggested settings, or fill in the details yourself."
             },
         );
-        ui.add_space(12.);
+        ui.add_space(super::space(ui).pad.regular);
         ui.horizontal(|ui| {
             if action(ui, "Choose ISO", "folder_open", Variant::SECONDARY) {
                 *event = Some(Event::ChooseIso);
@@ -990,10 +990,10 @@ impl Editor {
         if !self.hint.is_empty() {
             caption(ui, &self.hint);
         }
-        ui.add_space(18.);
+        ui.add_space(super::gaps(ui).section);
         super::section(ui, "Machine");
         self.general(ui, focus);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Hardware");
         if self.expanded {
             self.hardware(ui);
@@ -1040,7 +1040,7 @@ impl Editor {
             ui.add_space(super::gaps(ui).inline);
             caption(ui, RUNNING);
         }
-        ui.add_space(12.);
+        ui.add_space(super::space(ui).pad.regular);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(CATEGORY_LIST_WIDTH);
@@ -1163,16 +1163,15 @@ impl Editor {
         let notes = self.notes.clone();
         ui.horizontal(|ui| {
             field_label(ui, "Notes");
-            ui.allocate_ui(egui::vec2(ui.available_width(), 96.), |ui| {
-                let field = TextField::new("Notes", Bind::bound(&mut self.notes))
-                    .id_salt("Notes")
-                    .placeholder("What this machine is for")
-                    .lines(4)
-                    .wraps()
-                    .limit(2000)
-                    .sizing(Sizing::Fill);
-                take_focus(field, &mut self.problem, Field::Notes).show(ui);
-            });
+            let field = TextField::new("Notes", Bind::bound(&mut self.notes))
+                .id_salt("Notes")
+                .placeholder("What this machine is for")
+                .lines(4)
+                .max_lines(4)
+                .wraps()
+                .limit(2000)
+                .sizing(Sizing::FillWidth);
+            take_focus(ui, field, &mut self.problem, Field::Notes).show(ui);
         });
         self.problem.edited(Field::Notes, self.notes != notes);
         beside(ui, &self.problem, Field::Notes);
@@ -1181,9 +1180,9 @@ impl Editor {
             ui,
             "Machines with the same group name are listed under one heading. Type a new name to start a group. Group, notes and favorite only organize the list and never touch the disk.",
         );
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         ui.add_enabled_ui(editable, |ui| self.clipboard_section(ui));
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Starting and closing");
         if self.runs_on_qemu || super::PERSISTENT_HOST {
             ui.add_enabled_ui(editable, |ui| {
@@ -1306,7 +1305,7 @@ impl Editor {
             self.non_linux_system_page(ui);
             return;
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Memory management");
         Checkbox::new(Bind::bound(&mut self.balloon)).label("Add a memory balloon").show(ui);
         caption(
@@ -1314,7 +1313,7 @@ impl Editor {
             "Off by default. At the next disk boot the console's Devices menu can lower the running guest's memory to as little as a quarter, 256 MiB at least, and give it back. The guest needs the virtio balloon driver, which Linux includes; a guest without it keeps all its memory.",
         );
         self.overcommit(ui);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         self.clock_section(ui);
     }
 
@@ -1363,7 +1362,7 @@ impl Editor {
                 ui,
                 "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. VirtIO 3D draws the guest's OpenGL, and Vulkan with the second 3D choice, on a GPU of this computer. The setting applies at the next start.",
             );
-            ui.add_space(14.);
+            ui.add_space(super::space(ui).inset.page_gap);
             let vga_only = self.display.resolved(self.architecture) == DisplayAdapter::Vga;
             ui.horizontal_wrapped(|ui| {
                 field_label(ui, "Video memory");
@@ -1413,7 +1412,7 @@ impl Editor {
             );
         }
         self.acceleration(ui);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Remote display");
         match self.no_remote_display.clone() {
             None => self.link(
@@ -1547,7 +1546,7 @@ impl Editor {
         if Button::new("Virtual networks…").variant(Variant::SECONDARY).show(ui).clicked() {
             *event = Some(Event::Open(Linked::VirtualNetworks));
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Port forwarding");
         match &self.links.no_forwarding {
             None => self.link(
@@ -1576,7 +1575,7 @@ impl Editor {
         }
         ui.add_space(super::gaps(ui).section);
         self.guest_agent_section(ui, super::PERSISTENT_HOST || self.runs_on_qemu);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Random number generator");
         // Only a QEMU disk guest has the device, on Linux and on a Mac alike.
         if super::PERSISTENT_HOST || self.runs_on_qemu {
@@ -1589,7 +1588,7 @@ impl Editor {
             readout(ui, "Saved random number generator", if self.rng { "On" } else { "Off" });
             caption(ui, &format!("The random number generator is offered for QEMU disk guests. {ELSEWHERE}"));
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "USB and GPU devices of this computer");
         caption(
             ui,
@@ -1707,10 +1706,10 @@ impl Editor {
         }
         self.tpm_section(ui);
         // A QEMU disk boot configures it. Other starts refuse a machine that has it on.
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Secure Boot");
         self.secure_boot(ui);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Disk encryption");
         saved(
             ui,
@@ -1733,7 +1732,7 @@ impl Editor {
 
     /// Data disks of a Linux disk guest. Each action runs at once on the powered-off machine.
     fn data_disk_rows(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Data disks");
         for (index, disk) in self.data_disks.iter().enumerate() {
             ui.horizontal_wrapped(|ui| {
@@ -1820,7 +1819,7 @@ impl Editor {
         if !qemu {
             caption(ui, "The disk controller choice is offered for QEMU disk guests.");
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Optical drive");
         let disc = self.iso.as_ref().and_then(|iso| iso.file_name()).map(|name| name.to_string_lossy().into_owned());
         readout(ui, "Disc", disc.as_deref().unwrap_or("Empty"));
@@ -1850,7 +1849,7 @@ impl Editor {
             }
             _ => {}
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Snapshots");
         let why = if super::APPLE_MANAGED_HOST {
             "On a Mac, snapshots and automatic snapshots are offered for a disk QEMU runs. Apple's Virtualization framework has no snapshots. The saved number is kept."
@@ -1865,7 +1864,7 @@ impl Editor {
     }
 
     fn floppy_rows(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Floppy drive");
         let name = self
             .floppy
@@ -1900,15 +1899,13 @@ impl Editor {
         let guest = self.guest.clone();
         ui.horizontal(|ui| {
             field_label(ui, "Guest OS");
-            ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-                let picker = ComboBox::new("Guest OS", Bind::bound(&mut self.guest), &self.guest_options)
-                    .id_salt("Guest OS")
-                    .placeholder("Choose an operating system")
-                    .sizing(Sizing::Fill);
-                let picker = take_focus(picker, &mut self.problem, Field::Guest);
-                let picked = picker.show(ui);
-                self.guest_overridden |= picked.edit.response.changed() || picked.edit.submitted;
-            });
+            let picker = ComboBox::new("Guest OS", Bind::bound(&mut self.guest), &self.guest_options)
+                .id_salt("Guest OS")
+                .placeholder("Choose an operating system")
+                .sizing(Sizing::FillWidth);
+            let picker = take_focus(ui, picker, &mut self.problem, Field::Guest);
+            let picked = picker.show(ui);
+            self.guest_overridden |= picked.edit.response.changed() || picked.edit.submitted;
         });
         self.problem.edited(Field::Guest, self.guest != guest);
         beside(ui, &self.problem, Field::Guest);
@@ -1963,7 +1960,7 @@ impl Editor {
             let before_replace = self.replace_variables;
             let replace = Checkbox::new(Bind::bound(&mut self.replace_variables))
                 .label("Replace this machine's UEFI variables file");
-            take_focus(replace, &mut self.problem, Field::SecureBoot).show(ui);
+            take_focus(ui, replace, &mut self.problem, Field::SecureBoot).show(ui);
             self.problem.edited(Field::SecureBoot, self.replace_variables != before_replace);
         }
         beside(ui, &self.problem, Field::SecureBoot);
@@ -2578,7 +2575,7 @@ fn focused_checked_field(
     field: Field,
     focus: bool,
 ) {
-    let changed = text_field(ui, label, value, hint, problem.focus(field) || focus);
+    let changed = text_field(ui, label, value, hint, (!ui.is_sizing_pass() && problem.focus(field)) || focus);
     problem.edited(field, changed);
     beside(ui, problem, field);
 }
@@ -2588,19 +2585,17 @@ fn text_field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'stat
     let before = value.clone();
     ui.horizontal(|ui| {
         field_label(ui, label);
-        ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-            let text =
-                TextField::new(label, Bind::bound(&mut *value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
-            let text = if focus { text.request_focus(FocusRequest::Take) } else { text };
-            text.show(ui);
-        });
+        let text =
+            TextField::new(label, Bind::bound(&mut *value)).id_salt(label).placeholder(hint).sizing(Sizing::FillWidth);
+        let text = if focus { text.request_focus(FocusRequest::Take) } else { text };
+        text.show(ui);
     });
     *value != before
 }
 
 /// Asks for the focus on a field's control when its refusal is new.
-fn take_focus<C: craft_ui::contract::Props>(control: C, problem: &mut Problem, field: Field) -> C {
-    if problem.focus(field) { control.request_focus(FocusRequest::Take) } else { control }
+fn take_focus<C: craft_ui::contract::Props>(ui: &Ui, control: C, problem: &mut Problem, field: Field) -> C {
+    if !ui.is_sizing_pass() && problem.focus(field) { control.request_focus(FocusRequest::Take) } else { control }
 }
 
 /// The refusal about `field`, under it and lined up with the controls.

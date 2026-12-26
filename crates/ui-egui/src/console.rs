@@ -1640,8 +1640,8 @@ impl Running {
             self.release();
             self.menu_choice(choice.choice, view, &mut command, library, ui.ctx());
         }
-        Panel::top("session_header").resizable(false).show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+        Stack::new().fill().gap(Gap::None).surface(SurfaceKind::Background).show(ui, |ui, _| {
+            Stack::new().fill_width().pad(Pad::Control).surface(SurfaceKind::Chrome).show(ui, |ui, _| {
                 ui.horizontal(|ui| {
                     let width = ui.available_width();
                     if Command::manager(ui, options) {
@@ -1669,16 +1669,18 @@ impl Running {
                     }
                     Divider::vertical().show(ui);
                     let (open, choice) = view.menus(ui, options);
-                    self.menu_open = open && choice.is_none();
-                    block_input |= open || choice.is_some();
-                    if block_input {
-                        self.release();
-                    }
-                    if let Some(choice) = choice {
-                        self.menu_choice(choice, view, &mut command, library, ui.ctx());
+                    if !ui.is_sizing_pass() {
+                        self.menu_open = open && choice.is_none();
+                        block_input |= open || choice.is_some();
+                        if block_input {
+                            self.release();
+                        }
+                        if let Some(choice) = choice {
+                            self.menu_choice(choice, view, &mut command, library, ui.ctx());
+                        }
                     }
                 });
-                ui.add_space(5.);
+                ui.add_space(gaps(ui).inline);
                 if self.closing || self.confirm.is_some() {
                     let reset = self.confirm == Some(Control::Reset);
                     let label = if self.closing && disk {
@@ -1732,7 +1734,7 @@ impl Running {
                         let row = egui::vec2(ui.available_width(), height);
                         ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             warning(ui);
-                            ui.add_space(12.);
+                            ui.add_space(space(ui).pad.regular);
                             buttons(ui);
                         });
                     }
@@ -1747,200 +1749,239 @@ impl Running {
                     self.active_transfer_bar(ui);
                 }
             });
-        });
-        if let Some(cmd) = command {
-            self.run_command(cmd, ui.ctx(), dir);
-            view.apply_scaling(scaling, self.fullscreen);
-            block_input = true;
-        }
-        Panel::bottom("capture").resizable(false).show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let width = ui.available_width();
-                    if let Some(address) = &self.exposed {
-                        Icon::new(IconId::new("warning").into()).show(ui);
-                        Text::new(format!("Remote display on {address}")).show(ui);
-                        Divider::vertical().show(ui);
-                    }
-                    if self.microphone_shared == Some(true) {
-                        Icon::new(IconId::new("warning").into()).show(ui);
-                        Text::new("Microphone shared").show(ui);
-                        Divider::vertical().show(ui);
-                    }
-                    Icon::new(IconId::new("keyboard").into()).show(ui);
-                    let release = self.rules.release_shortcut.label();
-                    let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
-                        "Esc to cancel".into()
-                    } else if paused {
-                        "Paused  ·  Ctrl+P to resume".into()
-                    } else if terminal && !self.serial.connected() {
-                        "The serial terminal is not connected".into()
-                    } else if terminal && self.captured {
-                        format!("Serial terminal has input  ·  {release} to release")
-                    } else if terminal && self.rules.click_captures {
-                        "Click or Ctrl+G to type in the serial terminal".into()
-                    } else if terminal {
-                        "Ctrl+G to type in the serial terminal".into()
-                    } else if self.captured && self.relative() {
-                        format!("Guest has input and the pointer  ·  {release} to release")
-                    } else if self.captured {
-                        format!("Guest has input  ·  {release} to release")
-                    } else if !self.rules.click_captures {
-                        "Ctrl+G to send input".into()
-                    } else if view.actual() {
-                        "Click to enter   ·   Middle-drag to pan".into()
-                    } else {
-                        "Click or Ctrl+G to send input".into()
-                    };
-                    Text::new(commands::host_keys(&hint)).show(ui);
-                    if !terminal && let Some(frame) = self.frame.as_ref() {
-                        Divider::vertical().show(ui);
-                        let scale = if view.actual() {
-                            "Actual size"
-                        } else if view.follow() {
-                            "Resize guest"
-                        } else {
-                            "Fit"
-                        };
-                        let engine = if self.session.emulated() {
-                            "Software emulation (slow)"
-                        } else if self.session.hypervisor_qemu()
-                            || (cfg!(target_os = "macos") && self.session.persistent())
-                        {
-                            // A QEMU disk guest on a Mac, started here or reopened from the background.
-                            "QEMU, Apple hypervisor"
-                        } else if cfg!(target_os = "windows") {
-                            "Hyper-V"
-                        } else if cfg!(target_os = "macos") {
-                            "Apple Virtualization"
-                        } else {
-                            "KVM"
-                        };
-                        let network = match (self.session.online(), self.session.notice()) {
-                            (false, _) => "Offline",
-                            (true, Some(_)) => "NAT without DNS",
-                            (true, None) => "NAT",
-                        };
-                        let keys = if self.captured {
-                            "US keyboard"
-                        } else if self.fullscreen {
-                            "F10 menus   ·   F11 window"
-                        } else {
-                            "F10 menus   ·   F11 full screen"
-                        };
-                        let shown = self.monitor.map_or(String::new(), |head| format!("Monitor {}   ·   ", head + 1));
-                        let description = if width >= 865. {
-                            format!(
-                                "{shown}{} × {}    ·    {scale}    ·    {engine}    ·    {mode}    ·    {network}    ·    {keys}",
-                                frame.width, frame.height
-                            )
-                        } else if width >= 660. {
-                            format!("{shown}{} × {}   ·   {scale}   ·   {network}   ·   {keys}", frame.width, frame.height)
-                        } else {
-                            keys.to_string()
-                        };
-                        let mut status_line = Text::new(description).shade(Shade::Muted).elide(Elide::End);
-                        if let Some(metrics) =
-                            self.session.console().map(|console| console.metrics()).filter(|m| m.total_frames() > 0)
-                        {
-                            status_line = status_line.tooltip(metrics.summary());
-                        }
-                        status_line.show(ui);
-                    }
-                });
-                // What just happened or went wrong, in the normal text colour: it is the answer to a command.
-                if !self.info.is_empty() {
-                    Text::new(self.info.clone()).elide(Elide::End).show(ui);
-                } else if let Some(notice) = self.session.notice() {
-                    Text::new(notice).elide(Elide::End).show(ui);
-                }
-            });
-        });
-        // A command above may have switched to the display or the manager, which let go of the socket.
-        if terminal && self.visible && self.serial.shown {
-            self.serial.open(library, self.id, ui.ctx());
-            self.serial.poll(ui.ctx());
-            egui::CentralPanel::default().show(ui, |ui| self.terminal(ui, block_input));
-            return;
-        }
-        // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
-        let screen = egui::Frame::NONE.fill(Color32::BLACK);
-        egui::CentralPanel::default().frame(screen).show(ui, |ui| {
-            let Some(texture) = &self.texture else {
-                // craft-ui's `Text` lays out from the left inside a justified layout, so centre it as the machine page's preview does.
-                let height = ui.available_height();
-                ui.vertical_centered(|ui| {
-                    ui.add_space(height * 0.5);
-                    Text::new("Connecting to the display…").show(ui);
-                });
-                return;
-            };
-            let area = ui.available_rect_before_wrap();
-            if !area.is_positive() {
-                self.release();
-                return;
+            Divider::horizontal().show(ui);
+            if !ui.is_sizing_pass()
+                && let Some(cmd) = command.take()
+            {
+                self.run_command(cmd, ui.ctx(), dir.clone());
+                view.apply_scaling(scaling, self.fullscreen);
+                block_input = true;
             }
-            let (texture, size) = (texture.id(), texture.size_vec2());
-            if view.follow() && ready {
-                self.follow(ui.ctx(), area.size() * ui.ctx().pixels_per_point(), size);
+            let exposed = self.exposed.clone();
+            let microphone_shared = self.microphone_shared == Some(true);
+            let release = self.rules.release_shortcut.label();
+            let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
+                "Esc to cancel".into()
+            } else if paused {
+                "Paused  ·  Ctrl+P to resume".into()
+            } else if terminal && !self.serial.connected() {
+                "The serial terminal is not connected".into()
+            } else if terminal && self.captured {
+                format!("Serial terminal has input  ·  {release} to release")
+            } else if terminal && self.rules.click_captures {
+                "Click or Ctrl+G to type in the serial terminal".into()
+            } else if terminal {
+                "Ctrl+G to type in the serial terminal".into()
+            } else if self.captured && self.relative() {
+                format!("Guest has input and the pointer  ·  {release} to release")
+            } else if self.captured {
+                format!("Guest has input  ·  {release} to release")
+            } else if !self.rules.click_captures {
+                "Ctrl+G to send input".into()
+            } else if view.actual() {
+                "Click to enter   ·   Middle-drag to pan".into()
             } else {
-                self.resize = None;
+                "Click or Ctrl+G to send input".into()
+            };
+            let hint_text = commands::host_keys(&hint);
+            let frame_meta = (!terminal).then(|| self.frame.as_ref().map(|f| (f.width, f.height))).flatten();
+            let scale = if view.actual() {
+                "Actual size"
+            } else if view.follow() {
+                "Resize guest"
+            } else {
+                "Fit"
+            };
+            let engine = if self.session.emulated() {
+                "Software emulation (slow)"
+            } else if self.session.hypervisor_qemu() || (cfg!(target_os = "macos") && self.session.persistent()) {
+                // A QEMU disk guest on a Mac, started here or reopened from the background.
+                "QEMU, Apple hypervisor"
+            } else if cfg!(target_os = "windows") {
+                "Hyper-V"
+            } else if cfg!(target_os = "macos") {
+                "Apple Virtualization"
+            } else {
+                "KVM"
+            };
+            let network = match (self.session.online(), self.session.notice()) {
+                (false, _) => "Offline",
+                (true, Some(_)) => "NAT without DNS",
+                (true, None) => "NAT",
+            };
+            let keys = if self.captured {
+                "US keyboard"
+            } else if self.fullscreen {
+                "F10 menus   ·   F11 window"
+            } else {
+                "F10 menus   ·   F11 full screen"
+            };
+            let shown_monitor = self.monitor.map_or(String::new(), |head| format!("Monitor {}   ·   ", head + 1));
+            let metrics_tip = self
+                .session
+                .console()
+                .map(|console| console.metrics())
+                .filter(|m| m.total_frames() > 0)
+                .map(|m| m.summary());
+            let footer_info = if !self.info.is_empty() {
+                Some(self.info.clone())
+            } else {
+                self.session.notice().map(str::to_owned)
+            };
+            // A command above may have switched to the display or the manager, which let go of the socket.
+            if !ui.is_sizing_pass() && terminal && self.visible && self.serial.shown {
+                self.serial.open(library, self.id, ui.ctx());
+                self.serial.poll(ui.ctx());
             }
-            let available = !block_input
-                && self.confirm.is_none()
-                && !self.closing
-                && self.transfer.is_none()
-                && self.typing.is_none();
-            let pan = view.pan_delta(ui, !self.captured && available && ui.rect_contains_pointer(area));
-            let rect = view.rect(area, size, ui.ctx().pixels_per_point(), pan.unwrap_or_default());
-            ui.painter().with_clip_rect(area).image(
-                texture,
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE, // design: allow(no tint: the guest's pixels are painted as they are)
-            );
-            if paused {
-                // The theme's scrim, the cover it puts behind a modal surface: the guest waits behind Resume.
-                let scrim = craft_ui::runtime::env::Env::of(ui).tokens.color.surface.scrim;
-                ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
-                ui.add_space((area.height() * 0.5 - 17.).max(0.));
-                if self.confirm.is_none() && !self.closing {
-                    if ui.input(|i| {
-                        self.idle.wake_from_events(self.menu_open, i.focused, rect.intersect(area), &i.events)
-                    }) {
-                        self.note_user_activity();
-                    }
-                    ui.vertical_centered(|ui| {
-                        if action(ui, "Resume guest", "play", Variant::PRIMARY) {
-                            self.idle.on_manual_resume(Instant::now());
-                            self.send(Control::Resume);
+            Stack::new()
+                .fill()
+                .gap(Gap::None)
+                .surface(SurfaceKind::Background)
+                .footer_rule()
+                .footer(move |ui, _| {
+                    Stack::new().fill_width().pad(Pad::Control).surface(SurfaceKind::Chrome).show(ui, |ui, _| {
+                        ui.horizontal(|ui| {
+                            let width = ui.available_width();
+                            if let Some(address) = &exposed {
+                                Icon::new(IconId::new("warning").into()).show(ui);
+                                Text::new(format!("Remote display on {address}")).show(ui);
+                                Divider::vertical().show(ui);
+                            }
+                            if microphone_shared {
+                                Icon::new(IconId::new("warning").into()).show(ui);
+                                Text::new("Microphone shared").show(ui);
+                                Divider::vertical().show(ui);
+                            }
+                            Icon::new(IconId::new("keyboard").into()).show(ui);
+                            Text::new(hint_text.clone()).show(ui);
+                            if let Some((fw, fh)) = frame_meta {
+                                Divider::vertical().show(ui);
+                                let description = if width >= 865. {
+                                    format!(
+                                        "{shown_monitor}{fw} × {fh}    ·    {scale}    ·    {engine}    ·    {mode}    ·    {network}    ·    {keys}"
+                                    )
+                                } else if width >= 660. {
+                                    format!("{shown_monitor}{fw} × {fh}   ·   {scale}   ·   {network}   ·   {keys}")
+                                } else {
+                                    keys.to_string()
+                                };
+                                let mut status_line = Text::new(description).shade(Shade::Muted).elide(Elide::End);
+                                if let Some(tip) = &metrics_tip {
+                                    status_line = status_line.tooltip(tip.clone());
+                                }
+                                status_line.show(ui);
+                            }
+                        });
+                        // What just happened or went wrong, in the normal text colour: it is the answer to a command.
+                        if let Some(info) = &footer_info {
+                            Text::new(info.clone()).elide(Elide::End).show(ui);
                         }
                     });
-                }
-            } else if ready && available && pan.is_none() {
-                self.input(ui, area, rect, size);
-            }
-            // The framebuffer owns keyboard navigation while captured. Without this focus lock
-            // Tab can arm a host toolbar button and the guest's next Enter activates it.
-            let target = egui::Id::unique(("guest keyboard", self.id));
-            if self.captured {
-                if self.relative() {
-                    // Hidden and endless, as a PS/2 mouse needs: the guest draws the only pointer.
-                    craft_ui::runtime::pointer_hold::hold_pointer(ui.ctx());
-                }
-                let display = ui.interact(rect.intersect(area), target, egui::Sense::focusable_noninteractive());
-                if !display.has_focus() {
-                    display.request_focus();
-                }
-                ui.memory_mut(|memory| {
-                    memory.set_focus_lock_filter(
-                        target,
-                        egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
-                    )
+                })
+                .show(ui, |ui, _| {
+                    if terminal && self.visible && self.serial.shown {
+                        self.terminal(ui, block_input);
+                        return;
+                    }
+                    let area = ui.available_rect_before_wrap();
+                    // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
+                    ui.painter().rect_filled(area, 0., Color32::BLACK);
+                    let Some(texture) = &self.texture else {
+                        // craft-ui's `Text` lays out from the left inside a justified layout, so centre it as the machine page's preview does.
+                        let height = ui.available_height();
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(height * 0.5);
+                            Text::new("Connecting to the display…").show(ui);
+                        });
+                        return;
+                    };
+                    if !area.is_positive() {
+                        if !ui.is_sizing_pass() {
+                            self.release();
+                        }
+                        return;
+                    }
+                    let (texture, size) = (texture.id(), texture.size_vec2());
+                    if !ui.is_sizing_pass() {
+                        if view.follow() && ready {
+                            self.follow(ui.ctx(), area.size() * ui.ctx().pixels_per_point(), size);
+                        } else {
+                            self.resize = None;
+                        }
+                    }
+                    let available = !ui.is_sizing_pass()
+                        && !block_input
+                        && self.confirm.is_none()
+                        && !self.closing
+                        && self.transfer.is_none()
+                        && self.typing.is_none();
+                    let pan = view.pan_delta(ui, !self.captured && available && ui.rect_contains_pointer(area));
+                    let rect = view.rect(area, size, ui.ctx().pixels_per_point(), pan.unwrap_or_default());
+                    ui.painter().with_clip_rect(area).image(
+                        texture,
+                        rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        Color32::WHITE, // design: allow(no tint: the guest's pixels are painted as they are)
+                    );
+                    if paused {
+                        // The theme's scrim, the cover it puts behind a modal surface: the guest waits behind Resume.
+                        let scrim = craft_ui::runtime::env::Env::of(ui).tokens.color.surface.scrim;
+                        ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
+                        ui.add_space((area.height() * 0.5 - 17.).max(0.));
+                        if self.confirm.is_none() && !self.closing {
+                            if !ui.is_sizing_pass()
+                                && ui.input(|i| {
+                                    self.idle.wake_from_events(
+                                        self.menu_open,
+                                        i.focused,
+                                        rect.intersect(area),
+                                        &i.events,
+                                    )
+                                })
+                            {
+                                self.note_user_activity();
+                            }
+                            ui.vertical_centered(|ui| {
+                                if action(ui, "Resume guest", "play", Variant::PRIMARY) {
+                                    self.idle.on_manual_resume(Instant::now());
+                                    self.send(Control::Resume);
+                                }
+                            });
+                        }
+                    } else if ready && available && pan.is_none() {
+                        self.input(ui, area, rect, size);
+                    }
+                    if ui.is_sizing_pass() {
+                        return;
+                    }
+                    // The framebuffer owns keyboard navigation while captured. Without this focus lock
+                    // Tab can arm a host toolbar button and the guest's next Enter activates it.
+                    let target = egui::Id::unique(("guest keyboard", self.id));
+                    if self.captured {
+                        if self.relative() {
+                            // Hidden and endless, as a PS/2 mouse needs: the guest draws the only pointer.
+                            craft_ui::runtime::pointer_hold::hold_pointer(ui.ctx());
+                        }
+                        let display =
+                            ui.interact(rect.intersect(area), target, egui::Sense::focusable_noninteractive());
+                        if !display.has_focus() {
+                            display.request_focus();
+                        }
+                        ui.memory_mut(|memory| {
+                            memory.set_focus_lock_filter(
+                                target,
+                                egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: true,
+                                },
+                            )
+                        });
+                    } else {
+                        ui.memory_mut(|memory| memory.surrender_focus(target));
+                    }
                 });
-            } else {
-                ui.memory_mut(|memory| memory.surrender_focus(target));
-            }
         });
     }
     /// The serial terminal in the console's central area. Typing goes to the guest's serial port while
@@ -3137,9 +3178,12 @@ fn guest_position(p: egui::Pos2, rect: egui::Rect, size: egui::Vec2) -> (u16, u1
     (relative.x.clamp(0., size.x - 1.) as u16, relative.y.clamp(0., size.y - 1.) as u16)
 }
 
+/// Maximum single-event relative pointer delta in guest pixels, well within `i16::MAX`.
+const MAX_GUEST_MOTION: f32 = 8192.;
+
 // Whole guest pixels for a host movement in points, and the host movement left over.
 fn guest_motion(moved: egui::Vec2, scale: egui::Vec2) -> ((i16, i16), egui::Vec2) {
-    let pixels = (moved * scale).clamp(egui::Vec2::splat(-8192.), egui::Vec2::splat(8192.));
+    let pixels = (moved * scale).clamp(egui::Vec2::splat(-MAX_GUEST_MOTION), egui::Vec2::splat(MAX_GUEST_MOTION));
     let whole = egui::vec2(pixels.x.trunc(), pixels.y.trunc());
     ((whole.x as i16, whole.y as i16), (pixels - whole) / scale)
 }

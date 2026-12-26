@@ -356,6 +356,7 @@ fn cpu_graph(ui: &mut Ui, samples: &VecDeque<u8>) {
 
 // The caller names the scale and supplies matching text rather than encoding meaning in colour.
 fn graph(ui: &mut Ui, samples: impl Iterator<Item = f32>, count: usize, label: &str) {
+    let samples: Vec<f32> = samples.collect();
     let (height, inset, width, ink) = {
         let env = craft_ui::runtime::env::Env::of(ui);
         let t = &env.tokens;
@@ -366,20 +367,28 @@ fn graph(ui: &mut Ui, samples: impl Iterator<Item = f32>, count: usize, label: &
             craft_ui::style::rgba_color(t.color.text.normal),
         )
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
-    let rect = rect.shrink(inset);
-    if !rect.is_positive() {
+    let available = ui.available_width();
+    if available <= 0. || height <= 0. {
         return;
     }
-    let points = samples
-        .enumerate()
-        .map(|(i, fraction)| {
-            let x = i as f32 / (count - 1) as f32;
-            egui::pos2(rect.left() + rect.width() * x, rect.bottom() - rect.height() * fraction)
-        })
-        .collect();
-    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(width, ink)));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label));
+    let aspect = craft_ui::list::ThumbAspect::of_size(available, height);
+    craft_ui::display::Picture::painter(label.to_owned(), aspect, move |painter, rect| {
+        let rect = rect.shrink(inset);
+        if !rect.is_positive() || count < 2 {
+            return;
+        }
+        let points = samples
+            .iter()
+            .enumerate()
+            .map(|(i, &fraction)| {
+                let x = i as f32 / (count - 1) as f32;
+                egui::pos2(rect.left() + rect.width() * x, rect.bottom() - rect.height() * fraction)
+            })
+            .collect();
+        painter.painter.add(egui::Shape::line(points, egui::Stroke::new(width, ink)));
+    })
+    .extent(craft_ui::display::PictureSize::Fill)
+    .show(ui);
 }
 
 /// Resident host memory of the QEMU process against configured RAM, kept separate from guest balloon stats.

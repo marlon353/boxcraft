@@ -48,9 +48,7 @@ impl Row {
 }
 
 fn port(ui: &mut Ui, label: &'static str, text: &mut String) {
-    ui.allocate_ui(egui::vec2(100., 30.), |ui| {
-        TextField::new(label, Bind::bound(text)).id_salt(label).placeholder(label).sizing(Sizing::Fill).show(ui);
-    });
+    TextField::new(label, Bind::bound(text)).id_salt(label).placeholder(label).width_chars(10).show(ui);
 }
 
 impl Rules {
@@ -94,7 +92,7 @@ impl Rules {
             )
             .show(ui);
         }
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Host port to guest port");
         caption(
             ui,

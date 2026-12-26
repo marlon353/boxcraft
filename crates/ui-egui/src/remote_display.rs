@@ -69,13 +69,13 @@ impl Page {
             ui,
             "Lets another VNC client see this guest's screen and use its keyboard and mouse while it runs from disk. Off unless you turn it on here. Guided setup and live ISO sessions never listen.",
         );
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         ui.horizontal(|ui| {
             Icon::new(IconId::new("warning").into()).show(ui);
             Text::new("This is weakly protected").role(TypeRole::Title).show(ui);
         });
         Text::new("VNC's password check is old and weak: only 8 characters count, a recorded sign-in can be cracked offline and nothing slows down guessing. The screen, keystrokes and pointer travel unencrypted. Keep the address 127.0.0.1, which only programs on this computer can reach, and connect from another computer through an SSH tunnel, for example ssh -L 5901:127.0.0.1:5901 you@this-computer.").show(ui);
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         if self.at_start {
             Text::new("This machine's remote display is saved. Enter the password to open it for this session, or continue without it and nothing will listen.").show(ui);
         }
@@ -89,7 +89,7 @@ impl Page {
             )
             .show(ui),
         };
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Listener");
         crate::install::field(ui, "Port", &mut self.port, "1024 to 65535", false);
         crate::install::field(ui, "Address", &mut self.address, "127.0.0.1", false);
