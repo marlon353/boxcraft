@@ -369,6 +369,11 @@ impl Desktop {
                     );
                 }
                 ui.add_space(gaps(ui).section);
+                section(ui, "Machine settings");
+                Checkbox::new(Bind::bound(&mut draft.machine_settings.show_raw))
+                    .label("Show the Raw tab in machine settings")
+                    .show(ui);
+                ui.add_space(gaps(ui).section);
                 section(ui, "Library");
                 let open_now = self.manager.path().to_owned();
                 let readout = |ui: &mut Ui, label: &'static str, path: &Path| {
@@ -623,7 +628,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let library = folder.path().join("library.json");
         let mut manager = Manager::open(Some(library.clone())).unwrap();
-        manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        manager.create(Definition { name: "Lab".into(), memory_mib: 512, ..Default::default() }).unwrap();
         let preferences = folder.path().join("preferences");
         std::fs::create_dir_all(&preferences).unwrap();
         if !config.is_empty() {
@@ -650,6 +655,30 @@ mod tests {
             .filter(|key| tree.is_disabled_key(*key))
             .filter_map(|key| tree.name_of(key).map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn raw_is_an_opt_in_settings_category_and_does_not_change_the_definition_on_open() {
+        for enabled in [false, true] {
+            let config = if enabled { "[machine_settings]\nshow_raw = true\n" } else { "" };
+            let (folder, app, mut fixture) = desktop(config);
+            let path = folder.path().join("library.json");
+            let before = std::fs::read(&path).unwrap();
+            {
+                let mut app = app.borrow_mut();
+                let desktop = app.0.as_mut().unwrap();
+                desktop.select(Some(desktop.manager.machines()[0].id));
+            }
+            fixture.settle();
+            click(&mut fixture, "Settings");
+            assert_eq!(fixture.by_label("Raw").is_some(), enabled);
+            if enabled {
+                click(&mut fixture, "Raw");
+                assert!(fixture.by_label("Machine definition (JSON)").is_some());
+                assert!(disabled(&fixture).iter().any(|name| name == "Save JSON"));
+            }
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
     }
 
     #[test]

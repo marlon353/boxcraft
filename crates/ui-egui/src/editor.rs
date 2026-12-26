@@ -1,8 +1,8 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, CpuPriority, DataDisk, Definition, DiskController,
-    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, Network, NetworkCard, Place, Processor,
-    SecureBoot, Serial, Setting, SetupPlan, Status, agent_by_default, describe, format_cpu_affinity,
+    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, Manager, Network, NetworkCard, Place,
+    Processor, SecureBoot, Serial, Setting, SetupPlan, Status, agent_by_default, describe, format_cpu_affinity,
     live_compatibility, parse_cpu_affinity,
 };
 use craft_behavior::{IconId, Selection, keyed};
@@ -61,6 +61,7 @@ pub(super) enum Category {
     Devices,
     Shares,
     Security,
+    Raw,
 }
 
 impl Category {
@@ -89,6 +90,7 @@ impl Category {
             Self::Devices => "Devices",
             Self::Shares => "Shared folders",
             Self::Security => "Security",
+            Self::Raw => "Raw",
         }
     }
 
@@ -267,6 +269,7 @@ pub struct Editor {
     macos_job: Option<std::sync::mpsc::Receiver<Result<crate::macos::MacosPlan, String>>>,
     /// The image in drive A: and whether the guest may write to it. Linux disk guests only.
     pub floppy: Option<(PathBuf, bool)>,
+    pub(super) saved_floppy: Option<(PathBuf, bool)>,
     iso_boot_modes: Option<(bool, bool)>,
     pub fixed_disk: bool,
     /// The machine's guest runs. Only what the engine lets a running guest change is editable; the rest shows
@@ -299,6 +302,7 @@ pub struct Editor {
     hint: String,
     expanded: bool,
     category: Category,
+    pub(super) raw: Option<Result<Box<crate::raw::Raw>, String>>,
     problem: Problem,
     links: Links,
     suggested: Definition,
@@ -387,6 +391,7 @@ pub enum Event {
     /// Show a page of its own over Settings. Settings comes back, with its unsaved edits, when the page closes.
     Open(Linked),
     Save(Option<AfterSave>),
+    SaveRaw(String),
     Cancel,
 }
 
@@ -413,6 +418,7 @@ impl Editor {
             macos: None,
             macos_job: None,
             floppy: None,
+            saved_floppy: None,
             iso_boot_modes: None,
             fixed_disk: false,
             running: false,
@@ -441,6 +447,7 @@ impl Editor {
             hint: String::new(),
             expanded: true,
             category: Category::default(),
+            raw: None,
             problem: Problem::default(),
             links: Links::default(),
             suggested: config.clone(),
@@ -846,7 +853,7 @@ impl Editor {
     }
 
     /// The page's fields. Its buttons are in [`Self::actions`], which the window keeps in view.
-    pub fn show(&mut self, ui: &mut Ui) -> Option<Event> {
+    pub fn show(&mut self, ui: &mut Ui, raw_context: Option<(&Manager, Option<&PathBuf>)>) -> Option<Event> {
         let mut event = None;
         let new = self.id.is_none();
         self.normalize_network();
@@ -855,7 +862,7 @@ impl Editor {
         if new {
             self.setup(ui, &mut event, focus);
         } else {
-            self.settings(ui, &mut event, focus);
+            self.settings(ui, &mut event, focus, raw_context);
         }
         event
     }
@@ -863,6 +870,9 @@ impl Editor {
     /// What can be done with the page: create, start or save, and cancel, with why starting is off.
     /// Drawn in a footer that does not scroll, so the buttons stay in view in a short window.
     pub fn actions(&mut self, ui: &mut Ui, status: &Status, session_open: bool) -> Option<Event> {
+        if self.category == Category::Raw {
+            return super::cancel(ui).then_some(Event::Cancel);
+        }
         let mut event = None;
         let new = self.id.is_none();
         let boot = self.boot_offer(status, session_open);
@@ -1027,7 +1037,13 @@ impl Editor {
         }
     }
 
-    fn settings(&mut self, ui: &mut Ui, event: &mut Option<Event>, focus: bool) {
+    fn settings(
+        &mut self,
+        ui: &mut Ui,
+        event: &mut Option<Event>,
+        focus: bool,
+        raw_context: Option<(&Manager, Option<&PathBuf>)>,
+    ) {
         heading(ui, "Machine settings");
         caption(ui, &self.suggested.name);
         if self.running {
@@ -1044,7 +1060,22 @@ impl Editor {
             ui.vertical(|ui| {
                 Text::new(self.category.label()).role(TypeRole::Title).show(ui);
                 ui.add_space(super::gaps(ui).inline);
-                self.category_page(ui, event);
+                if self.category == Category::Raw {
+                    if let (Some(id), Some((manager, saved_iso))) = (self.id, raw_context) {
+                        let form_clean = self.iso.as_ref() == saved_iso
+                            && self.floppy == self.saved_floppy
+                            && manager
+                                .get(id)
+                                .is_ok_and(|machine| self.checked().is_ok_and(|config| config == machine.config));
+                        match &mut self.raw {
+                            Some(Ok(raw)) => *event = raw.show_json(ui, manager, id, form_clean).map(Event::SaveRaw),
+                            Some(Err(error)) => refusal(ui, error),
+                            None => {}
+                        }
+                    }
+                } else {
+                    self.category_page(ui, event);
+                }
             });
         });
     }
@@ -1052,7 +1083,11 @@ impl Editor {
     /// The categories as one list: a single Tab stop before the fields, with arrow keys between its rows. With
     /// `focus` it takes the focus, as the first control of the page.
     fn category_list(&mut self, ui: &mut Ui, focus: bool) {
-        let rows = keyed(&Category::ALL, |category| *category).with_text(|category| category.label().into());
+        let mut categories = Category::ALL.to_vec();
+        if self.raw.is_some() {
+            categories.push(Category::Raw);
+        }
+        let rows = keyed(&categories, |category| *category).with_text(|category| category.label().into());
         let mut selection = Selection::single(self.category);
         let refused = self.problem.refused.as_ref().and_then(|refused| refused.field).map(Field::category);
         let list = List::<Category>::new("Settings category");
@@ -1109,6 +1144,7 @@ impl Editor {
                 self.link(ui, event, Linked::Shares, "Shared folders…", why);
             }
             Category::Security => self.security_page(ui, event),
+            Category::Raw => {}
         }
     }
 
@@ -2731,7 +2767,7 @@ mod tests {
         shown.open_on(Place::Sound);
         assert_eq!(shown.category, Category::Sound);
         let mut fixture = Fixture::new(move |ui| {
-            let _ = shown.show(ui);
+            let _ = shown.show(ui, None);
         });
         fixture.room(egui::vec2(960., 720.)).settle();
         let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
@@ -2754,7 +2790,7 @@ mod tests {
         let state = Rc::new(RefCell::new(editor));
         let shown = Rc::clone(&state);
         let mut fixture = Fixture::new(move |ui| {
-            let _ = shown.borrow_mut().show(ui);
+            let _ = shown.borrow_mut().show(ui, None);
         });
         fixture.room(egui::vec2(960., 720.)).settle();
         let sound_cb = fixture.by_label("Play guest sound on this computer").expect("Sound checkbox");
@@ -2801,7 +2837,7 @@ mod tests {
             let editor = Rc::new(RefCell::new(editor));
             let shown = Rc::clone(&editor);
             let mut fixture = Fixture::new(move |ui| {
-                let _ = shown.borrow_mut().show(ui);
+                let _ = shown.borrow_mut().show(ui, None);
             });
             fixture.room(egui::vec2(960., 720.)).settle();
             let tree = fixture.tree();
@@ -2954,7 +2990,7 @@ mod tests {
             editor.open_on(Place::Network);
             assert_eq!(editor.category, Category::Network);
             let mut fixture = Fixture::new(move |ui| {
-                let _ = editor.show(ui);
+                let _ = editor.show(ui, None);
             });
             fixture.room(egui::vec2(960., 720.)).settle();
             let tree = fixture.tree();
@@ -2987,7 +3023,7 @@ mod tests {
             let seen = std::rc::Rc::new(std::cell::Cell::new(Network::HostOnly));
             let recorded = std::rc::Rc::clone(&seen);
             let mut fixture = Fixture::new(move |ui| {
-                let _ = draft.show(ui);
+                let _ = draft.show(ui, None);
                 recorded.set(draft.network);
             });
             fixture.room(egui::vec2(960., 720.)).settle();
@@ -3266,7 +3302,7 @@ mod tests {
         assert_eq!(editor.definition().unwrap().vram_mib, Some(256));
         editor.open_on(Place::Display);
         let mut fixture = Fixture::new(move |ui| {
-            let _ = editor.show(ui);
+            let _ = editor.show(ui, None);
         });
         fixture.room(egui::vec2(960., 720.)).settle();
         if super::super::PERSISTENT_HOST {
@@ -3298,7 +3334,7 @@ mod tests {
 
         editor.open_on(Place::System);
         let mut fixture = Fixture::new(move |ui| {
-            let _ = editor.show(ui);
+            let _ = editor.show(ui, None);
         });
         fixture.room(egui::vec2(960., 720.)).settle();
         assert!(
@@ -3324,7 +3360,7 @@ mod tests {
         assert_eq!(editor.definition().unwrap().idle_pause_minutes, Some(45));
         editor.open_on(Place::General);
         let mut fixture = Fixture::new(move |ui| {
-            let _ = editor.show(ui);
+            let _ = editor.show(ui, None);
         });
         fixture.room(egui::vec2(960., 900.)).settle();
         if super::super::PERSISTENT_HOST || super::super::APPLE_MANAGED_HOST {
@@ -3381,7 +3417,7 @@ mod tests {
         assert_eq!(editor.iso.as_deref(), Some(iso.as_path()));
 
         let mut fixture = Fixture::new(move |ui| {
-            let _ = editor.show(ui);
+            let _ = editor.show(ui, None);
         });
         fixture.room(egui::vec2(960., 760.)).settle();
         let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
@@ -3399,7 +3435,7 @@ mod tests {
         editor.qemu_disk = true;
         editor.open_on(Place::Storage);
         let mut fixture = Fixture::new(move |ui| {
-            let _ = editor.show(ui);
+            let _ = editor.show(ui, None);
         });
         fixture.room(egui::vec2(960., 760.)).settle();
         assert!(fixture.by_label("Disk capacity (GiB)").is_some(), "QEMU disk capacity must be editable");
@@ -3488,7 +3524,7 @@ mod tests {
 
         let state = editor.clone();
         let mut fixture = Fixture::new(move |ui| {
-            let _ = state.borrow_mut().show(ui);
+            let _ = state.borrow_mut().show(ui, None);
         });
         fixture.room(egui::vec2(960., 1400.)).settle();
         let click_by_name = |fixture: &mut Fixture, name: &str| {
@@ -3534,7 +3570,7 @@ mod tests {
         let mut blank = Editor::new(None, Definition::default());
         blank.expanded = true;
         let mut blank_fixture = Fixture::new(move |ui| {
-            let _ = blank.show(ui);
+            let _ = blank.show(ui, None);
         });
         blank_fixture.room(egui::vec2(960., 1200.)).settle();
         let tree = blank_fixture.tree();

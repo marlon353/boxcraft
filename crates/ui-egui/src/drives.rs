@@ -697,14 +697,6 @@ impl Desktop {
             Response::ChooseFolder => {
                 self.dialogs.ask(FileDialog::folder().title("Choose a host folder to share"), Pick::SharedFolder)
             }
-            Response::SaveRaw(json) => match (self.manager.set_raw_config(id, &json), &mut self.page) {
-                (Ok(()), _) => {
-                    self.select(Some(id));
-                    self.message = "Configuration saved.".into();
-                }
-                (Err(error), Some(Page::Raw(raw))) => raw.error = error,
-                (Err(error), _) => self.message = error,
-            },
             Response::SaveLog => {
                 if let Some(Page::Log(Ok(text)) | Page::Serial(Ok(text))) = &self.page {
                     let (title, suffix) = match self.page {
@@ -981,7 +973,6 @@ pub(super) enum Response {
     Captures(Option<String>),
     RevealCaptures,
     SaveAuto(u8),
-    SaveRaw(String),
     /// Leave the configuration page for the place that changes a setting.
     Open(boxcraft_engine::Place),
     SaveLog,

@@ -682,6 +682,9 @@ impl Desktop {
                     && let Ok(m) = self.manager.get(id)
                 {
                     let mut editor = Editor::new(Some(id), m.config.clone());
+                    if self.preferences.get().machine_settings.show_raw {
+                        editor.raw = Some(crate::raw::Raw::for_settings(&self.manager, id).map(Box::new));
+                    }
                     editor.fixed_disk = m.disk.is_some();
                     editor.running = self.guest(id).is_some() || self.background.contains(&id);
                     editor.qemu_disk = self.manager.disk_engine(id) == Some(boxcraft_engine::DiskEngine::Qemu);
@@ -695,6 +698,7 @@ impl Desktop {
                     editor.iso = self.media.get(&id).cloned();
                     editor.floppy =
                         self.manager.floppy(id).ok().flatten().map(|floppy| (floppy.image, floppy.writable));
+                    editor.saved_floppy.clone_from(&editor.floppy);
                     editor.data_disks = m.data_disks.clone();
                     editor.data_disk_limit = m.data_disk_limit();
                     self.editor = Some(editor);

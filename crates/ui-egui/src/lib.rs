@@ -57,7 +57,6 @@ use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::notices::Notice;
 use craft_ui::runtime::access::Politeness;
 use craft_ui::runtime::frame::FrameInput;
-use craft_ui::sections::Section;
 use craft_ui::shell::{SuiteFollow, app::ShellApp};
 use craft_ui::text::{SelectableText, TextField};
 use editor::{AfterSave, Editor, Event};
@@ -1105,7 +1104,8 @@ impl Desktop {
                 self.preview = None;
             }
         } else if let Some(editor) = &mut self.editor {
-            let event = ui.push_id(editor.id, |ui| editor.show(ui)).inner.or(self.editor_action.take());
+            let raw_context = editor.id.map(|id| (&self.manager, self.media.get(&id)));
+            let event = ui.push_id(editor.id, |ui| editor.show(ui, raw_context)).inner.or(self.editor_action.take());
             match event {
                 Some(Event::Catalog) => self.catalog = Some(Default::default()),
                 Some(Event::ChooseIso) => self.choose_iso(None),
@@ -1145,6 +1145,19 @@ impl Desktop {
                         None => {}
                     },
                 },
+                Some(Event::SaveRaw(json)) => {
+                    if let Some(id) = editor.id
+                        && let Some(Ok(raw)) = &mut editor.raw
+                    {
+                        match raw.save(&mut self.manager, id, &json) {
+                            Ok(()) => {
+                                self.select(Some(id));
+                                self.message = "Configuration saved.".into();
+                            }
+                            Err(error) => raw.error = error,
+                        }
+                    }
+                }
                 Some(Event::Cancel) => self.select(self.selection),
                 None => {}
             }
