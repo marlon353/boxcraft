@@ -126,27 +126,55 @@ pub(super) fn claim(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
 
 /// Open `path`, creating it, and lock it, or refuse when another transfer holds it.
 fn locked(path: PathBuf) -> Result<tempfile::NamedTempFile> {
-    match path.symlink_metadata() {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!("{} is in the way of the download. Move it and try again.", path.display()).into());
-        }
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-        _ => {}
-    }
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     // Allow the rename and removal of an open file, as the platform's own temporary files do.
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x7);
-    let file = options.open(&path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err("This image is already downloading".into()),
-        // A filesystem without locks still gets the visible, replaced partial file.
-        Err(fs::TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {}
-        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
-    }
+    let mut tries = 0;
+    let file = loop {
+        match path.symlink_metadata() {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(format!("{} is in the way of the download. Move it and try again.", path.display()).into());
+            }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+        // Opened again for each try: a download that ended meanwhile has renamed or removed its file.
+        let file = options.open(&path)?;
+        match file.try_lock() {
+            Ok(()) => break file,
+            // `is_downloading` asks for the lock for an instant, which is no other download.
+            Err(fs::TryLockError::WouldBlock) if tries < 10 => tries += 1,
+            Err(fs::TryLockError::WouldBlock) => return Err("This image is already downloading".into()),
+            // A filesystem without locks still gets the visible, replaced partial file.
+            Err(fs::TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => break file,
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        drop(file);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     Ok(tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(path)?))
+}
+
+/// Whether the file at `path` belongs to a download that is running now: its lock, or the bytes it has so
+/// far. False for what an interrupted download left behind.
+pub fn is_downloading(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    let lock = if name.ends_with(LOCK_SUFFIX) || name.ends_with(PARTIAL_SUFFIX) {
+        path.to_path_buf()
+    } else if let Some((image, size)) = name.strip_suffix(".part").and_then(|rest| rest.rsplit_once('.'))
+        && size.parse::<u64>().is_ok()
+    {
+        path.with_file_name(format!("{image}{LOCK_SUFFIX}"))
+    } else {
+        return false;
+    };
+    // Opening anything but a regular file could wait, or follow a link.
+    lock.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && File::open(lock).is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// The system Downloads folder, or the library's media directory on hosts with no such folder.
@@ -246,6 +274,43 @@ fn fetch(image: &Image, dir: &Path, progress: &mut Progress<'_>) -> Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_the_media_does_not_refuse_a_download_that_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        // What an interrupted download left: the lock file, held by nobody.
+        let left = dir.path().join(format!("a.iso{LOCK_SUFFIX}"));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    is_downloading(&left);
+                }
+            });
+            let refused = (0..300).find_map(|_| {
+                File::create(&left).unwrap();
+                claim(dir.path(), "a.iso").err()
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(refused.is_none(), "{refused:?}");
+        });
+    }
+
+    #[test]
+    fn waiting_for_a_download_that_finishes_leaves_its_image_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = partial(dir.path(), "a.iso").unwrap();
+        first.as_file().try_clone().unwrap().write_all(b"finished").unwrap();
+        let image = dir.path().join("a.iso");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(first.persist(&image).unwrap());
+            });
+            let _ = partial(dir.path(), "a.iso");
+        });
+        assert_eq!(fs::read(&image).unwrap(), b"finished");
+    }
 
     /// The packaging scripts fetch and check the same disc this catalog pins.
     #[test]

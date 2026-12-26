@@ -618,6 +618,23 @@ fn a_write_session_edits_and_removes_what_it_made_and_the_engine_refuses_the_res
     assert_eq!(count(&mut server), 0);
 }
 
+// Windows on Arm has no network until it gets the driver disc, which the CLI's `guest-tools` explains.
+#[cfg(not(windows))]
+#[test]
+fn guest_tools_name_the_driver_disc_a_windows_guest_on_arm_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(INFO, library(&dir, true, false));
+    let mut tools = |guest: &str, architecture: &str| {
+        let machine = json!({"name":guest, "guest":guest, "architecture":architecture, "firmware":"uefi"});
+        let id = data(&call(&mut server, "create_machine", machine))["id"].clone();
+        data(&call(&mut server, "guest_tools", json!({"id":id})))
+    };
+    let arm = tools("Windows 11", "aarch64");
+    assert!(arm["network_driver"]["host_commands"].as_str().unwrap().contains("boxcraft-cli download"), "{arm}");
+    let pc = tools("Debian", "x86_64");
+    assert!(pc.as_object().unwrap().contains_key("network_driver") && pc["network_driver"].is_null(), "{pc}");
+}
+
 #[test]
 fn a_read_only_session_reads_the_log_and_settings_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
