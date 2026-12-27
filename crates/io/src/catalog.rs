@@ -17,15 +17,11 @@ pub use direct_iso::{download_iso, iso_filename};
 mod rate;
 mod refusal;
 mod resume;
+mod rolling;
 pub use rate::TransferRate;
+pub use rolling::{ROLLING_INSTALLERS, RollingImage, RollingSource};
 mod restore;
 pub use restore::{download_restore, restore_filename, restore_size};
-
-/// Publisher URLs for rolling images without an immutable checksum pin.
-pub const ROLLING_INSTALLERS: &[(&str, Architecture, &str)] = &[
-    ("GNOME OS Nightly", Architecture::X86_64, "https://os.gnome.org/download/latest/gnome_os_x86_64.iso"),
-    ("GNOME OS Nightly", Architecture::Aarch64, "https://os.gnome.org/download/latest/gnome_os_aarch64.iso"),
-];
 
 #[derive(Serialize, Debug)]
 pub struct Image {
@@ -124,33 +120,61 @@ pub(crate) fn partial(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile>
 }
 
 /// Hold `dir/NAME.boxcraft-lock` while the download of `name` runs. It is removed when dropped.
-fn claim(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
+pub(super) fn claim(dir: &Path, name: &str) -> Result<tempfile::NamedTempFile> {
     locked(dir.join(format!("{name}{LOCK_SUFFIX}")))
 }
 
 /// Open `path`, creating it, and lock it, or refuse when another transfer holds it.
 fn locked(path: PathBuf) -> Result<tempfile::NamedTempFile> {
-    match path.symlink_metadata() {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!("{} is in the way of the download. Move it and try again.", path.display()).into());
-        }
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-        _ => {}
-    }
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     // Allow the rename and removal of an open file, as the platform's own temporary files do.
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x7);
-    let file = options.open(&path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Err("This image is already downloading".into()),
-        // A filesystem without locks still gets the visible, replaced partial file.
-        Err(fs::TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {}
-        Err(fs::TryLockError::Error(err)) => return Err(err.into()),
-    }
+    let mut tries = 0;
+    let file = loop {
+        match path.symlink_metadata() {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(format!("{} is in the way of the download. Move it and try again.", path.display()).into());
+            }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+        // Opened again for each try: a download that ended meanwhile has renamed or removed its file.
+        let file = options.open(&path)?;
+        match file.try_lock() {
+            Ok(()) => break file,
+            // `is_downloading` asks for the lock for an instant, which is no other download.
+            Err(fs::TryLockError::WouldBlock) if tries < 10 => tries += 1,
+            Err(fs::TryLockError::WouldBlock) => return Err("This image is already downloading".into()),
+            // A filesystem without locks still gets the visible, replaced partial file.
+            Err(fs::TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => break file,
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        drop(file);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     Ok(tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(path)?))
+}
+
+/// Whether the file at `path` belongs to a download that is running now: its lock, or the bytes it has so
+/// far. False for what an interrupted download left behind.
+pub fn is_downloading(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    let lock = if name.ends_with(LOCK_SUFFIX) || name.ends_with(PARTIAL_SUFFIX) {
+        path.to_path_buf()
+    } else if let Some((image, size)) = name.strip_suffix(".part").and_then(|rest| rest.rsplit_once('.'))
+        && size.parse::<u64>().is_ok()
+    {
+        path.with_file_name(format!("{image}{LOCK_SUFFIX}"))
+    } else {
+        return false;
+    };
+    // Opening anything but a regular file could wait, or follow a link.
+    lock.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && File::open(lock).is_ok_and(|file| matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// The system Downloads folder, or the library's media directory on hosts with no such folder.
@@ -178,6 +202,10 @@ pub fn verify_cached(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Resul
 }
 
 fn verify_file(image: &Image, path: &Path, progress: &mut Progress<'_>) -> Result<bool> {
+    verify_path(path, image.iso_size, image.iso_sha256, progress)
+}
+
+pub(super) fn verify_path(path: &Path, size: u64, sha256: &str, progress: &mut Progress<'_>) -> Result<bool> {
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err("Destination must be a regular file".into()),
@@ -189,30 +217,29 @@ fn verify_file(image: &Image, path: &Path, progress: &mut Progress<'_>) -> Resul
     if !metadata.is_file() {
         return Err("Destination must be a regular file".into());
     }
-    if metadata.len() != image.iso_size {
+    if metadata.len() != size {
         return Err(MISMATCH.into());
     }
-    transfer(
-        file.take(image.iso_size.saturating_add(1)),
-        io::sink(),
-        image.iso_size,
-        image.iso_sha256,
-        "Checking existing image",
-        progress,
-    )?;
+    transfer(file.take(size.saturating_add(1)), io::sink(), size, sha256, "Checking existing image", progress)?;
     Ok(true)
 }
 
-/// Download the catalog image `id` into `dir`, or keep the copy already there when it matches its pin. An
-/// interrupted download resumes where it stopped, in this run or the next.
+/// Download the catalog image `id` into `dir`, or keep the copy already there when it matches its checksum.
+/// Pinned images verify against BoxCraft's bundled digest; rolling entries resolve their current publisher
+/// build on demand. An interrupted resumable download continues where it stopped, in this run or the next.
 pub fn download(id: &str, dir: &Path, progress: &mut Progress<'_>) -> Result<PathBuf> {
-    let image = image_for(id)?;
-    let path = dir.join(image.filename);
-    fs::create_dir_all(dir)?;
-    if verify_file(image, &path, progress)? {
-        return Ok(path);
+    if let Ok(image) = image_for(id) {
+        let path = dir.join(image.filename);
+        fs::create_dir_all(dir)?;
+        if verify_file(image, &path, progress)? {
+            return Ok(path);
+        }
+        return fetch(image, dir, progress);
     }
-    fetch(image, dir, progress)
+    if let Some(rolling) = rolling::image_for(id) {
+        return rolling::download(rolling, dir, progress);
+    }
+    Err("Unknown catalog ID".into())
 }
 
 /// Fetch `image` into `dir` through craft-update's resumable downloader, then extract its ISO if it is zipped.
@@ -247,6 +274,43 @@ fn fetch(image: &Image, dir: &Path, progress: &mut Progress<'_>) -> Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_the_media_does_not_refuse_a_download_that_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        // What an interrupted download left: the lock file, held by nobody.
+        let left = dir.path().join(format!("a.iso{LOCK_SUFFIX}"));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    is_downloading(&left);
+                }
+            });
+            let refused = (0..300).find_map(|_| {
+                File::create(&left).unwrap();
+                claim(dir.path(), "a.iso").err()
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(refused.is_none(), "{refused:?}");
+        });
+    }
+
+    #[test]
+    fn waiting_for_a_download_that_finishes_leaves_its_image_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = partial(dir.path(), "a.iso").unwrap();
+        first.as_file().try_clone().unwrap().write_all(b"finished").unwrap();
+        let image = dir.path().join("a.iso");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(first.persist(&image).unwrap());
+            });
+            let _ = partial(dir.path(), "a.iso");
+        });
+        assert_eq!(fs::read(&image).unwrap(), b"finished");
+    }
 
     /// The packaging scripts fetch and check the same disc this catalog pins.
     #[test]
@@ -496,6 +560,9 @@ mod tests {
             std::fs::write(&path, b"existing").unwrap();
             assert!(download(i.id, dir.path(), &mut |_, _, _| true).is_err());
             assert_eq!(std::fs::read(path).unwrap(), b"existing");
+        }
+        for rolling in ROLLING_INSTALLERS {
+            assert!(ids.insert(rolling.id) && rolling.url.starts_with("https://"), "{}", rolling.id);
         }
         assert!(download("https://example.org", dir.path(), &mut |_, _, _| true).is_err());
     }

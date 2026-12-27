@@ -1,5 +1,6 @@
 //! Apple Virtualization frames and input through the Swift helper, drawn by BoxCraft's own console.
 use super::{Control, Frame, Notice};
+use crate::console::FrameSlot;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::{Mutex, mpsc};
 
@@ -35,7 +36,7 @@ pub(crate) fn spawn_with(
     }
     let (tx, rx) = mpsc::sync_channel::<Control>(256);
     let (notices, events) = mpsc::channel();
-    let frame = Arc::new(Mutex::new(None));
+    let frame = Arc::new(Mutex::new(FrameSlot::default()));
     let slot = Arc::clone(&frame);
     let refused = notices.clone();
     std::thread::spawn(move || read(input, &slot, &notices));
@@ -75,12 +76,12 @@ fn ask(dir: &std::path::Path, lines: &str) -> Result<(Option<Frame>, Option<Noti
         .map_err(|_| "This guest has no control channel. It runs in the BoxCraft desktop's console: use it there.")?;
     stream.write_all(lines.as_bytes()).map_err(|e| e.to_string())?;
     stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
-    let slot = Mutex::new(None);
+    let slot = Mutex::new(FrameSlot::default());
     let (notices, events) = mpsc::channel();
     read(&stream, &slot, &notices);
     match events.try_recv().ok() {
         Some(Notice::Error(reason)) => Err(reason),
-        notice => Ok((slot.into_inner().map_err(|e| e.to_string())?, notice)),
+        notice => Ok((slot.into_inner().map_err(|e| e.to_string())?.take_full(), notice)),
     }
 }
 
@@ -228,7 +229,7 @@ fn line(control: Control) -> Option<String> {
     })
 }
 
-fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<Notice>) {
+fn read(input: impl Read, slot: &Mutex<FrameSlot>, notices: &mpsc::Sender<Notice>) {
     let mut input = BufReader::with_capacity(1 << 20, input);
     let mut line = String::new();
     loop {
@@ -254,7 +255,7 @@ fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<No
                     *pixel = [pixel[2], pixel[1], pixel[0], 255];
                 }
                 if let Ok(mut slot) = slot.lock() {
-                    *slot = Some(Frame { width, height, pixels });
+                    slot.publish_full(Frame { width, height, pixels });
                 }
             }
             Some("N") => {
@@ -278,13 +279,13 @@ fn read(input: impl Read, slot: &Mutex<Option<Frame>>, notices: &mpsc::Sender<No
 
 #[test]
 fn reads_frames_and_notices_and_stops_at_a_bad_header() {
-    let slot = Mutex::new(None);
+    let slot = Mutex::new(FrameSlot::default());
     let (notices, events) = mpsc::channel();
     let mut stream = b"N running\nF 2 1 8\n".to_vec();
     stream.extend([1, 2, 3, 0, 4, 5, 6, 0]);
     stream.extend(b"N paused\nE No  display\nM Needs macOS 14\nF 9000 1 36000\nN running\n");
     read(&stream[..], &slot, &notices);
-    let frame = slot.lock().unwrap().take().unwrap();
+    let frame = slot.lock().unwrap().take_full().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
     assert_eq!(frame.pixels, [3, 2, 1, 255, 6, 5, 4, 255]);
     assert!(matches!(events.try_recv(), Ok(Notice::Running { .. })));
@@ -293,7 +294,7 @@ fn reads_frames_and_notices_and_stops_at_a_bad_header() {
     assert!(matches!(events.try_recv(), Ok(Notice::Message { text, .. }) if text == "Needs macOS 14"));
     assert!(events.try_recv().is_err());
     read(&b"F 2 2 8\n12345678"[..], &slot, &notices);
-    assert!(slot.lock().unwrap().is_none());
+    assert!(slot.lock().unwrap().take_full().is_none());
 }
 
 #[test]
@@ -340,7 +341,7 @@ fn controls_become_helper_lines() {
 /// Opt-in: boots BOXCRAFT_TEST_ISO, an Arm64 EFI Linux image with a text login, without a window.
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore]
+#[ignore = "requires macOS Apple Silicon Virtualization.framework and an Arm64 EFI Linux ISO in BOXCRAFT_TEST_ISO"]
 fn apple_console_roundtrip() {
     use std::time::{Duration, Instant};
     let iso = std::env::var_os("BOXCRAFT_TEST_ISO").expect("set BOXCRAFT_TEST_ISO");
@@ -404,7 +405,7 @@ fn apple_console_roundtrip() {
 /// `BOXCRAFT_TEST_CLIPBOARD=1` allows the clipboard, and only then may the guest have an agent port.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-#[ignore]
+#[ignore = "requires macOS Apple Silicon Virtualization.framework and an Arm64 EFI Linux ISO in BOXCRAFT_TEST_ISO"]
 fn apple_shared_folder_roundtrip() {
     use boxcraft_model::Share;
     use std::os::unix::fs::OpenOptionsExt;

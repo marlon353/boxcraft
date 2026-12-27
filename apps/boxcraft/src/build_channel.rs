@@ -39,9 +39,31 @@ pub fn windows_icon_path(nightly: bool) -> &'static str {
     if nightly { "../../assets/app-icon/boxcraft-nightly.ico" } else { "../../assets/app-icon/boxcraft.ico" }
 }
 
+/// Match the label accepted by packaging/env.sh, without allowing extra build directives.
+#[allow(dead_code)]
+pub fn display_version(version: &str, label: &str) -> Option<String> {
+    if label.is_empty() {
+        return Some(version.to_owned());
+    }
+    if label.starts_with('.') || label.ends_with('.') || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    {
+        return None;
+    }
+    Some(format!("{version} ({label})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_build_labels_mark_the_version_without_changing_unlabelled_builds() {
+        assert_eq!(display_version("0.1.0", "local.try").as_deref(), Some("0.1.0 (local.try)"));
+        assert_eq!(display_version("0.1.0", "").as_deref(), Some("0.1.0"));
+        for invalid in [".bad", "bad.", "bad label", "bad\ntext", "bad-label"] {
+            assert!(display_version("0.1.0", invalid).is_none(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn windows_resource_uses_the_flavor_specific_icon_without_changing_stable() {

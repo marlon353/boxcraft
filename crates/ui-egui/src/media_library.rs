@@ -586,7 +586,7 @@ impl Page {
         }
         ui.add_space(gaps(ui).inline);
         let (mut go, mut cancel) = (false, false);
-        let focus = std::mem::take(&mut self.focus_question);
+        let focus = !ui.is_sizing_pass() && std::mem::take(&mut self.focus_question);
         ui.horizontal_wrapped(|ui| {
             go = action(ui, button, "trash", Variant::DANGER);
             let stay = Button::new("Cancel").icon(IconId::new("x_circle")).variant(Variant::SECONDARY).show(ui);
@@ -661,7 +661,7 @@ impl Page {
             path_line(ui, &item.path);
         }
         ui.add_space(gaps(ui).inline);
-        let focus = std::mem::take(&mut self.focus_question);
+        let focus = !ui.is_sizing_pass() && std::mem::take(&mut self.focus_question);
         let field = TextField::new("Machine name", Bind::bound(&mut self.restore_name)).placeholder("Machine name");
         // The keyboard lands in the name, which is what this question asks for. Enter restores.
         let field = if focus { field.submits().request_focus(FocusRequest::Take) } else { field.submits() };

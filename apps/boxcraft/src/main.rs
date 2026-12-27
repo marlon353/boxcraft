@@ -84,6 +84,7 @@ fn start_maximized(spec: &AppSpec) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    boxcraft_engine::init_sandbox_trampoline();
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Plain `--version` / `-V` are answered before profile preparation, updates, or any window.
     if build_flavor::version_query(&argv) {
@@ -222,7 +223,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spec = AppSpec::new(app_id, app_title, Defaults::new([1000., 700.], [790., 520.])).icon(APP_ICON);
     start_maximized(&spec);
     run(spec, move |ctx| {
-        let mut desktop = Desktop::with_preferences(ctx, manager, args.iso, preferences, note);
+        let mut desktop = Desktop::with_preferences(ctx, manager, args.iso, preferences, note)
+            .with_display_version(build_flavor::DISPLAY_VERSION);
         if let Some(path) = args.inspect {
             desktop.preview_appliance(path);
         }

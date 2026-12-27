@@ -3,9 +3,14 @@
 use super::{MachineId, Manager};
 #[cfg(any(target_os = "linux", test))]
 use boxcraft_io::storage::tree;
-pub use boxcraft_io::storage::tree::{CurrentState, Row as SnapshotRow, SnapshotNode, SnapshotTree};
+pub use boxcraft_io::storage::tree::{CurrentState, Row as SnapshotRow, SnapshotNode, SnapshotPreview, SnapshotTree};
 
 impl Manager {
+    /// Read the optional local screenshot for a row returned by this machine's snapshot tree.
+    pub fn snapshot_preview(&self, id: MachineId, node: &SnapshotNode) -> Option<SnapshotPreview> {
+        node.preview(&self.disk_dir(id).ok()?)
+    }
+
     /// A running Linux guest answers over QMP. Otherwise the disk must be free.
     pub fn snapshot_tree(&self, id: MachineId) -> Result<SnapshotTree, String> {
         self.without_tpm(id, "Snapshots")?;
@@ -46,6 +51,32 @@ pub fn snapshot_listing(tree: &SnapshotTree) -> serde_json::Value {
     listing
 }
 
+/// Size the primary guest display without retaining a full-size frame on disk.
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+pub(crate) fn thumbnail(frame: super::Frame) -> Option<SnapshotPreview> {
+    let (source_width, source_height) = (frame.width, frame.height);
+    if source_width == 0
+        || source_height == 0
+        || source_width.checked_mul(source_height)?.checked_mul(4)? != frame.pixels.len()
+    {
+        return None;
+    }
+    let factor = (SnapshotPreview::MAX_WIDTH as f64 / source_width as f64)
+        .min(SnapshotPreview::MAX_HEIGHT as f64 / source_height as f64)
+        .min(1.);
+    let width = ((source_width as f64 * factor).round() as usize).max(1);
+    let height = ((source_height as f64 * factor).round() as usize).max(1);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let row = y * source_height / height * source_width;
+        for x in 0..width {
+            let pixel = (row + x * source_width / width) * 4;
+            rgba.extend_from_slice(&frame.pixels[pixel..pixel + 4]);
+        }
+    }
+    Some(SnapshotPreview { width: width as u32, height: height as u32, rgba })
+}
+
 /// Run one snapshot job of a running guest with the tree's record written around it. `names` are the
 /// snapshots on its disk before the job.
 #[cfg(any(target_os = "linux", test))]
@@ -54,6 +85,7 @@ pub(crate) fn recorded(
     mut names: Vec<String>,
     name: &str,
     action: super::SnapshotAction,
+    picture: Option<&SnapshotPreview>,
     job: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     use super::SnapshotAction::{Create, Delete, Restore};
@@ -63,7 +95,7 @@ pub(crate) fn recorded(
         Restore => tree::Change { restore: Some(name), ..Default::default() },
         Delete => tree::Change { delete: &gone, ..Default::default() },
     };
-    let plan = tree::before(dir, &names, &change);
+    let plan = tree::before_with_preview(dir, &names, &change, picture);
     match job() {
         Ok(()) => {
             match action {
@@ -90,11 +122,21 @@ mod tests {
     use crate::SnapshotAction::{Create, Delete, Restore};
 
     #[test]
+    fn live_thumbnail_keeps_aspect_ratio_and_refuses_invalid_frames() {
+        let frame = crate::Frame { width: 640, height: 480, pixels: vec![255; 640 * 480 * 4] };
+        let picture = super::thumbnail(frame).unwrap();
+        assert_eq!((picture.width, picture.height), (267, 200));
+        assert_eq!(picture.rgba.len(), 267 * 200 * 4);
+        assert_eq!(super::thumbnail(crate::Frame::default()), None);
+        assert_eq!(super::thumbnail(crate::Frame { width: 1, height: 1, pixels: vec![0] }), None);
+    }
+
+    #[test]
     fn the_printed_listing_keeps_the_flat_names_beside_the_tree() {
         let dir = tempfile::tempdir().unwrap();
         let auto = "Auto 2026-12-20 08.31.55";
-        recorded(dir.path(), Vec::new(), "Base", Create, || Ok(())).unwrap();
-        recorded(dir.path(), vec!["Base".into()], auto, Create, || Ok(())).unwrap();
+        recorded(dir.path(), Vec::new(), "Base", Create, None, || Ok(())).unwrap();
+        recorded(dir.path(), vec!["Base".into()], auto, Create, None, || Ok(())).unwrap();
         let disk = ["Base", auto].map(|name| tree::OnDisk { name: name.into(), taken: None, memory: false });
         let listing = super::snapshot_listing(&tree::list(dir.path(), &disk));
         assert_eq!(listing["snapshots"], serde_json::json!(["Base", auto]));
@@ -114,18 +156,18 @@ mod tests {
             tree::list(dir.path(), &on_disk)
         };
         for name in ["A", "B"] {
-            recorded(dir.path(), disk.clone(), name, Create, || Ok(())).unwrap();
+            recorded(dir.path(), disk.clone(), name, Create, None, || Ok(())).unwrap();
             disk.push(name.into());
         }
-        recorded(dir.path(), disk.clone(), "A", Restore, || Ok(())).unwrap();
+        recorded(dir.path(), disk.clone(), "A", Restore, None, || Ok(())).unwrap();
         assert_eq!(list(&disk).current.parent.as_deref(), Some("A"));
         // A save QEMU refused changes nothing.
-        recorded(dir.path(), disk.clone(), "C", Create, || Err("refused".into())).unwrap_err();
+        recorded(dir.path(), disk.clone(), "C", Create, None, || Err("refused".into())).unwrap_err();
         assert_eq!(list(&disk).current.parent.as_deref(), Some("A"));
-        recorded(dir.path(), disk.clone(), "B", Restore, || Err("load failed".into())).unwrap_err();
+        recorded(dir.path(), disk.clone(), "B", Restore, None, || Err("load failed".into())).unwrap_err();
         let doubt = list(&disk);
         assert!(!doubt.current.parent_known && doubt.note.is_some());
-        recorded(dir.path(), disk.clone(), "A", Delete, || Ok(())).unwrap();
+        recorded(dir.path(), disk.clone(), "A", Delete, None, || Ok(())).unwrap();
         disk.remove(0);
         let tree = list(&disk);
         assert_eq!((tree.nodes.len(), tree.nodes[0].parent.as_deref(), tree.nodes[0].parent_known), (1, None, true));

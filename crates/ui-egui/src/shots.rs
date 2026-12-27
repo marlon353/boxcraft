@@ -530,7 +530,17 @@ fn a_running_machines_settings_keep_only_notes_and_list_labels_editable() {
     let mut page = |running| {
         let mut editor = crate::editor::Editor::new(Some(id), config.clone());
         editor.running = running;
-        app.borrow_mut().0.as_mut().expect("desktop").editor = Some(editor);
+        {
+            let mut app = app.borrow_mut();
+            let desktop = app.0.as_mut().expect("desktop");
+            if running {
+                desktop.background.insert(id);
+                desktop.next_probe = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+            } else {
+                desktop.background.remove(&id);
+            }
+            desktop.editor = Some(editor);
+        }
         fixture.settle();
         let tree = fixture.tree();
         let off = |label: &str| {

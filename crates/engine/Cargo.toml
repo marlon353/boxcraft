@@ -16,6 +16,7 @@ boxcraft-host.workspace = true
 boxcraft-io.workspace = true
 boxcraft-model.workspace = true
 craft-settings.workspace = true
+craft-vt100.workspace = true
 craft-zip.workspace = true
 thiserror.workspace = true
 serde.workspace = true

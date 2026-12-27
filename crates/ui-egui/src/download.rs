@@ -279,7 +279,7 @@ impl Catalog {
         }
         heading(ui, "Download an operating system");
         caption(ui, "Find an installer for your virtual machine.");
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         if let Some(job) = &mut self.job {
             let (phase, n, total) = *job.progress.lock().unwrap();
             let pinned = job.pinned;
@@ -287,7 +287,9 @@ impl Catalog {
             // Sampled every frame, also while nothing arrives, so a stall slows the rate down.
             job.rate.sample(phase, job.started.elapsed().as_secs_f64(), n);
             Text::new(job.name.clone()).role(TypeRole::Title).show(ui);
-            let mut detail = if total == 0 {
+            let mut detail = if total == 0 && n == 0 {
+                phase.to_owned()
+            } else if total == 0 {
                 format!("{phase}   ·   {:.0} MiB", n as f64 / 1048576.)
             } else {
                 format!(
@@ -356,16 +358,14 @@ impl Catalog {
                 if previous != self.filters {
                     self.osinfo_page = 0;
                 }
-                ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-                    let search = Env::of(ui).words::<DownloadWords>().search.clone();
-                    let search = TextField::search(search.clone(), Bind::bound(&mut self.query))
-                        .placeholder(search)
-                        .sizing(Sizing::Fill)
-                        .show(ui);
-                    if search.response.changed() {
-                        self.osinfo_page = 0;
-                    }
-                });
+                let search = Env::of(ui).words::<DownloadWords>().search.clone();
+                let search = TextField::search(search.clone(), Bind::bound(&mut self.query))
+                    .placeholder(search)
+                    .sizing(Sizing::FillWidth)
+                    .show(ui);
+                if search.response.changed() {
+                    self.osinfo_page = 0;
+                }
                 false
             })
             .inner
@@ -417,11 +417,10 @@ impl Catalog {
                 rows.extend(
                     catalog::ROLLING_INSTALLERS
                         .iter()
-                        .filter(|(name, arch, _)| {
-                            self.filters.includes_arch(*arch) && name.to_lowercase().contains(&query)
+                        .filter(|image| {
+                            self.filters.includes_arch(image.arch) && image.name.to_lowercase().contains(&query)
                         })
-                        .copied()
-                        .map(|(name, arch, url)| Installer::Rolling { name, arch, url }),
+                        .map(Installer::Rolling),
                 );
                 rows.extend(
                     WINDOWS_INSTALLERS
@@ -437,7 +436,7 @@ impl Catalog {
                 continue;
             }
             found = true;
-            ui.add_space(8.);
+            ui.add_space(gaps(ui).stack);
             heading(ui, section);
             let mut picked = None;
             installer_rows(ui, &rows, columns, |ui, installer| match *installer {
@@ -464,11 +463,12 @@ impl Catalog {
                         picked = Some(Transfer::Pinned { image, cached: cached.cloned() });
                     }
                 }
-                Installer::Rolling { name, arch, url } => {
-                    let details = format!("{}   ·   Rolling nightly", arch.label());
-                    let item = format!("{name} ({})", arch.label());
-                    if installer_row(ui, name, name, &details, |ui| iso_action(ui, &item, false, false)) {
-                        picked = Some(Transfer::Direct { name: name.to_owned(), url: url.to_owned() });
+                Installer::Rolling(image) => {
+                    let domain = image.url.split('/').nth(2).unwrap_or_default();
+                    let details = format!("{}   ·   Rolling nightly   ·   {domain}", image.arch.label());
+                    let item = format!("{} ({})", image.name, image.arch.label());
+                    if installer_row(ui, image.name, image.name, &details, |ui| iso_action(ui, &item, false, false)) {
+                        picked = Some(Transfer::Rolling(image));
                     }
                 }
                 Installer::Windows { name, url } => {
@@ -504,7 +504,7 @@ impl Catalog {
             let pages = matching.len().div_ceil(PAGE);
             self.osinfo_page = self.osinfo_page.min(pages.saturating_sub(1));
             if !matching.is_empty() {
-                ui.add_space(8.);
+                ui.add_space(gaps(ui).stack);
                 heading(ui, "More downloads");
 
                 if pages > 1 {
@@ -548,6 +548,7 @@ impl Catalog {
             Transfer::Pinned { image, cached } => {
                 (image.name.to_owned(), true, if cached.is_some() { image.iso_size } else { image.download_size })
             }
+            Transfer::Rolling(image) => (image.name.to_owned(), false, 0),
             Transfer::Direct { name, .. } => (name.clone(), false, 0),
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -572,6 +573,7 @@ impl Catalog {
                 Transfer::Pinned { image, cached: Some(dir) } => catalog::verify_cached(image.id, &dir, &mut notify)
                     .and_then(|path| path.ok_or_else(|| "The local ISO was moved or removed.".into())),
                 Transfer::Pinned { image, cached: None } => catalog::download(image.id, &destination, &mut notify),
+                Transfer::Rolling(image) => catalog::download(image.id, &destination, &mut notify),
                 Transfer::Direct { url, .. } => catalog::download_iso(&url, &destination, &mut notify),
             }
             .map_err(|e| e.to_string());
@@ -583,12 +585,13 @@ impl Catalog {
 
 enum Installer {
     Pinned(&'static Image),
-    Rolling { name: &'static str, arch: boxcraft_engine::Architecture, url: &'static str },
+    Rolling(&'static catalog::RollingImage),
     Windows { name: &'static str, url: &'static str },
 }
 
 enum Transfer {
     Pinned { image: &'static Image, cached: Option<PathBuf> },
+    Rolling(&'static catalog::RollingImage),
     Direct { name: String, url: String },
 }
 
@@ -632,17 +635,19 @@ fn installer_rows<T>(ui: &mut Ui, entries: &[T], columns: usize, mut row: impl F
             row(ui, entry);
         }
     } else {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 24.;
-            for pair in entries.chunks(2) {
-                ui.columns(2, |cells| {
-                    for (cell, entry) in cells.iter_mut().zip(pair) {
-                        cell.spacing_mut().item_spacing.x = 8.;
-                        row(cell, entry);
-                    }
-                });
-            }
-        });
+        const TWO_COLUMNS: &[craft_behavior::ColumnWidth] =
+            &[craft_behavior::ColumnWidth::fill(1.0), craft_behavior::ColumnWidth::fill(1.0)];
+        craft_ui::layout_components::Grid::new(TWO_COLUMNS)
+            .fit(craft_ui::layout::GridFit::Fixed)
+            .gap(craft_ui::contract::Gap::CardColumn)
+            .show(ui, |ui, _| {
+                for entry in entries {
+                    craft_ui::layout_components::Stack::new()
+                        .fill_width()
+                        .gap(craft_ui::contract::Gap::Row)
+                        .show(ui, |ui, _| row(ui, entry));
+                }
+            });
     }
 }
 
@@ -665,8 +670,9 @@ fn image_section(id: &str) -> &'static str {
     match id {
         "ubuntu-2610" | "ubuntu-2610-arm" | "ubuntu-2604" | "ubuntu-2604-arm" | "fedora-45" | "fedora-45-arm"
         | "debian" | "debian-arm" | "freebsd" | "freebsd-arm" | "freebsd-151" | "freebsd-151-arm" | "silverblue-45"
-        | "silverblue-45-arm" | "tumbleweed" | "tumbleweed-arm" | "kde-nightly" | "freedos" | "alpine"
-        | "alpine-arm" | "alpine-32" => "Popular installers",
+        | "silverblue-45-arm" | "tumbleweed" | "tumbleweed-arm" | "freedos" | "alpine" | "alpine-arm" | "alpine-32" => {
+            "Popular installers"
+        }
         "ubuntu"
         | "ubuntu-arm"
         | "ubuntu-server"
@@ -767,6 +773,10 @@ mod layout_tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), names.len(), "row buttons share a name: {names:?}");
+        assert!(
+            names.iter().any(|name| name == "Download KDE Linux Nightly (x86-64)"),
+            "missing rolling KDE Linux Nightly button: {names:?}"
+        );
         let image = IMAGES.iter().find(|image| image_section(image.id) == "Popular installers").expect("an image");
         assert!(
             names.iter().any(|name| name.starts_with("Download") && name.contains(image.name)),

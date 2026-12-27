@@ -1,12 +1,13 @@
 //! A descriptor-first single-disk OVF appliance in a POSIX ustar archive.
-use super::{BOXCRAFT_NS, RASD_NS, TPM_LEFT_OUT, VMW_NS};
+use super::{BOXCRAFT_NS, map_ovf_error};
 use crate::Error;
 use boxcraft_model::{Architecture, Definition, Disk, Firmware};
-use std::io::{self, Read, Write};
+use craft_ovf::{ExportExtension, ExportSpec};
+use craft_tar::{MAX_USTAR_FILE_SIZE as MAX_USTAR_MEMBER, UstarWriteError, UstarWriter};
+use std::io::{Read, Write};
 
-pub(crate) const DESCRIPTOR_NAME: &str = "appliance.ovf";
-pub(crate) const DISK_NAME: &str = "disk.vmdk";
-const MAX_USTAR_MEMBER: u64 = 0o77_777_777_777;
+pub(crate) const DESCRIPTOR_NAME: &str = craft_ovf::DEFAULT_DESCRIPTOR_NAME;
+pub(crate) const DISK_NAME: &str = craft_ovf::DEFAULT_DISK_NAME;
 
 /// `disk` gives the architecture and firmware the disk was installed with. `tpm_left_out` records
 /// that the source machine had a TPM whose state is not in the appliance.
@@ -17,146 +18,43 @@ pub(crate) fn descriptor(
     length: u64,
     tpm_left_out: bool,
 ) -> Result<String, Error> {
-    // OVF has no architecture field. VirtualBox's guest-type hint tells a 32-bit from a 64-bit x86
-    // guest; no hint is written for Arm64, and BoxCraft's own section names all three.
-    let (arch, hint, controller) = match disk.architecture {
-        Architecture::X86 => ("x86", Some("Other"), IDE),
-        Architecture::X86_64 => ("x86_64", Some("Other_64"), IDE),
-        Architecture::Aarch64 => ("aarch64", None, SATA),
+    let arch = match disk.architecture {
+        Architecture::X86 => craft_ovf::Architecture::X86,
+        Architecture::X86_64 => craft_ovf::Architecture::X86_64,
+        Architecture::Aarch64 => craft_ovf::Architecture::Aarch64,
         Architecture::Native => return Err(Error::Appliance("An appliance needs a disk with a known architecture")),
     };
-    let (firmware, uefi) = match disk.firmware {
-        Firmware::Bios => ("bios", false),
-        Firmware::Uefi => ("uefi", true),
+    let firmware = match disk.firmware {
+        Firmware::Bios => craft_ovf::Firmware::Bios,
+        Firmware::Uefi => craft_ovf::Firmware::Uefi,
         Firmware::Auto => return Err(Error::Appliance("An appliance needs a disk with BIOS or UEFI firmware")),
     };
-    if !config.name.chars().chain(config.guest.chars()).all(craft_xml::is_xml_char) {
-        return Err(Error::Appliance("The machine or guest name contains a character XML cannot represent"));
-    }
-    let name = craft_xml::esc(&config.name);
-    let guest = craft_xml::esc(&config.guest);
-    let cpus = config.cpus;
-    let memory = config.memory_mib;
-    let label = Architecture::label(disk.architecture);
-    let boot = disk.firmware.label();
-    let hint =
-        hint.map_or(String::new(), |kind| format!("\n      <vbox:OSType ovf:required=\"false\">{kind}</vbox:OSType>"));
-    let efi =
-        if uefi { "\n      <vmw:Config ovf:required=\"false\" vmw:key=\"firmware\" vmw:value=\"efi\"/>" } else { "" };
-    // The variables file stays with the source machine: it belongs to one firmware build.
-    let variables = if uefi { "\n      <boxcraft:UefiVariables>not-exported</boxcraft:UefiVariables>" } else { "" };
-    let tpm = if tpm_left_out { format!("\n      <boxcraft:Tpm>{TPM_LEFT_OUT}</boxcraft:Tpm>") } else { String::new() };
-    // OVF 1.x: CPU (3), memory (4), a disk controller (IDE 5, or 20 with AHCI for SATA) and the disk (17).
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<Envelope xmlns="http://schemas.dmtf.org/ovf/envelope/1"
-          xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1"
-          xmlns:vssd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_VirtualSystemSettingData"
-          xmlns:rasd="{RASD_NS}"
-          xmlns:vbox="http://www.virtualbox.org/ovf/machine"
-          xmlns:vmw="{VMW_NS}"
-          xmlns:boxcraft="{BOXCRAFT_NS}">
-  <References><File ovf:id="file1" ovf:href="{DISK_NAME}" ovf:size="{length}"/></References>
-  <DiskSection>
-    <Info>Virtual disks</Info>
-    <Disk ovf:diskId="disk1" ovf:fileRef="file1" ovf:capacity="{capacity}" ovf:capacityAllocationUnits="byte"
-          ovf:format="http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"/>
-  </DiskSection>
-  <VirtualSystem ovf:id="boxcraft-vm">
-    <Info>Powered-off {label} machine for {boot} boot</Info>
-    <Name>{name}</Name>
-    <OperatingSystemSection ovf:id="1">
-      <Info>Guest operating system</Info>
-      <Description>{guest}</Description>{hint}
-    </OperatingSystemSection>
-    <VirtualHardwareSection>
-      <Info>Virtual hardware</Info>
-      <System>
-        <vssd:ElementName>Virtual Hardware Family</vssd:ElementName>
-        <vssd:InstanceID>0</vssd:InstanceID>
-        <vssd:VirtualSystemIdentifier>boxcraft-vm</vssd:VirtualSystemIdentifier>
-        <vssd:VirtualSystemType>virtualbox-2.2</vssd:VirtualSystemType>
-      </System>
-      <Item>
-        <rasd:AllocationUnits>count</rasd:AllocationUnits>
-        <rasd:ElementName>Virtual CPUs</rasd:ElementName>
-        <rasd:InstanceID>1</rasd:InstanceID>
-        <rasd:ResourceType>3</rasd:ResourceType>
-        <rasd:VirtualQuantity>{cpus}</rasd:VirtualQuantity>
-      </Item>
-      <Item>
-        <rasd:AllocationUnits>byte * 2^20</rasd:AllocationUnits>
-        <rasd:ElementName>Memory</rasd:ElementName>
-        <rasd:InstanceID>2</rasd:InstanceID>
-        <rasd:ResourceType>4</rasd:ResourceType>
-        <rasd:VirtualQuantity>{memory}</rasd:VirtualQuantity>
-      </Item>
-      <Item>
-        <rasd:Address>0</rasd:Address>
-{controller}
-      </Item>
-      <Item>
-        <rasd:AddressOnParent>0</rasd:AddressOnParent>
-        <rasd:ElementName>Virtual Disk</rasd:ElementName>
-        <rasd:HostResource>ovf:/disk/disk1</rasd:HostResource>
-        <rasd:InstanceID>4</rasd:InstanceID>
-        <rasd:Parent>3</rasd:Parent>
-        <rasd:ResourceType>17</rasd:ResourceType>
-      </Item>{efi}
-    </VirtualHardwareSection>
-    <boxcraft:MachineSection ovf:required="false">
-      <Info>BoxCraft machine settings</Info>
-      <boxcraft:Architecture>{arch}</boxcraft:Architecture>
-      <boxcraft:Firmware>{firmware}</boxcraft:Firmware>
-      <boxcraft:Guest>{guest}</boxcraft:Guest>{variables}{tpm}
-    </boxcraft:MachineSection>
-  </VirtualSystem>
-</Envelope>
-"#
-    ))
+    let spec = ExportSpec::new("boxcraft-vm", &config.name, &config.guest, arch, firmware)
+        .with_resources(config.cpus, config.memory_mib)
+        .with_disk_sizes(capacity, length)
+        .with_extension(ExportExtension::new("boxcraft", BOXCRAFT_NS, "BoxCraft machine settings", tpm_left_out));
+    craft_ovf::write_descriptor(&spec).map_err(map_ovf_error)
 }
 
-const IDE: &str = "        <rasd:ElementName>IDE Controller</rasd:ElementName>
-        <rasd:InstanceID>3</rasd:InstanceID>
-        <rasd:ResourceSubType>PIIX4</rasd:ResourceSubType>
-        <rasd:ResourceType>5</rasd:ResourceType>";
-// The Arm board has no IDE ports. The item is a hint for other products: BoxCraft chooses the
-// devices of an imported machine from its architecture and guest label.
-const SATA: &str = "        <rasd:ElementName>SATA Controller</rasd:ElementName>
-        <rasd:InstanceID>3</rasd:InstanceID>
-        <rasd:ResourceSubType>AHCI</rasd:ResourceSubType>
-        <rasd:ResourceType>20</rasd:ResourceType>";
+fn map_tar_error(err: UstarWriteError) -> Error {
+    match err {
+        UstarWriteError::FileTooLarge { .. } => {
+            Error::Appliance("The compressed VMDK exceeds the OVA ustar member limit")
+        }
+        UstarWriteError::TruncatedInput { .. } => Error::Appliance("The staged OVA member was truncated"),
+        UstarWriteError::Io(io_err) => Error::File(io_err),
+        _ => Error::Appliance("Failed to write OVA archive"),
+    }
+}
 
-pub(crate) fn write_archive(mut output: impl Write, ovf: &[u8], image: impl Read, length: u64) -> Result<(), Error> {
+pub(crate) fn write_archive(output: impl Write, ovf: &[u8], image: impl Read, length: u64) -> Result<(), Error> {
     if length == 0 || length > MAX_USTAR_MEMBER {
         return Err(Error::Appliance("The compressed VMDK exceeds the OVA ustar member limit"));
     }
-    member(&mut output, DESCRIPTOR_NAME, ovf, ovf.len() as u64)?;
-    member(&mut output, DISK_NAME, image, length)?;
-    output.write_all(&[0; 1024])?;
-    Ok(())
-}
-
-// craft-tar currently reads archives. Write only the fixed regular-file names
-// above, with no extensions or variable owner, path, or device data.
-fn member(out: &mut impl Write, name: &str, content: impl Read, length: u64) -> Result<(), Error> {
-    let mut header = [0; 512];
-    header[..name.len()].copy_from_slice(name.as_bytes());
-    header[100..108].copy_from_slice(b"0000600\0");
-    header[108..116].copy_from_slice(b"0000000\0");
-    header[116..124].copy_from_slice(b"0000000\0");
-    header[124..136].copy_from_slice(format!("{length:011o}\0").as_bytes());
-    header[136..148].copy_from_slice(b"00000000000\0");
-    header[148..156].fill(b' ');
-    header[156] = b'0';
-    header[257..265].copy_from_slice(b"ustar\x0000");
-    let sum = header.iter().map(|&b| u32::from(b)).sum::<u32>();
-    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    out.write_all(&header)?;
-    if io::copy(&mut content.take(length), out)? != length {
-        return Err(Error::Appliance("The staged OVA member was truncated"));
-    }
-    out.write_all(&[0; 512][..((512 - length % 512) % 512) as usize])?;
+    let mut writer = UstarWriter::new(output);
+    writer.append_file(DESCRIPTOR_NAME, 0o600, ovf, ovf.len() as u64).map_err(map_tar_error)?;
+    writer.append_file(DISK_NAME, 0o600, image, length).map_err(map_tar_error)?;
+    let _ = writer.finish().map_err(map_tar_error)?;
     Ok(())
 }
 

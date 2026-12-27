@@ -78,7 +78,7 @@ pub fn find_qemu_for(config: &Definition) -> Result<PathBuf, String> {
 /// A live ISO under QEMU in BoxCraft's own console, for the desktop: emulated x86, or Arm64 on the hypervisor.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, String> {
-    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu_for(config)?, true)?)
+    let mut session = crate::console::qemu::launch(prepare(config, iso, &find_qemu_for(config)?, true)?, None)
         .map_err(|error| format!("Cannot start QEMU ({error})"))?;
     session.emulated = emulates(config);
     session.hypervisor = !session.emulated;
@@ -86,15 +86,43 @@ pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, St
 }
 
 /// Host passthrough is not available to TCG. The default remains QEMU's maximum CPU.
-pub(crate) fn x86_64_cpu(model: CpuModel) -> &'static str {
+/// The QEMU `-cpu` argument for an emulated x86-64 guest. `host-model` requires native x86-64 virtualization
+/// and is refused under software emulation rather than silently falling back to `max`.
+pub(crate) fn x86_64_cpu(model: &CpuModel) -> Result<String, String> {
     match model {
-        CpuModel::Host => "max",
-        CpuModel::Baseline => "Nehalem-v1,+nx",
+        CpuModel::Host => Ok("max".into()),
+        CpuModel::Baseline => Ok("Nehalem-v1,+nx".into()),
+        CpuModel::HostModel => Err(
+            "Copy host CPU configuration (host-model) needs native x86-64 virtualization. Under x86-64 software emulation, choose Emulator maximum, Baseline, or a named CPU model."
+                .into(),
+        ),
+        CpuModel::Named(name) => Ok(name.clone()),
     }
 }
 
 /// The checked command. `headless` leaves the display to the caller's private sockets.
 pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bool) -> Result<Command, String> {
+    prepare_with_available(config, iso, qemu, headless, crate::memory().available_mib)
+}
+
+fn prepare_with_available(
+    config: &Definition,
+    iso: &Path,
+    qemu: &Path,
+    headless: bool,
+    available_mib: Option<u64>,
+) -> Result<Command, String> {
+    prepare_with_available_and_report(config, iso, qemu, headless, available_mib, || crate::cpu::probe_tcg(qemu))
+}
+
+fn prepare_with_available_and_report<R: std::borrow::Borrow<crate::cpu::HostCpuReport>>(
+    config: &Definition,
+    iso: &Path,
+    qemu: &Path,
+    headless: bool,
+    available_mib: Option<u64>,
+    get_report: impl FnOnce() -> R,
+) -> Result<Command, String> {
     config.validate().map_err(|error| error.to_string())?;
     crate::cpus_fit(config)?;
     crate::memory_exists(config)?;
@@ -105,12 +133,17 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
         ));
     }
     crate::no_secure_boot(config)?;
-    let x86_64_cpu = x86_64_cpu(config.processor.model);
+    let x86_64_cpu = if config.architecture.resolved() == Architecture::X86_64 {
+        crate::cpu::check_cpu_model_with_report(config, true, true, get_report)?;
+        Some(x86_64_cpu(&config.processor.model)?)
+    } else {
+        None
+    };
     let (machine, cpu) = match (config.architecture.resolved(), config.firmware) {
         (Architecture::X86, Firmware::Auto | Firmware::Bios) => ("pc", "qemu32"),
-        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", x86_64_cpu),
+        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", x86_64_cpu.as_deref().unwrap_or("max")),
         // The firmware files come from the same lookup as KVM guests. Windows has no such lookup yet.
-        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", x86_64_cpu),
+        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", x86_64_cpu.as_deref().unwrap_or("max")),
         // Not emulation: Apple's hypervisor runs the guest's CPU, QEMU supplies the devices.
         (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi)
             if cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
@@ -122,6 +155,13 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     if config.cpus > 16 || config.memory_mib > 16 * 1024 {
         return Err("Software emulation supports up to 16 vCPUs and 16 GiB of RAM for live previews".into());
     }
+    if machine != "virt" && config.vram_mib.is_some_and(|mib| mib > Definition::MAX_VGA_VRAM_MIB) {
+        return Err(format!(
+            "Software emulation uses Standard VGA, which supports at most {} MiB of video memory. Lower Video memory or set it to Automatic.",
+            Definition::MAX_VGA_VRAM_MIB
+        ));
+    }
+    crate::memory_free(config, available_mib)?;
     // Never accept QEMU's default display here: a headless build may fall back to a VNC listener.
     let display = match std::env::consts::OS {
         _ if headless => "none",
@@ -172,12 +212,15 @@ pub(crate) fn prepare(config: &Definition, iso: &Path, qemu: &Path, headless: bo
     if headless {
         cmd.args(crate::tablet(machine == "pc"));
     }
+    if let Some(sandbox) = crate::sandbox::args(cmd.get_program(), false, false) {
+        cmd.args(sandbox);
+    }
     Ok(cmd)
 }
 
 /// The display device of an Arm64 guest: a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics.
 #[cfg(any(test, qemu_host))]
-pub(crate) fn arm_display(config: &Definition) -> &'static str {
+pub fn arm_display(config: &Definition) -> &'static str {
     use boxcraft_model::DisplayAdapter;
     match config.display {
         DisplayAdapter::Vga => "ramfb",
@@ -188,6 +231,16 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
     }
 }
 
+/// QEMU's `-device` argument for an Arm64 2D display, adding `max_hostmem` for VirtIO when a VRAM budget is saved.
+#[cfg(any(test, qemu_host))]
+pub(crate) fn arm_display_arg(config: &Definition) -> String {
+    let base = arm_display(config);
+    match (base, config.vram_mib) {
+        ("virtio-gpu-pci", Some(mib)) => format!("virtio-gpu-pci,max_hostmem={mib}M"),
+        _ => base.to_owned(),
+    }
+}
+
 /// An Arm64 live ISO on Apple's hypervisor, with the UEFI build that ships with that QEMU. The display
 /// setting picks a plain framebuffer (ramfb) that early kernels can keep, or VirtIO graphics. A VirtIO
 /// serial controller with no ports is there for the guest's console choice alone.
@@ -195,7 +248,7 @@ pub(crate) fn arm_display(config: &Definition) -> &'static str {
 fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Command, String> {
     let share = qemu.parent().and_then(Path::parent).ok_or("Unexpected QEMU location")?.join("share/qemu");
     let boxcraft_model::firmware::Pair { code, vars, .. } = boxcraft_model::firmware::arm_pair_in(&share)?;
-    let adapter = arm_display(config);
+    let adapter = arm_display_arg(config);
     let media = format!("if=none,id=cd,media=cdrom,readonly=on,format=raw,file={}", iso.replace(',', ",,"));
     let flash = |unit: u8, file: &Path, mode: &str| {
         Ok::<_, String>(format!(
@@ -218,7 +271,7 @@ fn arm(config: &Definition, qemu: &Path, iso: &str, display: &str) -> Result<Com
         "-display",
         display,
         "-device",
-        adapter,
+        &adapter,
         // The board's firmware tables name its serial port as the console, and a live session has none: a
         // Linux guest then keeps its boot text off the screen until its desktop starts. Fedora's kernel adds
         // the screen as a console when it finds this controller, which a disk machine has for the guest agent.
@@ -261,6 +314,7 @@ fn command(qemu: &Path, config: &Definition, machine: &str, cpu: &str, display: 
     // One argument is necessary but not sufficient: QEMU splits this option on unescaped commas.
     let media =
         format!("media=cdrom,readonly=on,format=raw,file={}{}", iso.replace(',', ",,"), crate::portal_lock(iso));
+    let vga = config.vram_mib.map_or_else(|| "VGA".to_owned(), |mib| format!("VGA,vgamem_mb={mib}"));
     cmd.args([
         "-no-user-config",
         "-nodefaults",
@@ -275,7 +329,7 @@ fn command(qemu: &Path, config: &Definition, machine: &str, cpu: &str, display: 
         "-display",
         display,
         "-device",
-        "VGA",
+        &vga,
         "-monitor",
         "none",
         "-serial",
@@ -309,6 +363,26 @@ mod tests {
         let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1]);
         assert_eq!(value("-accel").unwrap(), "tcg");
         assert_eq!(value("-machine").unwrap(), "pc");
+        assert_eq!(value("-device").unwrap(), "VGA");
+
+        let budgeted = Definition { vram_mib: Some(64), ..Default::default() };
+        let budgeted_cmd = command(qemu, &budgeted, "pc", "qemu32", "none", "/media/a.iso");
+        let b_args: Vec<_> = budgeted_cmd.get_args().collect();
+        assert_eq!(b_args.windows(2).find(|p| p[0] == "-device").unwrap()[1], "VGA,vgamem_mb=64");
+
+        // Software-emulated x86-64 live preview uses Standard VGA and refuses budgets above 256 MiB.
+        let home = tempfile::tempdir().unwrap();
+        let iso = home.path().join("a.iso");
+        std::fs::write(&iso, "").unwrap();
+        let oversized = Definition {
+            name: "TooBig".into(),
+            architecture: Architecture::X86_64,
+            display: boxcraft_model::DisplayAdapter::Virtio,
+            vram_mib: Some(512),
+            ..Default::default()
+        };
+        let err = prepare_with_available(&oversized, &iso, qemu, true, Some(8192)).unwrap_err();
+        assert!(err.contains("256 MiB"), "{err}");
         assert_eq!(value("-cpu").unwrap(), "qemu32");
         assert_eq!(value("-display").unwrap(), "sdl");
         assert_eq!(value("-nic").unwrap(), "none");
@@ -336,11 +410,35 @@ mod tests {
 
     #[test]
     fn x86_64_software_emulation_honors_the_baseline_cpu_model() {
+        use crate::cpu::{CpuDefinition, HostCpuReport};
         use boxcraft_model::{CpuModel, Processor};
         let home = tempfile::tempdir().unwrap();
         let (iso, qemu) = (home.path().join("test.iso"), home.path().join("qemu"));
         std::fs::write(&iso, "").unwrap();
         std::fs::write(&qemu, "").unwrap();
+        let report = HostCpuReport {
+            supported: true,
+            accel: Some("tcg".into()),
+            models: vec![
+                CpuDefinition {
+                    name: "Skylake-Client-v4".into(),
+                    runnable: true,
+                    unavailable_features: vec![],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+                CpuDefinition {
+                    name: "phenom".into(),
+                    runnable: false,
+                    unavailable_features: vec!["3dnow".into()],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+            ],
+            ..Default::default()
+        };
         let cpu = |architecture, model| {
             let config = Definition {
                 name: "Test".into(),
@@ -349,13 +447,31 @@ mod tests {
                 processor: Processor { model, ..Default::default() },
                 ..Default::default()
             };
-            let cmd = prepare(&config, &iso, &qemu, true).unwrap();
+            let cmd = prepare_with_available_and_report(&config, &iso, &qemu, true, None, || &report).unwrap();
             let args: Vec<_> = cmd.get_args().collect();
             args.windows(2).find(|pair| pair[0] == "-cpu").unwrap()[1].to_string_lossy().into_owned()
         };
         assert_eq!(cpu(Architecture::X86_64, CpuModel::Host), "max");
         assert_eq!(cpu(Architecture::X86_64, CpuModel::Baseline), "Nehalem-v1,+nx");
+        assert_eq!(cpu(Architecture::X86_64, CpuModel::Named("Skylake-Client-v4".into())), "Skylake-Client-v4");
         assert_eq!(cpu(Architecture::X86, CpuModel::Baseline), "qemu32");
+        let unrunnable = Definition {
+            name: "Unrunnable".into(),
+            architecture: Architecture::X86_64,
+            memory_mib: 512,
+            processor: Processor { model: CpuModel::Named("phenom".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let err = prepare_with_available_and_report(&unrunnable, &iso, &qemu, true, None, || &report).unwrap_err();
+        assert!(err.contains("phenom") && err.contains("3dnow"), "{err}");
+        let host_model = Definition {
+            name: "HostModel".into(),
+            architecture: Architecture::X86_64,
+            processor: Processor { model: CpuModel::HostModel, ..Default::default() },
+            ..Default::default()
+        };
+        let err = prepare_with_available_and_report(&host_model, &iso, &qemu, true, None, || &report).unwrap_err();
+        assert!(err.contains("host-model") && err.contains("software emulation"), "{err}");
     }
 
     #[test]
@@ -408,5 +524,20 @@ mod tests {
         config.architecture = Architecture::X86;
         config.firmware = Firmware::Uefi;
         assert!(matches!(boot_emulated(&config, missing, missing), Err(error) if error.contains("BIOS media")));
+    }
+
+    #[test]
+    fn software_emulation_checks_free_host_memory_unless_overcommit_is_allowed() {
+        let home = tempfile::tempdir().unwrap();
+        let (iso, qemu) = (home.path().join("a.iso"), home.path().join("qemu"));
+        std::fs::write(&iso, "").unwrap();
+        std::fs::write(&qemu, "").unwrap();
+        let mut config =
+            Definition { name: "Test".into(), architecture: Architecture::X86, memory_mib: 512, ..Default::default() };
+        let refused = prepare_with_available(&config, &iso, &qemu, true, Some(256)).unwrap_err();
+        assert!(refused.contains("512 MiB") && refused.contains("256 MiB available"), "{refused}");
+        assert!(prepare_with_available(&config, &iso, &qemu, true, Some(512)).is_ok());
+        config.overcommit = true;
+        assert!(prepare_with_available(&config, &iso, &qemu, true, Some(256)).is_ok());
     }
 }

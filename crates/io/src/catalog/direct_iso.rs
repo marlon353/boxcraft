@@ -1,6 +1,6 @@
 //! Bounded, unpinned direct installer media. This validates a container, not publisher authenticity.
 use super::{Progress, Result};
-use crate::{ISO_BLOCK_BYTES, ISO_DESCRIPTOR_COUNT, ISO_DESCRIPTOR_OFFSET, iso_primary_descriptor};
+use craft_iso9660::{DESCRIPTOR_OFFSET as ISO_DESCRIPTOR_OFFSET, MAX_PREFIX_BYTES as PREFIX_BYTES};
 use std::{
     fs,
     io::{Read, Write},
@@ -8,8 +8,7 @@ use std::{
     time::Duration,
 };
 
-const MAX_ISO_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const PREFIX_BYTES: usize = ISO_DESCRIPTOR_OFFSET as usize + ISO_DESCRIPTOR_COUNT * ISO_BLOCK_BYTES;
+pub(super) const MAX_ISO_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const NOT_AN_ISO: &str = "The server did not return an ISO 9660 image";
 
 /// The literal final component of an HTTPS ISO URL, excluding any query parameters.
@@ -124,8 +123,8 @@ fn stream_iso(
         return Err("Installer exceeds its expected size".into());
     }
     let descriptors = prefix.get(ISO_DESCRIPTOR_OFFSET as usize..).ok_or(NOT_AN_ISO)?;
-    let descriptor = iso_primary_descriptor(descriptors)?.ok_or(NOT_AN_ISO)?;
-    let declared = volume_size(&descriptor).filter(|size| *size <= cap).ok_or(NOT_AN_ISO)?;
+    let descriptor = craft_iso9660::read_primary_descriptor(descriptors)?.ok_or(NOT_AN_ISO)?;
+    let declared = descriptor.volume_size_bytes().filter(|size| *size <= cap).ok_or(NOT_AN_ISO)?;
     target.write_all(&prefix)?;
     let mut buf = vec![0; 256 * 1024];
     loop {
@@ -151,21 +150,10 @@ fn stream_iso(
     Ok(size)
 }
 
-fn volume_size(block: &[u8; ISO_BLOCK_BYTES]) -> Option<u64> {
-    let sectors = u32::from_le_bytes(block[80..84].try_into().ok()?);
-    let big_sectors = u32::from_be_bytes(block[84..88].try_into().ok()?);
-    let sector_size = u16::from_le_bytes(block[128..130].try_into().ok()?);
-    let big_sector_size = u16::from_be_bytes(block[130..132].try_into().ok()?);
-    (sectors > 16
-        && sectors == big_sectors
-        && sector_size as usize == ISO_BLOCK_BYTES
-        && sector_size == big_sector_size)
-        .then_some(u64::from(sectors) * u64::from(sector_size))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_iso9660::BLOCK_BYTES as ISO_BLOCK_BYTES;
 
     #[test]
     fn direct_iso_urls_require_https_and_safe_basenames() {

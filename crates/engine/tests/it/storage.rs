@@ -247,6 +247,31 @@ fn automatic_snapshots_prune_only_older_automatic_ones() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires qemu-img"]
+fn a_refused_start_leaves_the_automatic_snapshots_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("lab.json"))).unwrap();
+    let id = owner
+        .create(Definition { name: "sample".into(), disk_gib: 1, firmware: Firmware::Bios, ..Default::default() })
+        .unwrap();
+    owner.allocate_disk(id).unwrap();
+    owner.set_auto_snapshots(id, 1).unwrap();
+    owner.lease(id).unwrap().auto_snapshot("Auto 2026-01-01 00.00.01", 1).unwrap();
+    let disc = tmp.path().join("saved.iso");
+    fs::write(&disc, vec![0; 65_536]).unwrap();
+    owner.set_optical(id, Some(&disc)).unwrap();
+    fs::remove_file(&disc).unwrap();
+    // The one snapshot kept holds the disk before the last session. Trying again must not replace it.
+    assert!(owner.start(id, None, &Default::default()).err().unwrap().contains("saved.iso"));
+    assert_eq!(owner.snapshots(id).unwrap(), ["Auto 2026-01-01 00.00.01"]);
+    owner.set_optical(id, None).unwrap();
+    let unplugged = boxcraft_engine::Passthrough { usb: Some("usb:255:255".into()), ..Default::default() };
+    assert!(owner.start(id, None, &unplugged).is_err());
+    assert_eq!(owner.snapshots(id).unwrap(), ["Auto 2026-01-01 00.00.01"]);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires qemu-img"]
 fn removing_with_files_deletes_only_owned_data_and_refuses_what_is_not_boxcrafts() {
     use boxcraft_engine::{DiskRemoval, SnapshotAction};
     use std::os::unix::fs::symlink;
@@ -254,13 +279,17 @@ fn removing_with_files_deletes_only_owned_data_and_refuses_what_is_not_boxcrafts
     let tmp = tempfile::tempdir().unwrap();
     let library = tmp.path().join("lab.json");
     let mut mgr = Manager::open(Some(library.clone())).unwrap();
-    let existing = mgr.create(Definition { name: "Keep disk".into(), disk_gib: 1, ..Default::default() }).unwrap();
+    let existing = mgr
+        .create(Definition { name: "Keep disk".into(), disk_gib: 1, memory_mib: 512, ..Default::default() })
+        .unwrap();
     mgr.allocate_disk(existing).unwrap();
     let keep_dir = mgr.disk_dir(existing).unwrap();
     mgr.remove(existing).unwrap();
     assert!(keep_dir.join("disk.qcow2").is_file());
 
-    let id = mgr.create(Definition { name: "Delete disk".into(), disk_gib: 1, ..Default::default() }).unwrap();
+    let id = mgr
+        .create(Definition { name: "Delete disk".into(), disk_gib: 1, memory_mib: 512, ..Default::default() })
+        .unwrap();
     mgr.allocate_disk(id).unwrap();
     mgr.snapshot(id, "Baseline", SnapshotAction::Create).unwrap();
     let dir = mgr.disk_dir(id).unwrap();
@@ -387,8 +416,16 @@ fn detached_qemu_blocks_library_changes_and_snapshots() {
             .is_err()
     );
     assert!(owner.remove(id).is_err());
+    assert!(owner.remove_deleting_files(id).is_err());
+    let disk_path = owner.disk_dir(id).unwrap().join("disk.qcow2");
+    assert!(disk_path.is_file(), "refused deletion must leave the in-use disk intact");
     drop(child);
     owner.lease(id).unwrap();
+    // A damaged image that is not locked by QEMU must still be removable and deletable.
+    fs::write(&disk_path, b"corrupt").unwrap();
+    let removal = owner.remove_deleting_files(id).unwrap();
+    assert!(matches!(removal, boxcraft_engine::DiskRemoval::Deleted { .. }), "{removal:?}");
+    assert!(!disk_path.exists());
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -437,26 +474,30 @@ fn clone_is_an_independent_copy_of_current_disk_sectors() {
 #[test]
 #[ignore = "requires qemu-img and UEFI firmware BoxCraft can find"]
 fn efi_clone_has_a_separate_variable_store() {
-    use boxcraft_engine::SnapshotAction::Create;
+    use boxcraft_engine::SnapshotAction::{Create, Restore};
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
     let id = owner
         .create(Definition { name: "Source".into(), firmware: Firmware::Uefi, disk_gib: 1, ..Default::default() })
         .unwrap();
     owner.allocate_disk(id).unwrap();
-    assert!(owner.snapshot(id, "EFI", Create).is_err());
     let source = owner.lease(id).unwrap().efi.unwrap().1;
-    let mut bytes = fs::read(&source).unwrap();
+    let original = fs::read(&source).unwrap();
+    owner.snapshot(id, "EFI", Create).unwrap();
+    let mut bytes = original.clone();
     bytes[0] ^= 1;
     fs::write(&source, &bytes).unwrap();
     let clone = owner.clone_machine(id, "Copy".into()).unwrap();
     let copy = owner.lease(clone).unwrap().efi.unwrap().1;
     assert_ne!(source, copy);
     assert_eq!(fs::read(&copy).unwrap(), bytes);
+    assert!(owner.snapshots(clone).unwrap().is_empty());
     fs::write(&copy, []).unwrap();
     assert_eq!(fs::read(&source).unwrap(), bytes);
     assert!(owner.lease(clone).is_err());
     owner.lease(id).unwrap();
+    owner.snapshot(id, "EFI", Restore).unwrap();
+    assert_eq!(fs::read(&source).unwrap(), original);
 }
 
 #[test]
@@ -534,16 +575,34 @@ fn a_secure_boot_change_replaces_the_variables_file_only_when_confirmed_and_keep
     assert!(!owner.disk_dir(clone).unwrap().join("vars.fd.before-secure-boot").exists());
     drop(copy);
     // A snapshot keeps variables made for this build, so the build cannot change under it.
+    // A combined confirmed update must leave all other fields unchanged when Secure Boot is refused.
     owner.snapshot(id, "EFI", Create).unwrap();
     assert!(owner.set_secure_boot(id, SecureBoot::Off, true).unwrap_err().contains("snapshots"));
+    let combined_blocked = Definition {
+        name: "Blocked".into(),
+        notes: "Should not save".into(),
+        secure_boot: SecureBoot::Off,
+        ..owner.get(id).unwrap().config.clone()
+    };
+    assert!(owner.update_with_secure_boot(id, combined_blocked, true).unwrap_err().contains("snapshots"));
+    assert_eq!(owner.get(id).unwrap().config.name, "Source");
+    assert!(owner.get(id).unwrap().config.notes.is_empty());
+    assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Capable);
     owner.snapshot(id, "EFI", Delete).unwrap();
     // The sectors still export. The variables file is not part of a disk export.
     owner.export_disk(id, &tmp.path().join("out.vdi"), Default::default()).unwrap();
 
     // Encryption covers the disk image only, so the change works on an encrypted disk too. Changing back
-    // before a start brings the earlier file back.
+    // before a start brings the earlier file back, and combined edits commit atomically together.
     owner.set_disk_passphrase(id, None, Some("synthetic passphrase")).unwrap();
-    owner.set_secure_boot(id, SecureBoot::Off, true).unwrap();
+    let combined_ok = Definition {
+        notes: "Updated with Secure Boot".into(),
+        secure_boot: SecureBoot::Off,
+        ..owner.get(id).unwrap().config.clone()
+    };
+    owner.update_with_secure_boot(id, combined_ok, true).unwrap();
+    assert_eq!(owner.get(id).unwrap().config.notes, "Updated with Secure Boot");
+    assert_eq!(owner.get(id).unwrap().config.secure_boot, SecureBoot::Off);
     assert_eq!(fs::read(&vars).unwrap(), written);
     assert!(!kept.exists() && dir.join("vars.fd.without-keys").is_file());
     assert_eq!(owner.lease(id).unwrap().efi.unwrap().0, plain);
@@ -652,14 +711,18 @@ fn failed_inventory_commit_recovers_only_the_published_machine_and_clone() {
     fs::remove_file(&path).unwrap();
     fs::rename(saved, &path).unwrap();
 
-    // Another writer changes the library before the first client recovers.
+    // Another writer changes the same target machine and adds a conflicting name before the first client recovers.
     let mut peer = Manager::open(Some(path.clone())).unwrap();
+    let mut target_edit = peer.get(target).unwrap().config.clone();
+    target_edit.notes = "edited by peer".into();
+    peer.update(target, target_edit).unwrap();
     let other = peer.create(Definition { name: "Copy".into(), disk_gib: 1, ..Default::default() }).unwrap();
     let changed = fs::read(&path).unwrap();
     assert!(owner.recover_disk(target).is_err());
     assert!(owner.recover_disk(clone).is_err());
     assert_eq!(fs::read(&path).unwrap(), changed);
     owner.reload().unwrap();
+    assert_eq!(owner.get(target).unwrap().config.notes, "edited by peer");
     assert!(owner.allocate_disk(target).is_err());
     assert!(owner.recover_disk(clone).is_err()); // same name as another entry
     assert!(dir.join("clone.pending.json").is_file());
@@ -755,7 +818,8 @@ fn snapshot_does_not_overwrite_a_replaced_image_or_use_an_abandoned_stage() {
     use boxcraft_engine::SnapshotAction::Create;
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("lab.json"))).unwrap();
-    let id = owner.create(Definition { name: "Source".into(), disk_gib: 1, ..Default::default() }).unwrap();
+    let id =
+        owner.create(Definition { name: "Source".into(), disk_gib: 1, memory_mib: 512, ..Default::default() }).unwrap();
     owner.allocate_disk(id).unwrap();
     let lease = owner.lease(id).unwrap();
     let image = lease.image.clone();
@@ -774,7 +838,11 @@ fn snapshot_does_not_overwrite_a_replaced_image_or_use_an_abandoned_stage() {
     fs::rename(&other, &spec).unwrap();
     assert!(lease.snapshot("Lost lock", Create).unwrap_err().to_string().contains("changed"));
     assert_eq!(fs::read(&image).unwrap(), before);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    // The snapshot tree is persisted beside the disk. The failed stage must not leave any
+    // additional image, journal or staging file behind.
+    let mut files: Vec<_> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    files.sort();
+    assert_eq!(files, ["disk.qcow2", "snapshots.json", "spec.json"]);
     let stale = dir.join("snapshot-unfinished");
     fs::write(&stale, b"partial").unwrap();
     assert!(owner.snapshots(id).unwrap().is_empty());
@@ -1036,11 +1104,11 @@ fn an_arm64_uefi_machine_with_a_tpm_round_trips_without_its_tpm_and_variables_an
     assert_eq!(machine.config.network, Network::Disconnected);
 }
 
-/// The driver disc goes to the machine whose adapter Windows has no driver for, and only the pinned
+/// The driver disc goes to every machine guided Windows setup runs on, and only the pinned
 /// disc is ever attached: another file is refused before a disk exists.
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
-fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only_for_a_virtio_adapter() {
+fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle() {
     use boxcraft_engine::guided::{Account, windows::Answers};
     let tmp = tempfile::tempdir().unwrap();
     let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
@@ -1057,7 +1125,7 @@ fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(owner.windows_wants_drivers(id), mac);
+    assert!(owner.windows_wants_drivers(id));
     let answers = Answers {
         account: Account { user: "tester", hostname: "lab", password: "Synthetic test 1!" },
         edition: None,
@@ -1069,7 +1137,7 @@ fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only
     std::fs::write(&other, b"not the disc").unwrap();
     let pinned = boxcraft_engine::DriverDisc::Pinned(other.clone());
     let refused = owner.install_windows(id, &other, &answers, Some(&pinned)).err().unwrap();
-    assert!(refused.contains(if mac { "not the pinned VirtIO driver disc" } else { "Arm64 machine" }), "{refused}");
+    assert!(refused.contains("not the pinned VirtIO driver disc"), "{refused}");
     assert!(owner.get(id).unwrap().disk.is_none());
     assert_eq!(std::fs::read(&other).unwrap(), b"not the disc");
     // A bundle whose files do not match the manifest built into BoxCraft is refused before a disk exists.
@@ -1077,7 +1145,97 @@ fn guided_windows_setup_takes_only_the_pinned_disc_or_a_matching_bundle_and_only
     std::fs::create_dir_all(&bundle).unwrap();
     let damaged = boxcraft_engine::DriverDisc::Bundled(bundle);
     let refused = owner.install_windows(id, &other, &answers, Some(&damaged)).err().unwrap();
-    assert!(refused.contains(if mac { "is missing" } else { "Arm64 machine" }), "{refused}");
+    assert!(refused.contains("is missing"), "{refused}");
+    assert!(owner.get(id).unwrap().disk.is_none());
+}
+
+#[test]
+fn guided_windows_install_validates_answers_before_preparing_driver_disc() {
+    use boxcraft_engine::guided::Account;
+    use boxcraft_engine::install::{Refusal, Report, Request};
+
+    // Only Linux x86-64 and Apple silicon Macs run guided Windows setup.
+    if !cfg!(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut owner = Manager::open(Some(tmp.path().join("library.json"))).unwrap();
+    let mac = cfg!(target_os = "macos");
+    let id = owner
+        .create(Definition {
+            name: "Windows".into(),
+            guest: "Windows 11".into(),
+            architecture: if mac { Architecture::Aarch64 } else { Architecture::X86_64 },
+            firmware: if mac { Firmware::Uefi } else { Firmware::Bios },
+            cpus: 2,
+            memory_mib: 4096,
+            disk_gib: 64,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Synthetic 48 KiB Windows ISO with volume label + El Torito boot catalog.
+    let iso = tmp.path().join("win.iso");
+    let mut image = vec![0u8; 24 * 2048];
+    let label: &[u8] = if mac { b"CCCOMA_A64FRE_EN-US_DV9" } else { b"CCCOMA_X64FRE_EN-US_DV9" };
+    let platform: u8 = if mac { 0xef } else { 0x00 };
+    image[16 * 2048..16 * 2048 + 7].copy_from_slice(b"\x01CD001\x01");
+    image[16 * 2048 + 40..16 * 2048 + 40 + label.len()].copy_from_slice(label);
+    image[17 * 2048..17 * 2048 + 30].copy_from_slice(b"\0CD001\x01EL TORITO SPECIFICATION");
+    image[17 * 2048 + 71] = 19;
+    let catalog = &mut image[19 * 2048..];
+    catalog[0] = 1;
+    catalog[1] = platform;
+    let sum = u16::from_le_bytes([1, platform]).wrapping_add(0xaa55);
+    catalog[28..30].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
+    catalog[30..32].copy_from_slice(&[0x55, 0xaa]);
+    catalog[32] = 0x88;
+    catalog[38] = 4;
+    catalog[40] = 20;
+    std::fs::write(&iso, &image).unwrap();
+
+    // Corrupt driver disc in Media/ so reaching driver preparation fails deterministically without network access.
+    let media_dir = tmp.path().join("Media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::write(media_dir.join(boxcraft_engine::catalog::virtio_win().filename), b"wrong").unwrap();
+
+    let run = |owner: &mut Manager, hostname: &str, product_key: Option<&str>| {
+        let mut prepared_drivers = false;
+        let result = owner.guided_install(
+            id,
+            &Request {
+                iso: &iso,
+                account: Account { user: "labuser", hostname, password: "Synthetic test 1!" },
+                online: false,
+                edition: None,
+                product_key,
+                accept_license: true,
+                unverified_media: true,
+                no_virtio_drivers: false,
+            },
+            &mut |event| {
+                if matches!(event, Report::PreparingDrivers) {
+                    prepared_drivers = true;
+                }
+                true
+            },
+        );
+        (prepared_drivers, result.err().expect("refused"))
+    };
+
+    // Long computer name and malformed product key must be refused before driver disc preparation.
+    let (prepared, err) = run(&mut owner, "sixteen-letters-x", None);
+    assert!(!prepared, "driver disc must not be prepared when computer name is invalid");
+    assert!(matches!(err, Refusal::Other(ref msg) if msg.contains("15 characters")), "{err:?}");
+
+    let (prepared, err) = run(&mut owner, "lab", Some("BAD"));
+    assert!(!prepared, "driver disc must not be prepared when product key is invalid");
+    assert!(matches!(err, Refusal::Other(ref msg) if msg.contains("product key")), "{err:?}");
+
+    // Control: valid answers reach driver disc preparation and report the corrupt Media file.
+    let (prepared, err) = run(&mut owner, "lab", None);
+    assert!(prepared, "valid answers should proceed to driver disc preparation");
+    assert!(matches!(err, Refusal::Other(ref msg) if msg.contains("VirtIO driver disc")), "{err:?}");
     assert!(owner.get(id).unwrap().disk.is_none());
 }
 

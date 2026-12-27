@@ -1,7 +1,7 @@
 //! Local stdio MCP server. Only the launching user can select the library or enable writes.
-use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use boxcraft_engine::{
     Control, Definition, Frame, Host, LiveSession, MachineId, Manager, SnapshotAction, catalog, plan_install,
@@ -18,11 +18,66 @@ mod tests;
 const INVENTORY: &str = "boxcraft://machines";
 const CATALOG: &str = "boxcraft://installers";
 const INFO: Info =
-    Info { name: "boxcraft", title: "BoxCraft", version: env!("CARGO_PKG_VERSION"), max_line: 64 * 1024 };
+    Info { name: "boxcraft", title: "BoxCraft", version: boxcraft_engine::BUILD_VERSION, max_line: 64 * 1024 };
 
 enum Output {
     Json(Value),
     Frame(Frame),
+}
+
+#[derive(Clone, Default)]
+struct SessionCleanup {
+    library: Option<PathBuf>,
+    downloads: Arc<download::Downloads>,
+    /// Live guests are children of this process and end with it, as they end with `boxcraft-cli live`.
+    lives: Arc<Mutex<Vec<(MachineId, LiveSession)>>>,
+}
+
+impl SessionCleanup {
+    fn new(library: Option<PathBuf>) -> Self {
+        Self { library, downloads: Default::default(), lives: Default::default() }
+    }
+}
+
+#[cfg(unix)]
+struct TerminationGuard {
+    handle: signal_hook::iterator::Handle,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl TerminationGuard {
+    fn install(cleanup: SessionCleanup) -> io::Result<Self> {
+        Self::install_with(cleanup, |sig| std::process::exit(128 + sig))
+    }
+
+    fn install_with(cleanup: SessionCleanup, on_exit: impl FnOnce(i32) + Send + 'static) -> io::Result<Self> {
+        use signal_hook::consts::signal::{SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT])?;
+        let handle = signals.handle();
+        let worker = std::thread::Builder::new().name("mcp-signal".into()).spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                finish_on_signal(&cleanup, sig, on_exit);
+            }
+        })?;
+        Ok(Self { handle, worker: Some(worker) })
+    }
+}
+
+#[cfg(unix)]
+fn finish_on_signal(cleanup: &SessionCleanup, sig: i32, on_exit: impl FnOnce(i32)) {
+    cleanup.finish();
+    on_exit(sig);
+}
+
+#[cfg(unix)]
+impl Drop for TerminationGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct LibraryTools {
@@ -34,9 +89,7 @@ struct LibraryTools {
     guest_agent: Scope,
     /// The only host folders a tool argument may name a file in.
     roots: Roots,
-    downloads: download::Downloads,
-    /// Live guests are children of this process and end with it, as they end with `boxcraft-cli live`.
-    lives: RefCell<Vec<(MachineId, LiveSession)>>,
+    cleanup: SessionCleanup,
 }
 
 /// What the launching user grants one MCP session.
@@ -88,6 +141,8 @@ pub fn serve(session: Session) -> Result<(), String> {
     })?;
     let mut tools = LibraryTools::new(library, machine, allow_write, allow_capture, input, roots);
     tools.guest_agent = guest_agent;
+    #[cfg(unix)]
+    let _termination = TerminationGuard::install(tools.cleanup.clone()).map_err(|error| error.to_string())?;
     tools.run(io::stdin().lock(), io::stdout().lock()).map_err(|error| error.to_string())
 }
 
@@ -116,17 +171,8 @@ impl LibraryTools {
         input: Scope,
         roots: Roots,
     ) -> Self {
-        Self {
-            library,
-            machine,
-            allow_write,
-            allow_capture,
-            input,
-            guest_agent: Scope::Off,
-            roots,
-            downloads: Default::default(),
-            lives: Default::default(),
-        }
+        let cleanup = SessionCleanup::new(library.clone());
+        Self { library, machine, allow_write, allow_capture, input, guest_agent: Scope::Off, roots, cleanup }
     }
 
     /// Input reaches a guest only under a grant that names its scope, checked again at every call.
@@ -147,7 +193,15 @@ impl LibraryTools {
         }
     }
 
-    fn run(self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    fn run(self, input: impl BufRead, output: impl Write) -> io::Result<()> {
+        let cleanup = self.cleanup.clone();
+        let result = self.answer(input, output);
+        // A client that went away ends the session with an error. What the session started ends all the same.
+        cleanup.finish();
+        result
+    }
+
+    fn answer(self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         let mut server =
             Server::new(INFO, self).with_options(Options { strict_request_ids: true, ..Default::default() });
         while let Some(message) = read_message(&mut input, INFO.max_line)? {
@@ -165,14 +219,17 @@ impl LibraryTools {
                 output.flush()?;
             }
         }
-        server.tools().finish();
         Ok(())
     }
+}
 
+impl SessionCleanup {
     /// End what lives only as long as the session: downloads, which leave no partial file, and live guests.
     fn finish(&self) {
         self.downloads.cancel();
-        for (id, mut session) in self.lives.take() {
+        // Held until every guest has ended: a signal that arrives meanwhile waits here, and only then ends the process.
+        let mut lives = self.lives.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (id, mut session) in lives.drain(..) {
             if matches!(session.try_wait(), Ok(None)) {
                 let _ = session.force_stop();
                 for _ in 0..100 {
@@ -187,7 +244,9 @@ impl LibraryTools {
             }
         }
     }
+}
 
+impl LibraryTools {
     fn inventory(&self) -> Result<Value, String> {
         let manager = Manager::open(self.library.clone()).map_err(|error| error.to_string())?;
         let machines: Vec<_> = manager
@@ -234,7 +293,29 @@ impl LibraryTools {
         let data = match name {
             "host_capabilities" => json!(Host::probe()),
             "list_bridges" => json!(boxcraft_engine::bridging()),
-            "plan_installer" => json!(plan_install(&file("iso", Access::Read)?)?),
+            "list_networks" => {
+                let manager = open()?;
+                let networks: Vec<_> = manager
+                    .networks()
+                    .iter()
+                    .map(|net| {
+                        let machines: Vec<_> = manager
+                            .network_machines(&net.name)
+                            .into_iter()
+                            .filter(|m| self.machine.is_none_or(|only| m.id == only))
+                            .map(|m| json!({"id": m.id, "name": m.config.name}))
+                            .collect();
+                        json!({"network": net, "machines": machines})
+                    })
+                    .collect();
+                json!({"networks": networks})
+            }
+            "list_cpu_models" => json!(boxcraft_engine::cpu_models()),
+            "plan_installer" => {
+                let iso = file("iso", Access::Read)?;
+                let plan = plan_install(&iso)?;
+                boxcraft_engine::installer_plan_report(&iso, plan)
+            }
             "machine_log" => {
                 let id = id()?;
                 let log = open()?.launch_log(id)?;
@@ -256,8 +337,18 @@ impl LibraryTools {
             "guest_tools" => {
                 let id = id()?;
                 let manager = open()?;
-                let guest = &manager.get(id)?.config.guest;
-                json!({"id":id, "guest":guest, "packages":boxcraft_engine::GUEST_PACKAGES, "install":boxcraft_engine::guest_tools(guest), "scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
+                let rollback = manager.driver_rollback_guidance(id)?;
+                let config = &manager.get(id)?.config;
+                let guest = &config.guest;
+                json!({
+                    "id": id,
+                    "guest": guest,
+                    "packages": boxcraft_engine::GUEST_PACKAGES,
+                    "install": boxcraft_engine::guest_tools(guest),
+                    "network_driver": boxcraft_engine::network_driver(id, config),
+                    "rollback": rollback,
+                    "scope": boxcraft_engine::GUEST_TOOLS_SCOPE,
+                })
             }
             "list_machines" => self.inventory()?,
             "installer_catalog" => installers(),
@@ -277,14 +368,22 @@ impl LibraryTools {
             }
             "get_machine" => json!(open()?.get(id()?)?),
             "machine_activity" => {
+                let manager = open()?;
                 let id = id()?;
-                json!({"id":id,"activity":open()?.activity(id)?})
+                manager.get(id)?;
+                json!({"id":id,"activity":manager.activity(id)?})
             }
             "machine_status" => {
                 let manager = open()?;
                 let id = id()?;
                 let machine = manager.get(id)?;
-                json!({"id":id, "state":manager.machine_state(id)?, "install":manager.install_state(id), "disk":machine.disk})
+                let state = manager.machine_state(id)?;
+                let mut status =
+                    json!({"id":id, "state":state, "install":manager.install_state(id), "disk":machine.disk});
+                if manager.is_disposable(id) {
+                    status["disposable"] = json!(true);
+                }
+                status
             }
             "list_snapshots" => {
                 let manager = open()?;
@@ -325,7 +424,7 @@ impl LibraryTools {
                 let log = open()?.serial_log(id)?;
                 json!({"id":id, "lines":log.lines().collect::<Vec<_>>()})
             }
-            "guest_info" | "guest_exec" | "send_file" | "fetch_file" if !self.allow_guest_agent() => {
+            "guest_info" | "guest_exec" | "send_file" | "fetch_file" | "fetch_dir" if !self.allow_guest_agent() => {
                 return Err("The guest agent is disabled".into());
             }
             "guest_info" => json!(open()?.guest_info(id()?)?),
@@ -354,6 +453,13 @@ impl LibraryTools {
                 let destination = file("file", Access::Write)?;
                 let guest_path = args["guest_path"].as_str().ok_or("Missing guest_path")?;
                 json!({"bytes":open()?.fetch_file(id, guest_path, &destination)?, "file":destination})
+            }
+            "fetch_dir" => {
+                let id = id()?;
+                let destination = file("directory", Access::Write)?;
+                let guest_path = args["guest_path"].as_str().ok_or("Missing guest_path")?;
+                let fetched = open()?.fetch_dir(id, guest_path, &destination)?;
+                json!({"files":fetched.files, "directories":fetched.directories, "bytes":fetched.bytes, "directory":destination})
             }
             "send_key" | "type_text" | "serial_send" | "click" | "drag" | "scroll" if !self.allow_input() => {
                 return Err("Guest input is disabled".into());
@@ -417,8 +523,70 @@ impl LibraryTools {
             }
             // Check the grant at execution too, independently of advertised schemas.
             _ if !self.allow_write => return Err("This session is read-only".into()),
-            "create_machine" | "clone_machine" | "restore_kept_disk" if self.machine.is_some() => {
-                return Err("Machine creation is disabled in single-machine sessions".into());
+            "create_machine" | "clone_machine" | "restore_kept_disk" | "create_network" | "edit_network"
+            | "set_network_active" | "delete_network"
+                if self.machine.is_some() =>
+            {
+                return Err(
+                    "Library-wide creation and network management are disabled in single-machine sessions".into()
+                );
+            }
+            "create_network" => {
+                let name = args["name"].as_str().ok_or("Missing name")?.to_owned();
+                let mode: boxcraft_engine::VirtualNetworkMode = args["mode"].as_str().ok_or("Missing mode")?.parse()?;
+                let opt = |key: &str| args[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                let active = args["active"].as_bool().unwrap_or(true);
+                let net = open()?.create_network(boxcraft_engine::VirtualNetwork {
+                    name,
+                    mode,
+                    ipv4_subnet: opt("ipv4_subnet"),
+                    dhcp_start: opt("dhcp_start"),
+                    ipv6_subnet: opt("ipv6_subnet"),
+                    dns_domain: opt("dns_domain"),
+                    active,
+                })?;
+                json!(net)
+            }
+            "edit_network" => {
+                let name = args["name"].as_str().ok_or("Missing name")?;
+                let mut manager = open()?;
+                let current =
+                    manager.network(name).cloned().ok_or_else(|| format!("Virtual network {name} was not found"))?;
+                let mode = match args["mode"].as_str() {
+                    Some(text) => text.parse()?,
+                    None => current.mode,
+                };
+                let patch = |key: &str, existing: Option<String>| match &args[key] {
+                    Value::Null => existing,
+                    Value::String(s) if s.is_empty() => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => existing,
+                };
+                let updated = boxcraft_engine::VirtualNetwork {
+                    name: args["rename"].as_str().filter(|s| !s.is_empty()).map_or(current.name, str::to_owned),
+                    mode,
+                    ipv4_subnet: patch("ipv4_subnet", current.ipv4_subnet),
+                    dhcp_start: patch("dhcp_start", current.dhcp_start),
+                    ipv6_subnet: patch("ipv6_subnet", current.ipv6_subnet),
+                    dns_domain: patch("dns_domain", current.dns_domain),
+                    active: current.active,
+                };
+                json!(manager.update_network(name, updated)?)
+            }
+            "set_network_active" => {
+                let name = args["name"].as_str().ok_or("Missing name")?;
+                let active = args["active"].as_bool().ok_or("Missing active")?;
+                json!(open()?.set_network_active(name, active)?)
+            }
+            "delete_network" => {
+                let name = args["name"].as_str().ok_or("Missing name")?;
+                if args["confirm"] != true {
+                    return Err(
+                        "Deleting a virtual network cannot be undone. Obtain approval and set confirm to true.".into(),
+                    );
+                }
+                open()?.delete_network(name)?;
+                json!({"deleted": name})
             }
             "restore_kept_disk" => {
                 let name = args["name"].as_str().map(str::to_owned);
@@ -432,7 +600,7 @@ impl LibraryTools {
                 };
                 for (key, value) in args.as_object().ok_or("Expected machine settings")? {
                     if key != "iso" {
-                        config[key] = value.clone();
+                        apply_setting(&mut config, key, value);
                     }
                 }
                 let mut manager = open()?;
@@ -452,17 +620,27 @@ impl LibraryTools {
                 for (key, value) in args.as_object().ok_or("Expected machine settings")? {
                     match key.as_str() {
                         "id" => {}
-                        key if schema::EDITABLE.contains(&key) => config[key] = value.clone(),
+                        key if schema::EDITABLE.contains(&key) => apply_setting(&mut config, key, value),
                         _ => return Err(format!("{key} cannot be changed with edit_machine").into()),
                     }
                 }
-                manager.update(id, serde_json::from_value(config)?)?;
+                let mut updated: Definition = serde_json::from_value(config)?;
+                if !updated.sound {
+                    updated.microphone = false;
+                }
+                manager.update(id, updated)?;
                 json!(manager.get(id)?)
             }
             "clone_machine" => {
                 let id = id()?;
+                let name = args["name"].as_str().ok_or("Missing name")?.to_owned();
+                let mode = if args["with_snapshots"] == true {
+                    boxcraft_engine::CloneMode::FullHistory
+                } else {
+                    boxcraft_engine::CloneMode::CurrentState
+                };
                 let mut manager = open()?;
-                let copy = manager.clone_machine(id, args["name"].as_str().ok_or("Missing name")?.to_owned())?;
+                let copy = manager.clone_machine_with_mode(id, name, mode)?;
                 json!(manager.get(copy)?)
             }
             "resize_disk" => {
@@ -648,18 +826,34 @@ impl LibraryTools {
                     Value::Null => None,
                     _ => Some(file("installer", Access::Read)?),
                 };
-                let manager = open()?;
-                // A suspended machine does not boot: its saved memory is loaded, as the CLI reports it.
-                let boot = match (manager.is_suspended(id), &installer) {
-                    (true, _) => "saved state",
-                    (false, Some(_)) => "installer",
-                    (false, None) => "disk",
+                let disposable = match &args["disposable"] {
+                    Value::Null => false,
+                    Value::Bool(flag) => *flag,
+                    _ => return Err("disposable must be a boolean".into()),
                 };
-                let session = manager.start(id, installer.as_deref(), &Default::default())?;
-                let mut result = json!({"id":id, "requested":"start", "boot":boot});
-                if let Some(notice) = session.notice() {
-                    result["notice"] = json!(notice);
+                if disposable && installer.is_some() {
+                    return Err("disposable cannot be combined with installer".into());
                 }
+                let manager = open()?;
+                manager.get(id)?;
+                // A suspended machine does not boot: its saved memory is loaded, as the CLI reports it.
+                let boot = match (disposable, manager.is_suspended(id), &installer) {
+                    (true, ..) => "disposable",
+                    (false, true, _) => "saved state",
+                    (false, false, Some(_)) => "installer",
+                    (false, false, None) => "disk",
+                };
+                let session = if disposable {
+                    manager.start_disposable(id, &Default::default())?
+                } else {
+                    manager.start(id, installer.as_deref(), &Default::default())?
+                };
+                let mut result = json!({"id":id, "requested":"start", "boot":boot});
+                if disposable {
+                    result["disposable"] = json!(true);
+                }
+                let win_notice = windows_qemu_session_notice(cfg!(target_os = "windows"), manager.disk_engine(id));
+                attach_start_notices(&mut result, session.notice(), win_notice);
                 result
             }
             "start_live" => {
@@ -672,9 +866,10 @@ impl LibraryTools {
                 // A headless QEMU guest answers by machine ID. A host that has only its provider's own
                 // console window for a live guest gives this session nothing to see or press.
                 let reachable = manager.is_running(id);
-                let mut lives = self.lives.borrow_mut();
+                let mut lives = self.cleanup.lives.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 lives.retain_mut(|(_, session)| matches!(session.try_wait(), Ok(None)));
                 lives.push((id, session));
+                drop(lives);
                 let mut started = json!({"id":id, "requested":"live", "ends_with_session":true, "reachable":reachable});
                 if !reachable {
                     started["note"] = json!(
@@ -689,14 +884,16 @@ impl LibraryTools {
                     Value::Null => self.roots.write().first().cloned().ok_or("No write root was given")?,
                     _ => file("directory", Access::Write)?,
                 };
-                self.downloads.follow(image, &directory)?
+                self.cleanup.downloads.follow(image, &directory)?
             }
             "power" => {
                 let id = id()?;
                 let control = match args["action"].as_str() {
                     // Not a console control: QEMU saves the guest's memory and then stops.
                     Some("suspend") => {
-                        open()?.suspend(id)?;
+                        let manager = open()?;
+                        manager.get(id)?;
+                        manager.suspend(id)?;
                         return Ok(Output::Json(json!({"id":id, "requested":"suspend"})));
                     }
                     Some("pause") => Control::Pause,
@@ -712,6 +909,7 @@ impl LibraryTools {
                     _ => return Err("Unknown power action".into()),
                 };
                 let manager = open()?;
+                manager.get(id)?;
                 manager.control(id, control.clone())?;
                 let mut done = json!({"id":id, "requested":args["action"]});
                 // A paused guest's clock stood still. Say whether it was corrected, as `power resume` does.
@@ -779,7 +977,7 @@ fn install(
         .guided_install(id, &request, &mut |report| {
             match report {
                 Report::Notice(notice) => notes.push(notice.to_owned()),
-                Report::DriversLeftOut => notes.push("The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see guest_tools.".into()),
+                Report::DriversLeftOut(without) => notes.push(format!("{without}: see guest_tools.")),
                 Report::PreparingDrivers | Report::DriverPhase(_) | Report::Phase(_) => {}
             }
             true
@@ -795,7 +993,6 @@ fn install(
             Refusal::WindowsOnly => {
                 "edition, product_key, accept_license, unverified_media and no_virtio_drivers apply to Windows media only: leave them out or false".into()
             }
-            Refusal::DriversNotNeeded => "no_virtio_drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into(),
             Refusal::Other(reason) => reason,
         })?;
     // The guest runs on without this process, as after `start_machine`.
@@ -807,8 +1004,82 @@ fn install(
     Ok(done)
 }
 
+/// Apply one flat MCP setting onto the serialized `Definition` JSON object.
+fn apply_setting(config: &mut Value, key: &str, value: &Value) {
+    match key {
+        "cpu_model" => {
+            let proc = config
+                .as_object_mut()
+                .and_then(|obj| obj.entry("processor").or_insert_with(|| json!({})).as_object_mut());
+            if let Some(proc) = proc {
+                proc.insert("model".into(), value.clone());
+            }
+        }
+        "cpu_mitigations" => {
+            let proc = config
+                .as_object_mut()
+                .and_then(|obj| obj.entry("processor").or_insert_with(|| json!({})).as_object_mut());
+            if let Some(proc) = proc {
+                proc.insert("mitigations".into(), value.clone());
+            }
+        }
+        _ => config[key] = value.clone(),
+    }
+}
+
+fn windows_qemu_session_notice(is_windows: bool, engine: Option<boxcraft_engine::DiskEngine>) -> Option<&'static str> {
+    (is_windows && engine == Some(boxcraft_engine::DiskEngine::Qemu)).then_some(
+        "On Windows, QEMU guests stop when the MCP or REST server ends. Shut the guest down before stopping the server.",
+    )
+}
+
+fn attach_start_notices(result: &mut Value, session_notice: Option<&str>, windows_qemu_notice: Option<&str>) {
+    if windows_qemu_notice.is_some() {
+        result["ends_with_session"] = json!(true);
+    }
+    let combined = match (session_notice, windows_qemu_notice) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a.to_owned()),
+        (None, Some(b)) => Some(b.to_owned()),
+        (None, None) => None,
+    };
+    if let Some(notice) = combined {
+        result["notice"] = json!(notice);
+    }
+}
+
+#[test]
+fn start_machine_reports_windows_qemu_session_lifetime_and_merges_notices() {
+    use boxcraft_engine::DiskEngine;
+    assert!(windows_qemu_session_notice(true, Some(DiskEngine::Qemu)).is_some());
+    assert!(windows_qemu_session_notice(true, Some(DiskEngine::HyperV)).is_none());
+    assert!(windows_qemu_session_notice(false, Some(DiskEngine::Qemu)).is_none());
+    assert!(windows_qemu_session_notice(true, None).is_none());
+
+    let mut plain = json!({"id": "1", "requested": "start"});
+    attach_start_notices(&mut plain, None, None);
+    assert!(plain.get("ends_with_session").is_none() && plain.get("notice").is_none());
+
+    let mut win_only = json!({"id": "1", "requested": "start"});
+    let win_msg = windows_qemu_session_notice(true, Some(DiskEngine::Qemu));
+    attach_start_notices(&mut win_only, None, win_msg);
+    assert_eq!(win_only["ends_with_session"], json!(true));
+    assert!(win_only["notice"].as_str().unwrap().contains("Windows"));
+
+    let mut both = json!({"id": "1", "requested": "start"});
+    attach_start_notices(&mut both, Some("NAT note."), win_msg);
+    assert_eq!(both["ends_with_session"], json!(true));
+    let merged = both["notice"].as_str().unwrap();
+    assert!(merged.contains("NAT note.") && merged.contains("Windows"), "{merged}");
+
+    let mut session_only = json!({"id": "1", "requested": "start"});
+    attach_start_notices(&mut session_only, Some("DNS note."), None);
+    assert!(session_only.get("ends_with_session").is_none());
+    assert_eq!(session_only["notice"], json!("DNS note."));
+}
+
 fn installers() -> Value {
-    json!({"installers":catalog::IMAGES})
+    json!({"installers": catalog::IMAGES, "rolling_installers": catalog::ROLLING_INSTALLERS})
 }
 
 fn image(frame: Frame) -> Result<Value, Box<dyn std::error::Error>> {
@@ -863,7 +1134,18 @@ impl Tools for LibraryTools {
             schema::definitions(self.allow_write, self.allow_capture, self.allow_input(), self.allow_guest_agent());
         if self.machine.is_some() {
             tools.retain(|tool| {
-                !matches!(tool["name"].as_str(), Some("create_machine" | "clone_machine" | "restore_kept_disk"))
+                !matches!(
+                    tool["name"].as_str(),
+                    Some(
+                        "create_machine"
+                            | "clone_machine"
+                            | "restore_kept_disk"
+                            | "create_network"
+                            | "edit_network"
+                            | "set_network_active"
+                            | "delete_network"
+                    )
+                )
             });
         }
         tools

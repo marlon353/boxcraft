@@ -424,6 +424,13 @@ impl Manager {
         for (id, saved) in floppy {
             add(id, saved.image, "saved floppy", state(id));
         }
+        let saved_kernels = media::all_kernels(&self.path).unwrap_or_else(|error| {
+            notes.push(format!("The saved boot kernels could not be read. {error}"));
+            Default::default()
+        });
+        for (id, path) in saved_kernels {
+            add(id, path, "saved kernel", state(id));
+        }
         for (id, path) in session {
             add(*id, path.clone(), "chosen disc", state(*id));
         }
@@ -725,6 +732,8 @@ impl Manager {
                     ),
                     state => format!("Used by {}{others}, which is {state}. Power it off first.", user.name),
                 })
+            } else if catalog::is_downloading(&path) {
+                Some("Part of a download that is still running. Cancel the download or let it finish first.".into())
             } else {
                 None
             };
@@ -1147,6 +1156,8 @@ mod tests {
         let refused = item(&manager.media_inventory(&[]), &named_folder).kept_because.clone().unwrap();
         assert!(refused.contains("in use"), "{refused}");
         assert!(manager.delete_kept_disk(named).is_err() && named_folder.join("disk.raw").is_file());
+        // Unlocked first, for the reason given in the trash test below.
+        held.unlock().unwrap();
         drop(held);
 
         for (id, folder) in [(named, &named_folder), (bare, &bare_folder)] {
@@ -1169,6 +1180,37 @@ mod tests {
         // Once the machine lets go of it, the same request deletes it.
         manager.remove_media_file("used.iso", &[]).unwrap();
         assert!(!used.exists());
+    }
+
+    #[test]
+    fn a_running_download_is_kept_and_an_interrupted_one_can_be_deleted() {
+        let (_tmp, manager) = library();
+        // What the catalog downloader keeps in the folder: the bytes so far and the file it holds locked.
+        let part = media(&manager, "alpine.iso.4096.part", 64);
+        let claim = media(&manager, "alpine.iso.boxcraft-lock", 0);
+        let direct = media(&manager, "own.iso.boxcraft-partial", 64);
+        let other = media(&manager, "debian.iso.4096.part", 64);
+        let held = [&claim, &direct].map(|path| {
+            let file = fs::File::open(path).unwrap();
+            file.lock().unwrap();
+            file
+        });
+        let listed = manager.media_inventory(&[]);
+        for path in [&part, &claim, &direct] {
+            assert!(!item(&listed, path).deletable(), "{}", path.display());
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let refused = manager.remove_media_file(name, &[]).unwrap_err();
+            assert!(refused.contains("download") && path.exists(), "{refused}");
+        }
+        assert!(item(&listed, &other).deletable(), "nothing downloads this one");
+        // Once the download has stopped, what it left can go. Unlocked first, because a process that another test
+        // starts can hold a copy of the open files for a moment.
+        held.iter().for_each(|file| file.unlock().unwrap());
+        drop(held);
+        for name in ["alpine.iso.4096.part", "own.iso.boxcraft-partial"] {
+            manager.remove_media_file(name, &[]).unwrap();
+        }
+        assert!(!part.exists() && !direct.exists());
     }
 
     #[test]
@@ -1277,7 +1319,33 @@ mod tests {
         assert_eq!(counts, [before(&folder), before(&held), before(&again)]);
         assert!(folder.join("captures/a.pcap").is_file() && folder.join("disk.qcow2").is_file());
         fs::set_permissions(folder.join("captures"), fs::Permissions::from_mode(0o700)).unwrap();
+        // A process another test starts can hold a copy of the open file until its `exec`. Closing ours would
+        // leave the lock with that copy, unlocking does not.
+        lock.unlock().unwrap();
         drop(lock);
         assert!(manager.empty_trash(Some(busy)).unwrap()[0].deleted);
+    }
+
+    #[test]
+    fn saved_boot_kernel_in_media_folder_is_tracked_and_refused_for_deletion() {
+        let (_tmp, mut manager) = library();
+        let id = manager.create(Definition { name: "KernelLab".into(), ..Default::default() }).unwrap();
+        let media = manager.media_folder();
+        fs::create_dir_all(&media).unwrap();
+        let kernel = media.join("vmlinuz");
+        fs::write(&kernel, b"fake-kernel").unwrap();
+        media::set_kernel(manager.path(), id, Some(&kernel)).unwrap();
+
+        let inv = manager.media_inventory(&[]);
+        let listed = item(&inv, &kernel);
+        assert_eq!(listed.used_by.len(), 1);
+        assert_eq!(listed.used_by[0].role, "saved kernel");
+        let refused = manager.remove_media_file("vmlinuz", &[]).unwrap_err();
+        assert!(refused.contains("saved kernel") && refused.contains("Nothing was deleted"), "{refused}");
+        assert!(kernel.is_file());
+
+        media::set_kernel(manager.path(), id, None).unwrap();
+        manager.remove_media_file("vmlinuz", &[]).unwrap();
+        assert!(!kernel.exists());
     }
 }

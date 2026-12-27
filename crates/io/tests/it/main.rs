@@ -1,3 +1,5 @@
+mod resilience;
+
 use boxcraft_io::inspect;
 use std::fs;
 

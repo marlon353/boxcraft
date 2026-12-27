@@ -1,6 +1,6 @@
 //! Separately administered SSH host; never mix its machines with the local library.
 //! Either a BoxCraft provider or, when none answers, a node read through its own `pvesh`.
-use super::{action, caption, heading, problem, section};
+use super::{action, caption, gaps, heading, problem, section, space};
 use boxcraft_engine::{Machine, MachineId};
 use boxcraft_provider::pve::{NOT_OFFERED, Node, NodeMachine, State, VmId};
 use boxcraft_provider::{
@@ -10,11 +10,12 @@ use boxcraft_provider::{
 use craft_theme::{TypeRole, Variant};
 use craft_ui::buttons::Button;
 use craft_ui::choice::Checkbox;
-use craft_ui::contract::{Bind, Props as _, Show as _, Sizing};
+use craft_ui::contract::{Bind, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
 use craft_ui::display::Text;
+use craft_ui::layout_components::Stack;
 use craft_ui::runtime::focus::FocusRequest;
 use craft_ui::text::TextField;
-use egui::{Context, ScrollArea, Ui};
+use egui::{Context, Ui};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -265,86 +266,82 @@ impl Page {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(18).show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(760.));
-                if action(ui, "Back to this computer", "arrow_left_fixed", Variant::GHOST) {
-                    self.close();
-                    return;
-                }
-                ui.add_space(12.);
-                heading(ui, "Remote host");
-                caption(ui, "View another computer’s machines over SSH: a BoxCraft library, or a node that answers pvesh. Local machines are unchanged.");
-                ui.add_space(10.);
-                let busy = self.pending.is_some();
-                let draining = self.pending.as_ref().is_some_and(|pending| pending.generation != self.generation);
-                let before = self.alias.clone();
-                // The field asks the framework for the keyboard once. A fill-sized field takes all the room it is given.
-                let focus = self.focus_alias && (!busy || draining);
-                self.focus_alias &= !focus;
-                let field = ui
-                    .allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-                        let field = TextField::new("SSH host or alias", Bind::bound(&mut self.alias))
-                            .placeholder("user@host or SSH alias")
-                            .sizing(Sizing::Fill)
-                            .enabled(!busy || draining)
-                            .submits();
-                        if focus { field.request_focus(FocusRequest::Take) } else { field }.show(ui)
-                    })
-                    .inner;
-                if before != self.alias {
-                    self.connected = None;
-                    self.node = None;
-                    self.error = None;
-                    self.offer_setup = false;
-                    self.notice = None;
-                }
-                caption(ui, "Configure SSH and verify the host key before connecting.");
-                ui.add_space(super::gaps(ui).inline);
-                let enter = field.submitted;
-                let ready = !busy && !self.alias.trim().is_empty();
-                if Button::new(if self.connected.is_some() || self.node.is_some() { "Refresh" } else { "Connect" })
-                    .variant(Variant::PRIMARY)
-                    .enabled(ready)
-                    .show(ui)
-                    .clicked()
-                    || (enter && ready)
+        Stack::new().fill().pad(Pad::Roomy).scroll(Scroll::vertical()).show(ui, |ui, _| {
+            ui.set_max_width(ui.available_width().min(760.));
+            if action(ui, "Back to this computer", "arrow_left_fixed", Variant::GHOST) {
+                self.close();
+                return;
+            }
+            ui.add_space(space(ui).pad.regular);
+            heading(ui, "Remote host");
+            caption(ui, "View another computer’s machines over SSH: a BoxCraft library, or a node that answers pvesh. Local machines are unchanged.");
+            ui.add_space(gaps(ui).item);
+            let busy = self.pending.is_some();
+            let draining = self.pending.as_ref().is_some_and(|pending| pending.generation != self.generation);
+            let before = self.alias.clone();
+            // The field asks the framework for the keyboard once.
+            let focus = !ui.is_sizing_pass() && self.focus_alias && (!busy || draining);
+            if focus {
+                self.focus_alias = false;
+            }
+            let field = TextField::new("SSH host or alias", Bind::bound(&mut self.alias))
+                .placeholder("user@host or SSH alias")
+                .sizing(Sizing::FillWidth)
+                .enabled(!busy || draining)
+                .submits();
+            let field = if focus { field.request_focus(FocusRequest::Take) } else { field }.show(ui);
+            if before != self.alias {
+                self.connected = None;
+                self.node = None;
+                self.error = None;
+                self.offer_setup = false;
+                self.notice = None;
+            }
+            caption(ui, "Configure SSH and verify the host key before connecting.");
+            ui.add_space(gaps(ui).inline);
+            let enter = field.submitted;
+            let ready = !busy && !self.alias.trim().is_empty();
+            if Button::new(if self.connected.is_some() || self.node.is_some() { "Refresh" } else { "Connect" })
+                .variant(Variant::PRIMARY)
+                .enabled(ready)
+                .show(ui)
+                .clicked()
+                || (enter && ready)
+            {
+                self.connect(ui.ctx());
+            }
+            ui.add_space(gaps(ui).inline);
+            if draining {
+                caption(ui, "The previous connection is closing. You can enter a different host now.");
+            } else if busy {
+                caption(ui, "Waiting for the SSH host… Returning to this computer does not cancel a request.");
+            }
+            if let Some(error) = &self.error {
+                problem(ui, error);
+                if self.offer_setup
+                    && Button::new("Open the setup guide").variant(Variant::SECONDARY).show(ui).clicked()
                 {
-                    self.connect(ui.ctx());
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(SETUP));
                 }
-                ui.add_space(super::gaps(ui).inline);
-                if draining {
-                    caption(ui, "The previous connection is closing. You can enter a different host now.");
-                } else if busy {
-                    caption(ui, "Waiting for the SSH host… Returning to this computer does not cancel a request.");
+                if let Some(command) = diagnostics_command(&self.alias) {
+                    caption(ui, &format!("To see what SSH reported, run: {command}"));
                 }
-                if let Some(error) = &self.error {
-                    problem(ui, error);
-                    if self.offer_setup
-                        && Button::new("Open the setup guide").variant(Variant::SECONDARY).show(ui).clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(SETUP));
-                    }
-                    if let Some(command) = diagnostics_command(&self.alias) {
-                        caption(ui, &format!("To see what SSH reported, run: {command}"));
-                    }
+            }
+            if let Some(notice) = &self.notice {
+                Text::new(notice.clone()).show(ui);
+            }
+            if let Some(host) = &self.connected {
+                ui.add_space(space(ui).inset.page_gap);
+                if let Some(intent) = host.show(ui, busy) {
+                    self.dispatch(ui.ctx(), intent);
                 }
-                if let Some(notice) = &self.notice {
-                    Text::new(notice.clone()).show(ui);
+            }
+            if let Some(host) = &mut self.node {
+                ui.add_space(space(ui).inset.page_gap);
+                if let Some(intent) = host.show(ui, busy) {
+                    self.dispatch(ui.ctx(), intent);
                 }
-                if let Some(host) = &self.connected {
-                    ui.add_space(15.);
-                    if let Some(intent) = host.show(ui, busy) {
-                        self.dispatch(ui.ctx(), intent);
-                    }
-                }
-                if let Some(host) = &mut self.node {
-                    ui.add_space(15.);
-                    if let Some(intent) = host.show(ui, busy) {
-                        self.dispatch(ui.ctx(), intent);
-                    }
-                }
-            });
+            }
         });
     }
 }
@@ -418,7 +415,7 @@ impl NodeHost {
             ui,
             "Off until you turn it on, and off again after Refresh or leaving this page. The node’s own permissions for the SSH account still apply.",
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Remote machines");
         if self.machines.is_empty() {
             caption(ui, "No remote machines.");
@@ -427,7 +424,7 @@ impl NodeHost {
         let now = Instant::now();
         for machine in &self.machines {
             ui.push_id(machine.id, |ui| {
-                egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+                Stack::new().fill_width().pad(Pad::Control).show(ui, |ui, _| {
                     let number = format!("VM {}", machine.id);
                     Text::new(machine.name.clone().unwrap_or_else(|| number.clone())).role(TypeRole::Title).show(ui);
                     // Only what the node reported: a missing member leaves its part out.
@@ -476,11 +473,15 @@ impl NodeHost {
 }
 
 impl Connected {
+    fn supports_controls(&self) -> bool {
+        let grants = &self.report.operations;
+        grants.managed_state && (grants.start_from_disk || grants.power)
+    }
+
     fn controls(&self, id: MachineId, now: Instant) -> &[RemoteControl] {
         use RemoteControl::{Pause, Resume, Shutdown, Start};
-        let info = &self.report.host;
         let grants = &self.report.operations;
-        if info.os != "linux" || info.arch != "x86_64" || !grants.managed_state {
+        if !grants.managed_state {
             return &[];
         }
         let Some(checked) = &self.checked else { return &[] };
@@ -488,8 +489,10 @@ impl Connected {
             return &[];
         }
         match checked.status.state.as_deref() {
-            // Starting a suspended guest resumes it.
-            Some("off" | "suspended") if checked.status.disk.is_some() && grants.start_from_disk => &[Start],
+            // Starting a suspended guest resumes it; an interrupted guest is stopped and can start again.
+            Some("off" | "interrupted" | "suspended") if checked.status.disk.is_some() && grants.start_from_disk => {
+                &[Start]
+            }
             Some("running") if grants.power => &[Pause, Shutdown],
             Some("paused") if grants.power => &[Resume],
             _ => &[],
@@ -519,11 +522,7 @@ impl Connected {
         );
         caption(
             ui,
-            if info.os == "linux"
-                && info.arch == "x86_64"
-                && self.report.operations.managed_state
-                && (self.report.operations.start_from_disk || self.report.operations.power)
-            {
+            if self.supports_controls() {
                 "Check a machine’s status to see which remote controls are available."
             } else {
                 "This provider is read-only in the desktop."
@@ -532,7 +531,7 @@ impl Connected {
         if !self.report.operations.managed_state {
             caption(ui, "This provider reports definitions but not live VM state.");
         }
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Remote machines");
         if self.machines.is_empty() {
             caption(ui, "No remote machines.");
@@ -541,7 +540,7 @@ impl Connected {
         let now = Instant::now();
         for machine in &self.machines {
             ui.push_id(machine.id, |ui| {
-                egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+                Stack::new().fill_width().pad(Pad::Control).show(ui, |ui, _| {
                     Text::new(machine.config.name.clone()).role(TypeRole::Title).show(ui);
                     caption(ui, &machine.config.guest);
                     if self.report.operations.managed_state
@@ -727,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn controls_require_an_explicit_linux_grant_matching_recent_status_and_disk() {
+    fn controls_require_explicit_provider_grants_matching_recent_status_and_disk() {
         use RemoteControl::{Pause, Resume, Shutdown, Start};
         let id = MachineId::new_v4();
         let other = MachineId::new_v4();
@@ -735,20 +734,26 @@ mod tests {
         let now = Instant::now();
         host.checked =
             Some(Checked { status: MachineStatus { id, state: Some("running".into()), disk: None }, at: now });
+        assert!(!host.supports_controls());
         assert!(host.controls(id, now).is_empty(), "read-only provider");
         host.report.operations.power = true;
+        assert!(host.supports_controls());
         assert_eq!(host.controls(id, now), [Pause, Shutdown]);
         assert!(host.controls(other, now).is_empty(), "wrong machine");
         assert!(host.controls(id, now + STATUS_MAX_AGE).is_empty(), "stale status");
         let (target, _) = host.control_target(id, Shutdown, now).unwrap();
         host.destination = "other-host".parse().unwrap();
         assert_eq!(target.as_str(), "example-host");
-        host.report.host.os = "windows".into();
-        assert!(host.controls(id, now).is_empty(), "non-Linux host");
-        host.report.host.os = "linux".into();
+        host.report.operations.managed_state = false;
+        assert!(!host.supports_controls());
+        assert!(host.controls(id, now).is_empty(), "provider without managed state");
+        host.report.operations.managed_state = true;
+        // Opted-in Apple silicon provider gets the same capability-gated controls.
+        host.report.host.os = "macos".into();
         host.report.host.arch = "aarch64".into();
-        assert!(host.controls(id, now).is_empty(), "unsupported architecture");
-        host.report.host.arch = "x86_64".into();
+        host.report.host.backend = "Virtualization.framework".into();
+        assert!(host.supports_controls());
+        assert_eq!(host.controls(id, now), [Pause, Shutdown]);
         host.checked.as_mut().unwrap().status.state = Some("paused".into());
         assert_eq!(host.controls(id, now), [Resume]);
         let status = &mut host.checked.as_mut().unwrap().status;
@@ -758,11 +763,83 @@ mod tests {
         host.checked.as_mut().unwrap().status.disk = Some(boxcraft_engine::Disk {
             id: MachineId::new_v4(),
             gib: 8,
-            architecture: boxcraft_engine::Architecture::X86_64,
-            firmware: boxcraft_engine::Firmware::Bios,
+            architecture: boxcraft_engine::Architecture::Aarch64,
+            firmware: boxcraft_engine::Firmware::Uefi,
         });
         assert_eq!(host.controls(id, now), [Start]);
+        host.checked.as_mut().unwrap().status.state = Some("interrupted".into());
+        assert_eq!(host.controls(id, now), [Start], "interrupted machine with disk should offer Start");
+        host.report.operations.start_from_disk = false;
+        assert!(host.controls(id, now).is_empty(), "interrupted machine without start_from_disk grant");
+        host.report.operations.start_from_disk = true;
+        host.checked.as_mut().unwrap().status.disk = None;
+        assert!(host.controls(id, now).is_empty(), "interrupted machine without disk");
         host.checked.as_mut().unwrap().status.state = None;
         assert!(host.controls(id, now).is_empty(), "unknown state");
+    }
+
+    #[test]
+    fn apple_silicon_provider_shows_controls_when_granted_and_read_only_otherwise() {
+        let id = MachineId::new_v4();
+        let other = MachineId::new_v4();
+        let mut granted = connection(id, other);
+        granted.report.host.os = "macos".into();
+        granted.report.host.arch = "aarch64".into();
+        granted.report.host.backend = "Virtualization.framework".into();
+        granted.report.operations.power = true;
+        granted.report.operations.start_from_disk = true;
+        granted.checked = Some(Checked {
+            status: MachineStatus {
+                id,
+                state: Some("off".into()),
+                disk: Some(boxcraft_engine::Disk {
+                    id: MachineId::new_v4(),
+                    gib: 8,
+                    architecture: boxcraft_engine::Architecture::Aarch64,
+                    firmware: boxcraft_engine::Firmware::Uefi,
+                }),
+            },
+            at: Instant::now(),
+        });
+
+        let mut fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let _ = granted.show(ui, false);
+        });
+        fixture.window(egui::vec2(720., 600.));
+        fixture.settle();
+        let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Check a machine’s status to see which remote controls are available.")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("read-only in the desktop")), "{texts:?}");
+        assert!(fixture.by_label("Start from disk").is_some(), "Start from disk button should be shown");
+
+        // Control: without power/start_from_disk grants, the Apple silicon provider stays read-only.
+        let mut read_only = connection(id, other);
+        read_only.report.host.os = "macos".into();
+        read_only.report.host.arch = "aarch64".into();
+        read_only.report.host.backend = "Virtualization.framework".into();
+        read_only.checked = Some(Checked {
+            status: MachineStatus {
+                id,
+                state: Some("off".into()),
+                disk: Some(boxcraft_engine::Disk {
+                    id: MachineId::new_v4(),
+                    gib: 8,
+                    architecture: boxcraft_engine::Architecture::Aarch64,
+                    firmware: boxcraft_engine::Firmware::Uefi,
+                }),
+            },
+            at: Instant::now(),
+        });
+        let mut ro_fixture = craft_ui::testing::Fixture::new(move |ui| {
+            let _ = read_only.show(ui, false);
+        });
+        ro_fixture.window(egui::vec2(720., 600.));
+        ro_fixture.settle();
+        let ro_texts: Vec<String> = ro_fixture.texts().iter().map(|run| run.text.clone()).collect();
+        assert!(ro_texts.iter().any(|t| t.contains("This provider is read-only in the desktop.")), "{ro_texts:?}");
+        assert!(ro_fixture.by_label("Start from disk").is_none(), "read-only provider must not offer Start from disk");
     }
 }

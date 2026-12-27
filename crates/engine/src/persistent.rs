@@ -22,6 +22,11 @@ impl Manager {
         self.start(id, iso, devices)
     }
 
+    /// Start a QEMU disk guest in disposable mode with the console the desktop draws.
+    pub fn start_desktop_disposable(&self, id: MachineId, devices: &Passthrough) -> Result<LiveSession, String> {
+        self.start_disposable(id, devices)
+    }
+
     /// The disk belongs to the host's own engine, Apple's framework or Hyper-V, and not to QEMU.
     // Hosts without a QEMU or native engine (Linux aarch64, FreeBSD) never ask.
     #[cfg(any(qemu_host, target_os = "windows"))]
@@ -186,6 +191,13 @@ mod qemu {
         assert!(check_guided_disk(recipe, 9).is_ok());
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LaunchMode {
+        Normal,
+        DiscPrompt,
+        Pxe,
+    }
+
     impl Manager {
         pub(crate) fn instance(&self, id: MachineId) -> Result<Instance, String> {
             if let Some(live) = self.live_instance(id) {
@@ -243,6 +255,114 @@ mod qemu {
             let busy = self.native_disk(id) && self.live_instance(id).is_none() && self.native_running(id).ok()?;
             self.disk_dir(id).ok().filter(|_| busy)
         }
+        /// Replace the saved host USB passthrough devices for a powered-off machine.
+        pub fn set_usb_devices(&mut self, id: MachineId, devices: Vec<crate::UsbDevice>) -> Result<(), crate::Error> {
+            let mut config = self.get(id)?.config.clone();
+            config.usb_devices = devices.into_iter().map(|d| d.normalized()).collect();
+            self.update(id, config)
+        }
+        /// Host USB devices held by other running QEMU guests in this library: `(device_id, machine_name)`.
+        pub(crate) fn held_usb_by_others(&self, exclude: MachineId) -> Result<Vec<(String, String)>, String> {
+            let mut held = Vec::new();
+            for machine in self.machines() {
+                if machine.id == exclude || machine.disk.is_none() {
+                    continue;
+                }
+                if let Ok(instance) = self.instance(machine.id)
+                    && instance.running()
+                {
+                    let list = instance.attached_usb().map_err(|err| {
+                        format!("could not check USB devices attached to {} ({err})", machine.config.name)
+                    })?;
+                    for item in list {
+                        held.push((item.device_id, machine.config.name.clone()));
+                    }
+                }
+            }
+            Ok(held)
+        }
+        pub(crate) fn apply_held_usb(
+            &self,
+            id: MachineId,
+            config: &crate::Definition,
+            devices: &crate::Passthrough,
+        ) -> Result<crate::Passthrough, String> {
+            let mut with_held = devices.clone();
+            if devices.usb.is_none() && config.usb_devices.is_empty() {
+                return Ok(with_held);
+            }
+            match self.held_usb_by_others(id) {
+                Ok(held) => with_held.held_usb = held,
+                Err(err) if devices.usb.is_some() => return Err(err),
+                Err(err) => with_held.held_usb_error = Some(err),
+            }
+            Ok(with_held)
+        }
+        /// Host USB devices currently attached to a running QEMU disk guest.
+        pub fn attached_usb(&self, id: MachineId) -> Result<Vec<crate::AttachedUsb>, String> {
+            let _ = self.get(id).map_err(|e| e.to_string())?;
+            let Ok(instance) = self.instance(id) else {
+                return Ok(Vec::new());
+            };
+            instance.attached_usb()
+        }
+        /// Current running QEMU session token for binding asynchronous UI USB requests to one session.
+        pub fn usb_session_token(&self, id: MachineId) -> Option<MachineId> {
+            self.instance(id).ok().map(|instance| instance.token())
+        }
+        /// Attach a host USB device to a running QEMU disk guest on Linux x86-64 via QMP `device_add`.
+        pub fn attach_usb(&self, id: MachineId, query: &str) -> Result<crate::AttachedUsb, String> {
+            self.attach_usb_for_session(id, None, query)
+        }
+        /// Attach a host USB device only if `session` (when provided) still matches the active guest session.
+        pub fn attach_usb_for_session(
+            &self,
+            id: MachineId,
+            session: Option<MachineId>,
+            query: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into());
+            }
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            let instance = self.instance(id)?;
+            if session.is_some_and(|expected| instance.token() != expected) {
+                return Err("This guest session ended before the USB attach request ran.".into());
+            }
+            let inventory = crate::devices();
+            let held = self.held_usb_by_others(id)?;
+            let device = crate::match_host_usb_excluding(query, &inventory, &held)?;
+            let saved_id = machine.config.usb_devices.iter().find_map(|rule| {
+                let ids_match = device.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
+                    && device.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product));
+                let loc_match = match (rule.bus, &rule.port) {
+                    (Some(b), Some(p)) => device.bus == Some(b) && device.port.as_deref() == Some(p.as_str()),
+                    _ => true,
+                };
+                (ids_match && loc_match).then(|| rule.qdev_id())
+            });
+            instance.attach_usb(device, saved_id.as_deref())
+        }
+        /// Detach a host USB device from a running QEMU disk guest on Linux x86-64 via QMP `device_del`.
+        pub fn detach_usb(&self, id: MachineId, device_ref: &str) -> Result<crate::AttachedUsb, String> {
+            self.detach_usb_for_session(id, None, device_ref)
+        }
+        /// Detach a host USB device only if `session` (when provided) still matches the active guest session.
+        pub fn detach_usb_for_session(
+            &self,
+            id: MachineId,
+            session: Option<MachineId>,
+            device_ref: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into());
+            }
+            let instance = self.instance(id)?;
+            if session.is_some_and(|expected| instance.token() != expected) {
+                return Err("This guest session ended before the USB detach request ran.".into());
+            }
+            instance.detach_usb(device_ref)
+        }
         pub fn activity(&self, id: MachineId) -> Result<crate::Activity, String> {
             self.instance(id)?.activity()
         }
@@ -268,6 +388,13 @@ mod qemu {
                 return Err("No disk attached".into());
             }
             managed::log::read(&self.disk_dir(id)?, id)
+        }
+        /// Read existing troubleshooting logs without recording or rotating stop entries.
+        pub(crate) fn launch_log_read_only(&self, id: MachineId) -> Result<String, String> {
+            if self.get(id).map_err(|err| err.to_string())?.disk.is_none() {
+                return Err("No disk attached".into());
+            }
+            managed::log::read_only(&self.disk_dir(id)?)
         }
         /// The end of what the guest wrote to its serial port, without terminal control characters.
         /// It can hold anything the guest printed, including secrets.
@@ -310,7 +437,7 @@ mod qemu {
         }
         fn serial_instance(&self, id: MachineId) -> Result<Instance, String> {
             self.serial_socket(id)?;
-            let instance = self.instance(id)?;
+            let instance = Instance::load(&self.disk_dir(id)?, id)?;
             if !instance.running() {
                 return Err("Start this machine from disk first. Its serial port exists only while it runs.".into());
             }
@@ -324,6 +451,17 @@ mod qemu {
             }
             self.serial_port(id)?;
             Ok(managed::serial::socket(&self.disk_dir(id)?))
+        }
+        /// Whether a running disk session is currently serving this machine's serial socket.
+        /// Live ISO sessions do not attach a serial socket, even if a stale socket file remains on disk.
+        pub fn serial_socket_listening(&self, id: MachineId) -> bool {
+            self.serial_socket(id).ok().is_some_and(|socket| {
+                self.disk_dir(id)
+                    .ok()
+                    .and_then(|dir| Instance::load(&dir, id).ok())
+                    .is_some_and(|instance| instance.running())
+                    && socket.exists()
+            })
         }
         /// The machine folder of a disk guest and its session, which may have ended.
         #[cfg(target_os = "linux")]
@@ -404,12 +542,58 @@ mod qemu {
                 return Ok(if running { "running" } else { "off" }.into());
             }
             if !self.disk_dir(id)?.join("runtime.json").try_exists().map_err(|e| e.to_string())? {
+                self.finish_disposable(id);
                 return Ok("off".into());
             }
             let state = self.instance(id)?.state()?;
             // A saved state exists only while its QEMU is gone, however that QEMU ended.
             let stopped = matches!(state.as_str(), "off" | "interrupted");
+            if stopped {
+                self.finish_disposable(id);
+            }
             Ok(if stopped && self.is_suspended(id) { SUSPENDED.into() } else { state })
+        }
+        /// Whether this machine is currently running in disposable overlay mode.
+        pub fn is_disposable(&self, id: MachineId) -> bool {
+            !self.native_disk(id) && self.instance(id).is_ok_and(|run| run.disposable && run.running())
+        }
+        /// Discard what a disposable QEMU disk session left once its QEMU has stopped. True when nothing
+        /// of one is left in the machine folder.
+        pub fn finish_disposable(&self, id: MachineId) -> bool {
+            if self.native_disk(id) || self.get(id).is_ok_and(|m| m.disk.is_none()) {
+                return true;
+            }
+            let Ok(dir) = self.disk_dir(id) else { return false };
+            if !storage::disposable_left(&dir) {
+                return true;
+            }
+            if Instance::load(&dir, id).is_ok_and(|run| run.running()) {
+                return false;
+            }
+            // Taking the disk's lease discards a stopped run's files. A start holds that lease while it
+            // prepares its own, so the files of a start under way are never taken from under it.
+            // Right after a killed QEMU closes its monitor socket, the kernel can still be releasing its
+            // image file lock for a few milliseconds, so retry briefly before giving up.
+            for attempt in 0..5 {
+                match self.lease(id) {
+                    Ok(lease) => {
+                        drop(lease);
+                        break;
+                    }
+                    Err(err) if attempt < 4 && err.contains("in use") => {
+                        if Instance::load(&dir, id).is_ok_and(|run| run.running()) {
+                            return false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let gone = !storage::disposable_left(&dir);
+            if gone {
+                managed::log::record(&dir, &[], "Disposable session overlays discarded.");
+            }
+            gone
         }
         /// A QEMU disk guest whose memory and devices wait in its folder. The next start resumes it.
         pub fn is_suspended(&self, id: MachineId) -> bool {
@@ -435,6 +619,12 @@ mod qemu {
             let run = self.instance(id)?;
             if !run.running() {
                 return Err("This machine is not running, so there is nothing to suspend.".into());
+            }
+            if run.disposable {
+                return Err(
+                    "A disposable session discards its changes when it stops, so it cannot be suspended to disk."
+                        .into(),
+                );
             }
             // The state holds the guest's memory and a little more for its devices.
             let needed = (u64::from(machine.config.memory_mib) << 20).saturating_add(1 << 30);
@@ -550,6 +740,19 @@ mod qemu {
             self.instance(id)?.pointer(steps, frame.width, frame.height)
         }
         pub fn control(&self, id: MachineId, action: Control) -> Result<(), String> {
+            let clear_marker =
+                matches!(action, Control::Resume | Control::PowerOff | Control::Shutdown | Control::Reset);
+            let result = self.control_inner(id, action);
+            if result.is_ok()
+                && clear_marker
+                && let Ok(dir) = self.disk_dir(id)
+            {
+                super::clear_sleep_marker(&dir);
+            }
+            result
+        }
+
+        fn control_inner(&self, id: MachineId, action: Control) -> Result<(), String> {
             #[cfg(target_os = "macos")]
             if let Some(dir) = self.apple_guest(id) {
                 return boxcraft_host::vz::control(&dir, action);
@@ -562,7 +765,20 @@ mod qemu {
             if action == Control::PowerOff && self.is_suspended(id) && !self.is_running(id) {
                 return self.discard_suspend(id);
             }
-            self.instance(id)?.control(action)
+            let run = self.instance(id)?;
+            // Cutting the power ends QEMU at once, so its overlays can go before this returns.
+            let discard = run.disposable && action == Control::PowerOff;
+            let result = run.control(action);
+            if result.is_ok() && discard {
+                for _ in 0..25 {
+                    if !self.is_running(id) {
+                        self.finish_disposable(id);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            result
         }
         /// Change the packet delay of a running disk guest for this session. 0 removes it.
         /// The saved setting is untouched and applies again at the next start.
@@ -580,7 +796,8 @@ mod qemu {
         pub(crate) fn swap_floppy(&self, id: MachineId, floppy: Option<(&Path, bool)>) -> Result<bool, String> {
             match self.instance(id) {
                 Ok(run) if run.floppy && run.running() => {
-                    run.change_floppy(floppy)?;
+                    let effective = floppy.map(|(path, writable)| (path, writable && !run.disposable));
+                    run.change_floppy(effective)?;
                     // A later start would put the saved floppy in the drive, not the one this session began with.
                     if let Ok(dir) = self.disk_dir(id) {
                         managed::suspend::block(&dir, "its floppy disk was changed while it ran");
@@ -596,6 +813,9 @@ mod qemu {
             // Only the system disk is captured, so an unfinished install is not.
             if run.guided {
                 return Err("Snapshots are unavailable during guided setup. Wait for it to finish.".into());
+            }
+            if run.disposable {
+                return Err("Snapshots are unavailable during a disposable session. Shut the guest down first.".into());
             }
             run.snapshots()
         }
@@ -613,6 +833,8 @@ mod qemu {
             if self.get(id).map_err(|e| e.to_string())?.disk.as_ref().is_none_or(|d| d.firmware != Firmware::Bios) {
                 return Err("Power off this UEFI guest to take, restore or delete a snapshot. A running UEFI guest's snapshots cannot keep its UEFI variables yet.".into());
             }
+            let run = self.instance(id)?;
+            let _lease = run.lock_live_snapshots()?;
             let existing = self.live_snapshots(id)?;
             let command = match (action, existing.iter().find(|(n, _)| n == name)) {
                 (Create, Some(_)) => return Err("A snapshot with this name already exists".into()),
@@ -627,10 +849,12 @@ mod qemu {
                 (Restore, _) => "snapshot-load",
                 (Delete, _) => "snapshot-delete",
             };
-            let run = self.instance(id)?;
             let names = existing.into_iter().map(|(name, _)| name).collect();
             let dir = self.disk_dir(id)?;
-            let result = crate::snaptree::recorded(&dir, names, name, action, || run.snapshot_job(command, name));
+            let picture = if action == Create { run.capture().ok().and_then(crate::snaptree::thumbnail) } else { None };
+            let result = crate::snaptree::recorded(&dir, names, name, action, picture.as_ref(), || {
+                run.snapshot_job(command, name)
+            });
             if result.is_ok() && matches!(action, Create | Delete) {
                 let _ = storage::purge_snapshot_meta(&dir, name);
             }
@@ -648,6 +872,36 @@ mod qemu {
         pub fn send_file(&self, id: MachineId, source: &Path, guest_path: &str) -> Result<u64, String> {
             self.instance(id)?.send_file(source, guest_path)
         }
+        /// Copies one host file with chunk progress and cancellation support.
+        pub fn send_file_with_progress(
+            &self,
+            id: MachineId,
+            source: &Path,
+            guest_path: &str,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            self.instance(id)?.send_file_with_progress(source, guest_path, progress)
+        }
+        /// Copies one host directory (up to 64 MiB, 256 files, depth 16, rejecting all symlinks)
+        /// into a new POSIX guest directory through qemu-guest-agent.
+        pub fn send_dir(
+            &self,
+            id: MachineId,
+            source: &Path,
+            guest_dir: &str,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.send_dir(source, guest_dir)
+        }
+        /// Copies one host directory with cumulative byte progress and cancellation support.
+        pub fn send_dir_with_progress(
+            &self,
+            id: MachineId,
+            source: &Path,
+            guest_dir: &str,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.send_dir_with_progress(source, guest_dir, progress)
+        }
         /// What the guest agent reports. An answer means qemu-guest-agent runs in the guest.
         pub fn guest_info(&self, id: MachineId) -> Result<crate::GuestInfo, String> {
             self.instance(id)?.guest_info()
@@ -655,6 +909,37 @@ mod qemu {
         /// Copies one guest file of up to 64 MiB to a new host path. Returns the bytes copied.
         pub fn fetch_file(&self, id: MachineId, guest_path: &str, dest: &Path) -> Result<u64, String> {
             self.instance(id)?.fetch_file(guest_path, dest)
+        }
+        /// Copies one guest file with chunk progress, cancellation, and durable host sync.
+        pub fn fetch_file_with_progress(
+            &self,
+            id: MachineId,
+            guest_path: &str,
+            dest: &Path,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            self.instance(id)?.fetch_file_with_progress(guest_path, dest, progress)
+        }
+        /// Copies one guest directory (up to 64 MiB, 256 files, depth 16, rejecting symbolic links)
+        /// from a running disk guest to a new host directory through qemu-guest-agent.
+        pub fn fetch_dir(
+            &self,
+            id: MachineId,
+            guest_dir: &str,
+            dest: &Path,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.fetch_dir(guest_dir, dest)
+        }
+        /// Copies one guest directory to a new host directory with cumulative byte progress,
+        /// cancellation, durable host file sync, and full cleanup on failure or cancellation.
+        pub fn fetch_dir_with_progress(
+            &self,
+            id: MachineId,
+            guest_dir: &str,
+            dest: &Path,
+            progress: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            self.instance(id)?.fetch_dir_with_progress(guest_dir, dest, progress)
         }
         /// Runs one command as the guest agent's user, usually root. Local callers only.
         pub fn guest_exec(&self, id: MachineId, command: &[String]) -> Result<crate::GuestExec, String> {
@@ -713,6 +998,88 @@ mod qemu {
             }
             self.launch_manual(id, iso, devices, None)
         }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub fn start_pxe(&self, id: MachineId, devices: &Passthrough) -> Result<LiveSession, String> {
+            self.launch(id, None, devices, None, None, LaunchMode::Pxe).map(|mut session| {
+                session.release_console();
+                session
+            })
+        }
+        /// Start a QEMU disk guest against temporary per-run disk, UEFI variable and TPM overlays
+        /// that are discarded when the session stops.
+        pub fn start_disposable(&self, id: MachineId, devices: &Passthrough) -> Result<LiveSession, String> {
+            super::disposable_engine_check(self.disk_engine(id), cfg!(target_os = "windows"))?;
+            if self.is_running(id) {
+                return Err("This machine is running. Reconnect to it instead.".into());
+            }
+            if self.is_suspended(id) {
+                return Err(
+                    "This machine is suspended. Resume it normally or discard its saved state before starting a disposable session."
+                        .into(),
+                );
+            }
+            let lease = self.lease(id)?;
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            let config = &machine.config;
+            if lease.secure_boot != config.secure_boot {
+                return Err("A Secure Boot change on this machine was interrupted, so its setting and its UEFI variables file disagree. Choose the Secure Boot setting again to finish the change.".into());
+            }
+            let saved = self.optical(id)?;
+            let floppy = self.floppy(id)?;
+            let kernel = self.checked_boot_kernel(id)?;
+            if let Some(floppy) =
+                floppy.as_ref().filter(|floppy| boxcraft_io::media::check_floppy(&floppy.image).is_err())
+            {
+                return Err(format!(
+                    "The saved floppy image {} is missing or is not a raw floppy image of a standard size. Choose another or remove it in Settings, Storage.",
+                    floppy.image.display()
+                ));
+            }
+            if let Some(disc) = saved.as_ref().filter(|disc| boxcraft_io::media::check_iso(disc).is_err()) {
+                return Err(format!(
+                    "The saved disc {} is missing or is not a regular .iso file. Choose another disc or remove it in Settings, Storage.",
+                    disc.display()
+                ));
+            }
+            let overlays = storage::prepare_disposable(&lease).map_err(|e| e.to_string())?;
+            let virtual_network =
+                (config.network == crate::Network::Named).then(|| self.network(&config.virtual_network)).flatten();
+            let with_held = self.apply_held_usb(id, config, devices)?;
+            let result = managed::start_disposable(
+                Boot {
+                    id,
+                    config,
+                    dir: &lease.dir,
+                    image: &overlays.image,
+                    key: None,
+                    data: &overlays.data,
+                    forwards: &machine.forwards,
+                    shares: &machine.shares,
+                    efi: overlays.efi.as_ref(),
+                    devices: &with_held,
+                    optical: saved.as_deref(),
+                    installer: false,
+                    disc_prompt: false,
+                    floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), false)),
+                    kernel: kernel.as_deref(),
+                    setup: None,
+                    virtual_network,
+                },
+                &lease.image,
+                &lease.data,
+            );
+            if result.is_err() {
+                let _ = storage::clean_disposable(&lease.dir);
+            } else {
+                self.note_start(id);
+            }
+            #[cfg(windows)]
+            if result.is_ok() {
+                super::HELD.lock().unwrap_or_else(|e| e.into_inner()).push((id, lease));
+            }
+            result
+        }
         /// Start an encrypted disk. The passphrase reaches QEMU on its standard input only, and
         /// a wrong one starts nothing.
         pub fn start_encrypted(
@@ -747,7 +1114,8 @@ mod qemu {
             passphrase: Option<&str>,
         ) -> Result<LiveSession, String> {
             let disc_prompt = !self.is_suspended(id) && iso.is_some_and(|iso| self.disc_prompt(id, iso));
-            let session = self.launch(id, iso, devices, None, passphrase, disc_prompt)?;
+            let mode = if disc_prompt { LaunchMode::DiscPrompt } else { LaunchMode::Normal };
+            let session = self.launch(id, iso, devices, None, passphrase, mode)?;
             if disc_prompt && let Err(error) = self.instance(id)?.press_key_for_manual_disc() {
                 // The guest runs and its disk is untouched, so it is left for the user to answer.
                 return Err(format!(
@@ -763,21 +1131,25 @@ mod qemu {
             devices: &Passthrough,
             setup: Option<Setup<'_>>,
             passphrase: Option<&str>,
-            disc_prompt: bool,
+            mode: LaunchMode,
         ) -> Result<LiveSession, String> {
             if self.is_running(id) {
                 return Err("This machine is running. Reconnect to it instead.".into());
             }
             let resume = self.is_suspended(id);
+            let pxe = mode == LaunchMode::Pxe;
+            if resume && pxe {
+                return Err(
+                    "This machine is suspended. Resume it or discard its saved state before booting from the network."
+                        .into(),
+                );
+            }
             if resume && (optical.is_some() || !devices.is_empty() || setup.is_some() || passphrase.is_some()) {
                 return Err("This machine is suspended. Start it from its disk with nothing added to resume it, or discard its saved state first.".into());
             }
-            let kernel = if optical.is_none() && setup.is_none() { self.checked_boot_kernel(id)? } else { None };
-            // A snapshot taken now would change the disk under the saved memory.
-            if setup.is_none() && !resume {
-                self.auto_snapshot(id);
-            }
-            let lease = self.lease(id)?;
+            let mut lease = self.lease(id)?;
+            let mut kernel =
+                if optical.is_none() && setup.is_none() && !resume { self.checked_boot_kernel(id)? } else { None };
             if lease.encrypted != passphrase.is_some() {
                 return Err(if lease.encrypted {
                     "This disk is encrypted. Enter its passphrase to start the machine."
@@ -791,7 +1163,7 @@ mod qemu {
             if lease.secure_boot != config.secure_boot {
                 return Err("A Secure Boot change on this machine was interrupted, so its setting and its UEFI variables file disagree. Choose the Secure Boot setting again to finish the change.".into());
             }
-            // An installer boots its disc once. Otherwise the saved disc is inserted and the disk boots.
+            // An installer boots its disc once. Otherwise insert the saved disc and follow the saved boot order.
             let installer = optical.is_some();
             let saved = if installer { None } else { self.optical(id)? };
             let floppy = if setup.is_some() { None } else { self.floppy(id)? };
@@ -809,25 +1181,76 @@ mod qemu {
                     disc.display()
                 ));
             }
-            let begin = if resume { managed::resume } else { managed::start };
-            let result = begin(Boot {
+            let (dir, image, data, efi) =
+                (lease.dir.clone(), lease.image.clone(), lease.data.clone(), lease.efi.clone());
+            let virtual_network =
+                (config.network == crate::Network::Named).then(|| self.network(&config.virtual_network)).flatten();
+            let with_held = self.apply_held_usb(id, config, devices)?;
+            // Check PXE and take an automatic snapshot before consuming `setup`.
+            let should_snapshot = {
+                let checked = Boot {
+                    id,
+                    config,
+                    dir: &dir,
+                    image: &image,
+                    key: passphrase,
+                    data: &data,
+                    forwards: &machine.forwards,
+                    shares: &machine.shares,
+                    efi: efi.as_ref(),
+                    devices: &with_held,
+                    optical: optical.or(saved.as_deref()),
+                    installer,
+                    disc_prompt: mode == LaunchMode::DiscPrompt,
+                    floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
+                    kernel: kernel.as_deref(),
+                    setup: None,
+                    virtual_network,
+                };
+                if pxe && setup.is_none() {
+                    managed::check_pxe(&checked)?;
+                }
+                setup.is_none() && !resume && config.auto_snapshots > 0 && managed::check(&checked).is_ok()
+            };
+            // Each automatic snapshot replaces the oldest one, so a start that is refused takes none. After a
+            // suspend it would change the disk under the saved memory.
+            if should_snapshot {
+                drop(lease);
+                self.auto_snapshot(id);
+                lease = self.lease(id)?;
+                if optical.is_none() {
+                    kernel = self.checked_boot_kernel(id)?;
+                }
+            }
+            let plan = Boot {
                 id,
                 config,
-                dir: &lease.dir,
-                image: &lease.image,
+                dir: &dir,
+                image: &image,
                 key: passphrase,
-                data: &lease.data,
+                data: &data,
                 forwards: &machine.forwards,
                 shares: &machine.shares,
-                efi: lease.efi.as_ref(),
-                devices,
+                efi: efi.as_ref(),
+                devices: &with_held,
                 optical: optical.or(saved.as_deref()),
                 installer,
-                disc_prompt,
+                disc_prompt: mode == LaunchMode::DiscPrompt,
                 floppy: floppy.as_ref().map(|floppy| (floppy.image.as_path(), floppy.writable)),
                 kernel: kernel.as_deref(),
                 setup,
-            });
+                virtual_network,
+            };
+            if pxe {
+                managed::check_pxe(&plan)?;
+            }
+            let result = if pxe {
+                managed::start_pxe(plan)
+            } else if resume {
+                managed::resume(plan)
+            } else {
+                managed::start(plan)
+            };
             if result.is_ok() {
                 // The guest started with its new variables file. The one a Secure Boot change set aside can go.
                 lease.forget_replaced_variables();
@@ -858,10 +1281,8 @@ mod qemu {
             if !cfg!(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))) {
                 return Err(LINUX_ONLY.into());
             }
+            self.needs_new_disk(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
-            if machine.disk.is_some() {
-                return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
-            }
             let recipe = guided::recipe_for(iso).ok_or_else(guided::media_error)?;
             // An x86-64 image on a Mac, or an Arm64 one on a PC, is refused with the image to use.
             if let Some(refusal) = recipe.host_refusal() {
@@ -909,7 +1330,7 @@ mod qemu {
                 online: recipe.online.is_some(),
                 tpm: false,
             };
-            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None, false)
+            self.launch(id, Some(&prepared.iso), &Passthrough::default(), Some(setup), None, LaunchMode::Normal)
         }
         /// The machine guided Windows setup would run on, which says which of Setup's checks the
         /// answer file skips, or why this machine cannot take it. Nothing is created or started.
@@ -936,11 +1357,18 @@ mod qemu {
             }
             Ok(if uefi { Target::Uefi } else { Target::Bios })
         }
-        /// Whether guided Windows setup on this machine should add the VirtIO network driver: its
-        /// adapter is VirtIO, which Windows brings no driver for. That is every Arm64 machine, whatever
-        /// its network setting is today. A PC's adapters are ones Windows knows.
+        /// Refuses guided setup on a machine that has a disk: it only ever writes to a new one.
+        pub(crate) fn needs_new_disk(&self, id: MachineId) -> Result<(), String> {
+            if self.get(id).map_err(|e| e.to_string())?.disk.is_some() {
+                return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
+            }
+            Ok(())
+        }
+        /// Whether guided Windows setup on this machine should add the VirtIO drivers and the QEMU guest
+        /// agent: on every machine it runs on. An Arm64 machine has no network without them. A PC's
+        /// network adapter is one Windows knows, and its memory balloon and guest agent port are not.
         pub fn windows_wants_drivers(&self, id: MachineId) -> bool {
-            matches!(self.windows_target(id), Ok(guided::windows::Target::Arm { .. }))
+            self.windows_target(id).is_ok()
         }
         /// Where guided Windows setup takes the VirtIO drivers from: the ones this package carries,
         /// or else the pinned driver disc in the library's Media folder, downloaded there first when
@@ -961,7 +1389,7 @@ mod qemu {
         /// Boots the installer disc with an answer disc and lets Setup restart the guest. With
         /// `drivers`, the pinned VirtIO driver disc at that path is attached too and the answer file
         /// adds its drivers; the file is checked against the pin again here. Its graphics driver is
-        /// then in Windows, so an Automatic display becomes VirtIO graphics for every start from disk. On BIOS the
+        /// then in Windows, so on an Arm64 machine an Automatic display becomes VirtIO graphics for every start from disk. On BIOS the
         /// answer file skips Setup's TPM and Secure Boot checks. On x86-64 UEFI the machine must have
         /// Secure Boot firmware and a TPM, both stay attached, and Setup checks them itself. On an Arm64
         /// machine on a Mac, Setup checks Secure Boot when the machine has it on and the TPM when it
@@ -975,15 +1403,10 @@ mod qemu {
         ) -> Result<LiveSession, String> {
             use guided::windows::Target;
             let target = self.windows_target(id)?;
+            self.needs_new_disk(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
-            if machine.disk.is_some() {
-                return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
-            }
             // Checked before anything is created: only the pinned disc, or a disc of the bundled
             // drivers made from files that match the manifest built into BoxCraft, is ever attached.
-            if drivers.is_some() && !matches!(target, Target::Arm { .. }) {
-                return Err("The VirtIO driver disc is for an Arm64 machine, whose network adapter is VirtIO. This machine's adapter needs no added driver.".into());
-            }
             // The disc made from the bundle lives until QEMU has opened it, which keeps it open for
             // the whole installation through every restart.
             let mut _bundle_disc = None;
@@ -1023,9 +1446,12 @@ mod qemu {
             let prepared = guided::windows::prepare(iso, answers, target, drivers.is_some())?;
             self.allocate_disk_on(id, crate::EngineChoice::Qemu)?;
             // Setup itself keeps the plain framebuffer, which Windows drives with no added driver.
-            // A display chosen by name is the user's and is kept.
+            // A display chosen by name is the user's and is kept, and so is a PC's automatic one.
             let current = self.get(id).map_err(|e| e.to_string())?.config.clone();
-            if drivers.is_some() && current.display == boxcraft_model::DisplayAdapter::Auto {
+            if drivers.is_some()
+                && matches!(target, Target::Arm { .. })
+                && current.display == boxcraft_model::DisplayAdapter::Auto
+            {
                 let config = crate::Definition { display: boxcraft_model::DisplayAdapter::Virtio, ..current };
                 self.update(id, config).map_err(|e| e.to_string())?;
             }
@@ -1039,7 +1465,7 @@ mod qemu {
                 online: false,
                 tpm,
             };
-            let session = self.launch(id, Some(iso), &Passthrough::default(), Some(setup), None, false)?;
+            let session = self.launch(id, Some(iso), &Passthrough::default(), Some(setup), None, LaunchMode::Normal)?;
             if target != Target::Bios
                 && let Err(error) = self.instance(id)?.press_key_for_disc()
             {
@@ -1059,6 +1485,40 @@ mod unsupported {
         Err("BoxCraft offers this on Linux x86-64 hosts only. On Windows and macOS, use the console of a running guest in the desktop.".into())
     }
     impl Manager {
+        pub fn set_usb_devices(&mut self, id: MachineId, devices: Vec<crate::UsbDevice>) -> Result<(), crate::Error> {
+            let mut config = self.get(id)?.config.clone();
+            config.usb_devices = devices.into_iter().map(|d| d.normalized()).collect();
+            self.update(id, config)
+        }
+        pub fn attached_usb(&self, id: MachineId) -> Result<Vec<crate::AttachedUsb>, String> {
+            let _ = self.get(id).map_err(|e| e.to_string())?;
+            Ok(Vec::new())
+        }
+        pub fn usb_session_token(&self, _: MachineId) -> Option<MachineId> {
+            None
+        }
+        pub fn attach_usb(&self, _: MachineId, _: &str) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
+        pub fn attach_usb_for_session(
+            &self,
+            _: MachineId,
+            _: Option<MachineId>,
+            _: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
+        pub fn detach_usb(&self, _: MachineId, _: &str) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
+        pub fn detach_usb_for_session(
+            &self,
+            _: MachineId,
+            _: Option<MachineId>,
+            _: &str,
+        ) -> Result<crate::AttachedUsb, String> {
+            Err("Host USB passthrough for QEMU disk guests is offered on Linux x86-64 hosts only.".into())
+        }
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64")
@@ -1079,6 +1539,9 @@ mod unsupported {
         pub fn launch_log(&self, _: MachineId) -> Result<String, String> {
             unavailable()
         }
+        pub(crate) fn launch_log_read_only(&self, _: MachineId) -> Result<String, String> {
+            unavailable()
+        }
         pub fn serial_log(&self, _: MachineId) -> Result<String, String> {
             Err("A guest serial port requires a Linux x86-64 host or an Apple silicon Mac.".into())
         }
@@ -1096,6 +1559,9 @@ mod unsupported {
         }
         pub fn serial_socket(&self, _: MachineId) -> Result<std::path::PathBuf, String> {
             Err("A guest serial port requires a Linux x86-64 host or an Apple silicon Mac.".into())
+        }
+        pub fn serial_socket_listening(&self, _: MachineId) -> bool {
+            false
         }
         pub fn serial_terminal(
             &self,
@@ -1161,6 +1627,12 @@ mod unsupported {
         pub fn is_suspended(&self, _: MachineId) -> bool {
             false
         }
+        pub fn is_disposable(&self, _: MachineId) -> bool {
+            false
+        }
+        pub fn finish_disposable(&self, _: MachineId) -> bool {
+            true
+        }
         pub fn suspend(&self, _: MachineId) -> Result<(), String> {
             Err("Suspend to disk needs a QEMU disk guest, which this host does not run.".into())
         }
@@ -1224,10 +1696,52 @@ mod unsupported {
         pub fn send_file(&self, _: MachineId, _: &Path, _: &str) -> Result<u64, String> {
             Err("Sending a file to a guest requires a Linux x86-64 host.".into())
         }
+        pub fn send_file_with_progress(
+            &self,
+            _: MachineId,
+            _: &Path,
+            _: &str,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            Err("Sending a file to a guest requires a Linux x86-64 host.".into())
+        }
+        pub fn send_dir(&self, _: MachineId, _: &Path, _: &str) -> Result<crate::DirectoryTransfer, String> {
+            Err("Sending a directory to a guest requires a Linux x86-64 host.".into())
+        }
+        pub fn send_dir_with_progress(
+            &self,
+            _: MachineId,
+            _: &Path,
+            _: &str,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
+            Err("Sending a directory to a guest requires a Linux x86-64 host.".into())
+        }
         pub fn guest_info(&self, _: MachineId) -> Result<crate::GuestInfo, String> {
             Err("Guest agent operations require a Linux x86-64 host.".into())
         }
         pub fn fetch_file(&self, _: MachineId, _: &str, _: &Path) -> Result<u64, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn fetch_file_with_progress(
+            &self,
+            _: MachineId,
+            _: &str,
+            _: &Path,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<u64, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn fetch_dir(&self, _: MachineId, _: &str, _: &Path) -> Result<crate::DirectoryTransfer, String> {
+            Err("Guest agent operations require a Linux x86-64 host.".into())
+        }
+        pub fn fetch_dir_with_progress(
+            &self,
+            _: MachineId,
+            _: &str,
+            _: &Path,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> Result<crate::DirectoryTransfer, String> {
             Err("Guest agent operations require a Linux x86-64 host.".into())
         }
         pub fn guest_exec(&self, _: MachineId, _: &[String]) -> Result<crate::GuestExec, String> {
@@ -1285,6 +1799,9 @@ mod unsupported {
         pub fn start(&self, _: MachineId, _: Option<&Path>, _: &Passthrough) -> Result<LiveSession, String> {
             Err("On Windows a disk guest runs only while its console is open. Start it from the desktop, or with boxcraft-cli start, which waits for it.".into())
         }
+        pub fn start_disposable(&self, _: MachineId, _: &Passthrough) -> Result<LiveSession, String> {
+            Err("Disposable disk runs need a QEMU disk guest, which this host does not run.".into())
+        }
 
         pub fn install(
             &mut self,
@@ -1303,6 +1820,9 @@ mod unsupported {
             _: &crate::guided::windows::Answers,
             _: Option<&crate::DriverDisc>,
         ) -> Result<LiveSession, String> {
+            unavailable()
+        }
+        pub(crate) fn needs_new_disk(&self, _: MachineId) -> Result<(), String> {
             unavailable()
         }
         pub fn windows_wants_drivers(&self, _: MachineId) -> bool {
@@ -1334,9 +1854,13 @@ impl Manager {
         if !devices.is_empty() {
             return Err("Device passthrough is unavailable for Hyper-V disks".into());
         }
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if machine.config.watchdog {
+            return Err(super::storage::WATCHDOG_QEMU.into());
+        }
         let lease = self.lease(id)?;
         let lock = lease.hyperv_lock().map_err(|e| e.to_string())?;
-        let machine = self.get(id).map_err(|e| e.to_string())?;
+        crate::startable::no_native_ac97(&machine.config)?;
         // Hyper-V gives a UEFI disk guest its own TPM, so swtpm is not asked for. The start refuses what it cannot do.
         boxcraft_host::boot_hyperv_disk(id, &machine.config, iso, &lease.image, lock, console)
             .inspect(|_| self.note_start(id))
@@ -1368,13 +1892,17 @@ impl Manager {
         if !devices.is_empty() {
             return Err("Device passthrough is unavailable for Apple VM disks".into());
         }
+        let machine = self.get(id).map_err(|e| e.to_string())?;
+        if machine.config.watchdog {
+            return Err(super::storage::WATCHDOG_QEMU.into());
+        }
         let lease = self.lease(id)?;
         let (efi, lock) = lease.apple_boot_files().map_err(|e| e.to_string())?;
         let macos = lease.apple_macos().map_err(|e| e.to_string())?;
-        let machine = self.get(id).map_err(|e| e.to_string())?;
         if machine.config.tpm {
-            boxcraft_host::tpm_available()?;
+            return Err(crate::startable::tpm_non_qemu_error(crate::DiskEngine::Apple));
         }
+        crate::startable::no_native_ac97(&machine.config)?;
         let guest = match setup {
             Some(account) if macos => AppleGuest::Setup(account),
             None if macos => AppleGuest::Mac,
@@ -1401,7 +1929,11 @@ impl Manager {
     /// Give back the leases of guests that have stopped.
     pub(crate) fn release_stopped(&self) {
         HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, lease)| {
-            boxcraft_host::managed::Instance::load(&lease.dir, *id).is_ok_and(|run| run.running())
+            let running = boxcraft_host::managed::Instance::load(&lease.dir, *id).is_ok_and(|run| run.running());
+            if !running {
+                let _ = boxcraft_io::storage::clean_disposable(&lease.dir);
+            }
+            running
         });
     }
 }
@@ -1471,4 +2003,706 @@ impl Manager {
             session
         })
     }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    pub fn start_pxe(&self, _: MachineId, _: &Passthrough) -> Result<LiveSession, String> {
+        Err("Booting from PXE requires a QEMU disk guest on a Linux x86-64 host".into())
+    }
+
+    /// Start a QEMU disk guest in disposable mode for a caller that waits for it or runs it headless.
+    pub fn start_foreground_disposable(&self, id: MachineId, devices: &Passthrough) -> Result<LiveSession, String> {
+        self.start_disposable(id, devices).map(|mut session| {
+            session.release_console();
+            session
+        })
+    }
+
+    /// Pause every running machine configured with `HostSleep::Pause` and mark it with a private
+    /// session-bound `sleep-paused` file so `resume_after_host_sleep` resumes only guests paused by
+    /// host sleep. Manually paused guests and `HostSleep::KeepRunning` guests are untouched, and
+    /// nothing is ever forced off or discarded.
+    pub fn prepare_for_host_sleep(&self) -> Result<Vec<HostSleepOutcome>, String> {
+        let mut outcomes = Vec::new();
+        for machine in self.machines() {
+            if let Some(outcome) = prepare_machine_for_host_sleep(
+                machine,
+                || self.machine_state(machine.id),
+                || {
+                    #[cfg(qemu_host)]
+                    {
+                        self.instance(machine.id).ok().map(|run| run.session_token())
+                    }
+                    #[cfg(not(qemu_host))]
+                    {
+                        None
+                    }
+                },
+                || self.control(machine.id, Control::Pause),
+                || self.disk_dir(machine.id),
+            ) {
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Resume machines paused by `prepare_for_host_sleep` whose live session token still matches
+    /// the marker, and sync the guest clock best-effort through `qemu-guest-agent`. Stale markers
+    /// from stopped or restarted sessions are cleaned up without touching the guest.
+    pub fn resume_after_host_sleep(&self) -> Result<Vec<HostSleepOutcome>, String> {
+        let mut outcomes = Vec::new();
+        for machine in self.machines() {
+            let Ok(dir) = self.disk_dir(machine.id) else {
+                continue;
+            };
+            if let Some(outcome) = resume_machine_after_host_sleep(
+                machine,
+                &dir,
+                || self.machine_state(machine.id),
+                || {
+                    #[cfg(qemu_host)]
+                    {
+                        self.instance(machine.id).ok().map(|run| run.session_token())
+                    }
+                    #[cfg(not(qemu_host))]
+                    {
+                        None
+                    }
+                },
+                || self.control(machine.id, Control::Resume),
+                || self.sync_time(machine.id),
+            ) {
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
+    }
+}
+
+fn prepare_machine_for_host_sleep(
+    machine: &crate::Machine,
+    state: impl FnOnce() -> Result<String, String>,
+    session_token: impl FnOnce() -> Option<MachineId>,
+    pause: impl FnOnce() -> Result<(), String>,
+    disk_dir: impl FnOnce() -> Result<std::path::PathBuf, String>,
+) -> Option<HostSleepOutcome> {
+    if machine.config.host_sleep != crate::HostSleep::Pause {
+        return None;
+    }
+    let current = state().ok()?;
+    match current.as_str() {
+        "running" => {
+            let token = session_token();
+            Some(match pause() {
+                Ok(()) => {
+                    let detail = disk_dir()
+                        .and_then(|dir| write_sleep_marker(&dir, token))
+                        .err()
+                        .map(|err| format!("Paused, but could not record sleep marker ({err})."));
+                    HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "paused", detail }
+                }
+                Err(err) => HostSleepOutcome {
+                    id: machine.id,
+                    name: machine.config.name.clone(),
+                    action: "failed",
+                    detail: Some(err),
+                },
+            })
+        }
+        "paused" => Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "already_paused",
+            detail: Some("Manually paused; left paused for wake.".into()),
+        }),
+        _ => None,
+    }
+}
+
+fn resume_machine_after_host_sleep(
+    machine: &crate::Machine,
+    dir: &Path,
+    state: impl FnOnce() -> Result<String, String>,
+    session_token: impl FnOnce() -> Option<MachineId>,
+    resume: impl FnOnce() -> Result<(), String>,
+    sync_time: impl FnOnce() -> Result<(), String>,
+) -> Option<HostSleepOutcome> {
+    let marker = match read_sleep_marker(dir) {
+        Ok(Some(marker)) => marker,
+        Ok(None) => return None,
+        Err(err) => {
+            clear_sleep_marker(dir);
+            return Some(HostSleepOutcome {
+                id: machine.id,
+                name: machine.config.name.clone(),
+                action: "cleared_stale",
+                detail: Some(err),
+            });
+        }
+    };
+    let current = match state() {
+        Ok(state) => state,
+        Err(err) => {
+            return Some(HostSleepOutcome {
+                id: machine.id,
+                name: machine.config.name.clone(),
+                action: "failed",
+                detail: Some(err),
+            });
+        }
+    };
+    if current != "paused" {
+        clear_sleep_marker(dir);
+        return Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "cleared_stale",
+            detail: Some(format!("Machine is {current}, not paused.")),
+        });
+    }
+    if let Some(expected_token) = marker.token
+        && session_token() != Some(expected_token)
+    {
+        clear_sleep_marker(dir);
+        return Some(HostSleepOutcome {
+            id: machine.id,
+            name: machine.config.name.clone(),
+            action: "cleared_stale",
+            detail: Some("Session changed since host sleep; left paused.".into()),
+        });
+    }
+    Some(match resume() {
+        Ok(()) => {
+            clear_sleep_marker(dir);
+            let detail = sync_time().ok().map(|()| "Guest clock synced.".to_owned());
+            HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "resumed", detail }
+        }
+        Err(err) => {
+            HostSleepOutcome { id: machine.id, name: machine.config.name.clone(), action: "failed", detail: Some(err) }
+        }
+    })
+}
+
+/// Marker filename kept inside a machine folder while a guest is paused by `prepare_for_host_sleep`.
+const SLEEP_PAUSED: &str = "sleep-paused";
+const MAX_SLEEP_MARKER_BYTES: u64 = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SleepMarker {
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<MachineId>,
+}
+
+/// Result of a `prepare_for_host_sleep` or `resume_after_host_sleep` step for one machine.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HostSleepOutcome {
+    pub id: MachineId,
+    pub name: String,
+    pub action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn write_sleep_marker(dir: &Path, token: Option<MachineId>) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let path = dir.join(SLEEP_PAUSED);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        Ok(_) => return Err("Unexpected non-regular sleep-paused entry in machine folder.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let payload = serde_json::to_vec(&SleepMarker { version: 1, token }).map_err(|e| e.to_string())?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path).map_err(|e| e.to_string())?;
+    file.write_all(&payload).and_then(|()| file.sync_all()).map_err(|e| e.to_string())
+}
+
+fn read_sleep_marker(dir: &Path) -> Result<Option<SleepMarker>, String> {
+    let path = dir.join(SLEEP_PAUSED);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not inspect sleep-paused marker: {e}")),
+    };
+    if !meta.is_file() || meta.len() > MAX_SLEEP_MARKER_BYTES {
+        return Err("Invalid sleep-paused marker in machine folder.".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read sleep-paused marker: {e}"))?;
+    let marker: SleepMarker =
+        serde_json::from_slice(&bytes).map_err(|_| "Corrupt sleep-paused marker in machine folder.".to_owned())?;
+    if marker.version != 1 {
+        return Err(format!("Unsupported sleep-paused marker version {}.", marker.version));
+    }
+    Ok(Some(marker))
+}
+
+fn clear_sleep_marker(dir: &Path) {
+    let path = dir.join(SLEEP_PAUSED);
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(qemu_host)]
+fn disposable_engine_check(engine: Option<crate::DiskEngine>, windows: bool) -> Result<(), String> {
+    match engine {
+        Some(crate::DiskEngine::Apple) => Err(
+            "Disposable disk runs are offered only for QEMU disks. Apple's Virtualization framework runs this machine's disk."
+                .into(),
+        ),
+        Some(crate::DiskEngine::HyperV) => {
+            Err("Disposable disk runs are offered only for QEMU disks. Hyper-V runs this machine's disk.".into())
+        }
+        Some(crate::DiskEngine::Qemu) if windows => {
+            Err("A disposable run of a QEMU disk guest needs a Linux or macOS host so far.".into())
+        }
+        Some(crate::DiskEngine::Qemu) => Ok(()),
+        None => Err("No disk attached".into()),
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn disposable_lifecycle_refusals_and_cleanup_work_without_running_qemu() {
+    use crate::{Definition, Firmware};
+    use boxcraft_io::storage;
+    use std::os::unix::fs::PermissionsExt;
+
+    if boxcraft_model::tools::find(boxcraft_model::tools::Tool::QemuImg).is_none() {
+        eprintln!("qemu-img is not installed; disk-tool fixture unavailable");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let id = manager
+        .create(Definition { name: "Lab".into(), disk_gib: 1, firmware: Firmware::Bios, ..Default::default() })
+        .unwrap();
+
+    // Without a disk, disposable start refuses and finish_disposable confirms nothing is left.
+    assert!(!manager.is_disposable(id));
+    assert!(manager.finish_disposable(id));
+    assert!(manager.start_foreground_disposable(id, &Passthrough::default()).err().unwrap().contains("No disk"));
+    assert!(manager.start_desktop_disposable(id, &Passthrough::default()).err().unwrap().contains("No disk"));
+    assert!(disposable_engine_check(Some(crate::DiskEngine::Apple), false).unwrap_err().contains("Apple"));
+    assert!(disposable_engine_check(Some(crate::DiskEngine::HyperV), false).unwrap_err().contains("Hyper-V"));
+    assert!(disposable_engine_check(Some(crate::DiskEngine::Qemu), true).unwrap_err().contains("Linux or macOS"));
+    assert_eq!(disposable_engine_check(Some(crate::DiskEngine::Qemu), false), Ok(()));
+    assert!(disposable_engine_check(None, false).unwrap_err().contains("No disk"));
+
+    // Allocate a QEMU disk and test offline cleanup, state probing, and media validation refusals.
+    manager.allocate_disk(id).unwrap();
+    let folder = manager.disk_dir(id).unwrap();
+
+    // Holding the disk's lock exercises finish_disposable's busy-lease retry and leaves the file alone.
+    let leftover = folder.join(storage::DISPOSABLE_SYSTEM);
+    std::fs::write(&leftover, b"busy").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let held = storage::hold_for_removal(&dir.path().join("lab.json"), id).unwrap();
+    assert!(!manager.finish_disposable(id));
+    assert!(leftover.exists());
+    drop(held);
+    assert!(manager.finish_disposable(id));
+    assert!(!leftover.exists());
+
+    // A stopped runtime.json causes machine_state to enter the stopped-instance cleanup path.
+    std::fs::write(&leftover, b"after-stop").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let dead_runtime = serde_json::json!({
+        "token": MachineId::new_v4(),
+        "id": id,
+        "guided": false,
+        "optical": false,
+        "floppy": false,
+        "network": false,
+        "live": false,
+        "disposable": true,
+        "emulated": false,
+        "balloon": false
+    });
+    std::fs::write(folder.join("runtime.json"), dead_runtime.to_string()).unwrap();
+    let dead_state = manager.machine_state(id).unwrap();
+    assert!(matches!(dead_state.as_str(), "off" | "interrupted"), "{dead_state}");
+    assert!(!leftover.exists());
+    let _ = std::fs::remove_file(folder.join("runtime.json"));
+
+    // A suspended state pair refuses disposable start before creating overlays.
+    let saved_state = folder.join("suspend.state");
+    let saved_meta = folder.join("suspend.json");
+    std::fs::write(&saved_state, b"state").unwrap();
+    std::fs::write(&saved_meta, b"{}").unwrap();
+    assert!(manager.start_disposable(id, &Passthrough::default()).err().unwrap().contains("suspended"));
+    std::fs::remove_file(&saved_state).unwrap();
+    std::fs::remove_file(&saved_meta).unwrap();
+
+    // Missing saved optical or floppy refuses before creating overlays.
+    let iso = dir.path().join("missing.iso");
+    std::fs::write(&iso, vec![0u8; 64 * 1024]).unwrap();
+    manager.set_optical(id, Some(&iso)).unwrap();
+    std::fs::remove_file(&iso).unwrap();
+    assert!(manager.start_disposable(id, &Passthrough::default()).err().unwrap().contains("saved disc"));
+    manager.set_optical(id, None).unwrap();
+
+    let floppy = dir.path().join("floppy.img");
+    std::fs::write(&floppy, vec![0u8; 1440 * 1024]).unwrap();
+    manager.set_floppy(id, Some((&floppy, false))).unwrap();
+    std::fs::remove_file(&floppy).unwrap();
+    assert!(manager.start_disposable(id, &Passthrough::default()).err().unwrap().contains("saved floppy"));
+    manager.set_floppy(id, None).unwrap();
+
+    // A failing disposable launch cleans up its freshly prepared overlays immediately.
+    let mut bad_cfg = manager.get(id).unwrap().config.clone();
+    bad_cfg.network = crate::Network::Bridged;
+    bad_cfg.bridge = "boxcraft-missing-bridge0".into();
+    manager.update(id, bad_cfg).unwrap();
+    let launch_err = manager.start_disposable(id, &Passthrough::default()).err().unwrap();
+    assert!(!launch_err.is_empty());
+    assert!(!storage::disposable_left(&folder), "failed disposable start must discard its overlays");
+
+    // Leftover disposable overlays are cleaned by finish_disposable and by machine_state("off").
+    let leftover = folder.join(storage::DISPOSABLE_SYSTEM);
+    std::fs::write(&leftover, b"leftover").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(manager.machine_state(id).unwrap(), "off");
+    assert!(!leftover.exists());
+
+    // A permission-broken folder makes disk_dir fail, so finish_disposable reports false (not discarded).
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ok_while_broken = manager.finish_disposable(id);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!ok_while_broken);
+
+    // Removing the machine cleans stopped disposable leftovers without conflicting with its own removal hold.
+    std::fs::write(&leftover, b"leftover-before-remove").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let kept = manager.remove(id).unwrap();
+    assert!(kept.is_some());
+    assert!(!leftover.exists(), "Manager::remove must discard stopped disposable overlays");
+}
+
+#[cfg(test)]
+#[test]
+fn file_and_directory_transfer_progress_wrappers_fail_cleanly_when_machine_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+    let id = manager.create(crate::Definition { name: "Stopped".into(), ..Default::default() }).unwrap();
+    let sample_dir = dir.path().join("drop");
+    std::fs::create_dir(&sample_dir).unwrap();
+    let sample_file = sample_dir.join("hello.txt");
+    std::fs::write(&sample_file, b"hi").unwrap();
+    let dest = dir.path().join("fetched.txt");
+
+    assert!(manager.send_file_with_progress(id, &sample_file, "/tmp/hi", &mut |_, _| true).is_err());
+    assert!(manager.send_dir(id, &sample_dir, "/tmp/drop").is_err());
+    assert!(manager.send_dir_with_progress(id, &sample_dir, "/tmp/drop", &mut |_, _| true).is_err());
+    assert!(manager.fetch_file_with_progress(id, "/tmp/hi", &dest, &mut |_, _| true).is_err());
+    assert!(manager.fetch_dir(id, "/tmp/drop", &dir.path().join("fetched")).is_err());
+    assert!(manager.fetch_dir_with_progress(id, "/tmp/drop", &dir.path().join("fetched"), &mut |_, _| true).is_err());
+    assert!(!dest.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn host_sleep_markers_and_stopped_machine_policies_behave_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    let token = MachineId::new_v4();
+
+    // Missing marker -> Ok(None).
+    assert_eq!(read_sleep_marker(folder), Ok(None));
+
+    // Write + read round-trip + clear.
+    write_sleep_marker(folder, Some(token)).unwrap();
+    assert_eq!(read_sleep_marker(folder), Ok(Some(SleepMarker { version: 1, token: Some(token) })));
+    clear_sleep_marker(folder);
+    assert_eq!(read_sleep_marker(folder), Ok(None));
+
+    // Corrupt, unsupported version, oversized, and non-regular markers are refused cleanly.
+    let marker_path = folder.join(SLEEP_PAUSED);
+    std::fs::write(&marker_path, b"{bad").unwrap();
+    assert!(read_sleep_marker(folder).is_err());
+    std::fs::write(&marker_path, br#"{"version":2}"#).unwrap();
+    assert!(read_sleep_marker(folder).unwrap_err().contains("version 2"));
+    std::fs::write(&marker_path, vec![b' '; (MAX_SLEEP_MARKER_BYTES + 1) as usize]).unwrap();
+    assert!(read_sleep_marker(folder).is_err());
+    std::fs::remove_file(&marker_path).unwrap();
+    std::fs::create_dir(&marker_path).unwrap();
+    assert!(read_sleep_marker(folder).is_err());
+    assert!(write_sleep_marker(folder, None).is_err());
+    std::fs::remove_dir(&marker_path).unwrap();
+
+    // Stopped machines with HostSleep::Pause are no-ops during prepare, and stale markers are cleaned on resume.
+    let lib = dir.path().join("lab.json");
+    let mut manager = Manager::open(Some(lib.clone())).unwrap();
+    let id = manager
+        .create(crate::Definition {
+            name: "SleepLab".into(),
+            host_sleep: crate::HostSleep::Pause,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(manager.prepare_for_host_sleep().unwrap().is_empty());
+    assert!(manager.resume_after_host_sleep().unwrap().is_empty());
+
+    // Simulate a leftover marker inside a stopped machine's folder: resume clears it safely.
+    let vm_dir = boxcraft_io::storage::directory(&lib, id).unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut private = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    private.recursive(true).create(&vm_dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(vm_dir.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resumed = manager.resume_after_host_sleep().unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Host sleep policy can be changed while a guest runs (running_changes allows it).
+    let base = crate::Definition::default();
+    let edited = crate::Definition { host_sleep: crate::HostSleep::Pause, ..base.clone() };
+    assert!(crate::only_running_changes(&base, &edited));
+
+    // Exercise every prepare/resume state transition directly on a machine folder.
+    let mut keep_machine = manager.get(id).unwrap().clone();
+    keep_machine.config.host_sleep = crate::HostSleep::KeepRunning;
+    assert!(
+        prepare_machine_for_host_sleep(
+            &keep_machine,
+            || Ok("running".into()),
+            || Some(token),
+            || panic!("KeepRunning must never pause"),
+            || Ok(vm_dir.clone()),
+        )
+        .is_none()
+    );
+
+    let pause_machine = manager.get(id).unwrap().clone();
+    // Manually paused guest is reported already_paused and gets no marker.
+    let already = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("paused".into()),
+        || Some(token),
+        || panic!("already paused must not re-pause"),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(already.action, "already_paused");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Pause failure reports failed without writing a marker.
+    let failed_pause = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Err("qmp closed".into()),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(failed_pause.action, "failed");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Successful pause with failing marker write reports paused with detail.
+    let marker_err = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Ok(()),
+        || Err("no folder".into()),
+    )
+    .unwrap();
+    assert_eq!(marker_err.action, "paused");
+    assert!(marker_err.detail.as_deref().unwrap().contains("sleep marker"));
+
+    // Successful pause writes session-bound marker.
+    let paused = prepare_machine_for_host_sleep(
+        &pause_machine,
+        || Ok("running".into()),
+        || Some(token),
+        || Ok(()),
+        || Ok(vm_dir.clone()),
+    )
+    .unwrap();
+    assert_eq!(paused.action, "paused");
+    assert_eq!(paused.detail, None);
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(Some(SleepMarker { version: 1, token: Some(token) })));
+
+    // State query failure leaves marker untouched and reports failed.
+    let state_err = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Err("probe failed".into()),
+        || Some(token),
+        || panic!("must not resume on state error"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(state_err.action, "failed");
+    assert!(read_sleep_marker(&vm_dir).unwrap().is_some());
+
+    // Mismatched session token clears stale marker and leaves guest paused.
+    let other_token = MachineId::new_v4();
+    let stale_tok = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(other_token),
+        || panic!("must not resume mismatched session"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(stale_tok.action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Corrupt marker is cleared cleanly on resume.
+    std::fs::write(vm_dir.join(SLEEP_PAUSED), b"{bad").unwrap();
+    let corrupt = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || panic!("must not resume corrupt marker"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(corrupt.action, "cleared_stale");
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Resume failure reports failed and keeps marker for retry.
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resume_err = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Err("qmp refused".into()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(resume_err.action, "failed");
+
+    // Matching session token resumes, clears marker, and records best-effort sync_time.
+    let resumed_ok = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Ok(()),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(resumed_ok.action, "resumed");
+    assert_eq!(resumed_ok.detail.as_deref(), Some("Guest clock synced."));
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+
+    // Sync time failure does not fail resume.
+    write_sleep_marker(&vm_dir, Some(token)).unwrap();
+    let resumed_nosync = resume_machine_after_host_sleep(
+        &pause_machine,
+        &vm_dir,
+        || Ok("paused".into()),
+        || Some(token),
+        || Ok(()),
+        || Err("no agent".into()),
+    )
+    .unwrap();
+    assert_eq!(resumed_nosync.action, "resumed");
+    assert_eq!(resumed_nosync.detail, None);
+    assert_eq!(read_sleep_marker(&vm_dir), Ok(None));
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
+#[test]
+fn serial_socket_is_not_listening_with_only_a_stale_socket_or_live_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lab.json");
+    let mut manager = Manager::open(Some(lib.clone())).unwrap();
+    let id = manager
+        .create(crate::Definition {
+            name: "SerialLab".into(),
+            cpus: 1,
+            memory_mib: 512,
+            disk_gib: 1,
+            firmware: crate::Firmware::Bios,
+            architecture: crate::Architecture::X86_64,
+            serial: crate::Serial::Socket,
+            ..Default::default()
+        })
+        .unwrap();
+    // Attach a synthetic disk record so serial_socket() resolves the private machine folder without qemu-img.
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&lib).unwrap()).unwrap();
+    saved["library"]["machines"][0]["disk"] =
+        serde_json::json!({"id": id, "gib": 1, "architecture": "x86_64", "firmware": "bios"});
+    std::fs::write(&lib, serde_json::to_vec(&saved).unwrap()).unwrap();
+    manager.reload().unwrap();
+
+    let disk_dir = manager.disk_dir(id).unwrap();
+    for part in [disk_dir.parent().unwrap(), &disk_dir] {
+        std::fs::create_dir(part).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    std::fs::write(disk_dir.join("spec.json"), b"{}").unwrap();
+
+    let socket = manager.serial_socket(id).unwrap();
+    // Stale socket file left behind after an earlier disk run must not report listening when no disk session runs.
+    std::fs::write(&socket, b"").unwrap();
+    assert!(!manager.serial_socket_listening(id));
+
+    // Even when a live ISO session folder exists beside the disk folder, only the disk instance counts.
+    let live_dir = disk_dir.with_file_name(format!("{id}.live"));
+    std::fs::create_dir(&live_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&live_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        live_dir.join("runtime.json"),
+        serde_json::json!({"id": id, "token": crate::MachineId::new_v4(), "guided": false, "optical": true})
+            .to_string(),
+    )
+    .unwrap();
+    assert!(!manager.serial_socket_listening(id));
+    assert!(manager.serial_send(id, "hi", std::time::Duration::from_millis(50)).is_err());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn usb_manager_helpers_cover_saved_rules_offline_queries_and_ownership_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("usb.json");
+    let mut manager = Manager::open(Some(lib)).unwrap();
+    let id = manager.create(crate::Definition { name: "UsbBox".into(), ..Default::default() }).unwrap();
+    let other = manager.create(crate::Definition { name: "Sibling".into(), ..Default::default() }).unwrap();
+
+    let rule: crate::UsbDevice = "1050:0407".parse().unwrap();
+    manager.set_usb_devices(id, vec![rule.clone()]).unwrap();
+    assert_eq!(manager.get(id).unwrap().config.usb_devices, vec![rule]);
+    assert!(manager.attached_usb(id).unwrap().is_empty());
+    assert_eq!(manager.usb_session_token(id), None);
+    assert!(manager.held_usb_by_others(id).unwrap().is_empty());
+    assert!(manager.held_usb_by_others(other).unwrap().is_empty());
+
+    let cfg = manager.get(id).unwrap().config.clone();
+    let empty_cfg = manager.get(other).unwrap().config.clone();
+    let no_usb = crate::Passthrough::default();
+    assert!(manager.apply_held_usb(other, &empty_cfg, &no_usb).unwrap().held_usb.is_empty());
+    assert!(manager.apply_held_usb(id, &cfg, &no_usb).unwrap().held_usb.is_empty());
+    assert!(manager.attach_usb(id, "1050:0407").is_err());
+    assert!(manager.detach_usb(id, "1050:0407").is_err());
 }

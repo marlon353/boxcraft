@@ -42,7 +42,7 @@ fn case() -> impl Strategy<Value = (Library, String)> {
             names.retain(|name| seen.insert(name.to_lowercase()));
             let machines = names.into_iter().enumerate().map(|(i, name)| machine(i, name)).collect();
             let pad = " ".repeat(padding);
-            (Library { machines }, format!("{pad}{wanted}{pad}"))
+            (Library { machines, ..Default::default() }, format!("{pad}{wanted}{pad}"))
         },
     )
 }

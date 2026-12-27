@@ -222,7 +222,7 @@ fn the_console_draws_types_and_sends_only_the_last_move_before_a_click() {
     let positions = hyper_v.arg("SetAbsolutePosition", "HorizontalPosition");
     assert!(positions.len() < 5 && positions.contains(&Value::I32(60)), "{positions:?}");
     assert_eq!(hyper_v.arg("SetButtonState", "IsDown"), [Value::Bool(true), Value::Bool(false)]);
-    let frame = link.frame.lock().unwrap().take().unwrap();
+    let frame = link.frame.lock().unwrap().take_full().unwrap();
     assert_eq!((frame.width, frame.height), (2, 1));
     assert_eq!(frame.pixels[..4], [255, 0, 0, 255]);
     assert!(matches!(events.try_recv(), Ok(Notice::Running { .. })));

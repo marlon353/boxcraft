@@ -3,7 +3,7 @@
 //! before the guest runs again, so a saved state is never loaded twice. Nothing is written into the
 //! disk image, so this works with either firmware and leaves the snapshot list alone.
 use super::{Boot, Instance, Monitor, checked_path, execute, lock, log, regular, request, text, wants_tpm};
-use boxcraft_model::MachineId;
+use boxcraft_model::{Definition, MachineId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -41,8 +41,16 @@ pub(super) struct Launch {
     /// The start kept a serial log to answer the disc's key prompt, which is part of its hardware.
     #[serde(default)]
     pub(super) disc_prompt: bool,
+    #[serde(default)]
+    pub(super) pxe: bool,
     /// Why this session cannot be suspended, as the end of "because …".
     blocker: Option<String>,
+    /// True when the guest booted with passthrough PCI/USB devices in its launch command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    boot_devices: bool,
+    /// True while one or more hot-plugged host USB devices are currently attached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hotplug_usb: bool,
 }
 
 /// Size and modification time of a file the guest writes.
@@ -116,6 +124,8 @@ pub fn seal(dir: &Path, files: &[&Path]) -> Result<(), String> {
     write(dir, META, &saved)
 }
 
+pub(super) const DEVICES_BLOCKER: &str = "it uses devices of this computer";
+
 /// The running session can no longer be reproduced by a start, for example after its floppy was
 /// swapped. `reason` ends the sentence "… cannot be suspended to disk because".
 pub fn block(dir: &Path, reason: &str) {
@@ -125,14 +135,30 @@ pub fn block(dir: &Path, reason: &str) {
     }
 }
 
+/// Track whether hot-plugged host USB devices are currently attached, independently of boot-time
+/// passthrough or persistent media-change blockers (such as floppy swaps).
+pub fn set_hotplug_usb(dir: &Path, attached: bool) -> Result<(), String> {
+    if let Some(mut launch) = read::<Launch>(dir, LAUNCH)? {
+        launch.hotplug_usb = attached;
+        write(dir, LAUNCH, &launch)?;
+    }
+    Ok(())
+}
+
 impl Launch {
-    pub(super) fn new(plan: &Boot<'_>, run: &Instance, cmd: &Command) -> Self {
+    pub(super) fn new(plan: &Boot<'_>, run: &Instance, cmd: &Command, pxe: bool) -> Self {
         let name = run.name();
+        let has_usb_host = cmd.get_args().any(|arg| arg.to_str().is_some_and(|s| s.starts_with("usb-host,")));
+        let boot_devices = !plan.devices.is_empty() || has_usb_host;
         let blocker = [
             (plan.setup.is_some(), "guided setup is running in it"),
             (plan.key.is_some(), "its disk is encrypted and the saved memory would not be"),
-            (!plan.devices.is_empty(), "it uses devices of this computer"),
+            (boot_devices, DEVICES_BLOCKER),
             (wants_tpm(plan), "its TPM keeps its state outside QEMU"),
+            (
+                plan.kernel.is_some() && !plan.installer && plan.setup.is_none() && !pxe,
+                "it started with a direct boot kernel",
+            ),
         ]
         .iter()
         .find_map(|(blocked, why)| blocked.then(|| (*why).to_owned()));
@@ -145,8 +171,18 @@ impl Launch {
             optical: plan.optical.map(Path::to_path_buf),
             installer: plan.installer,
             disc_prompt: plan.disc_prompt,
+            pxe,
             blocker,
+            boot_devices,
+            hotplug_usb: false,
         }
+    }
+
+    /// The definition with the guest agent channel this start had, when it is left to the guest's label. Another
+    /// BoxCraft version may read the label differently, and the saved memory needs the same hardware.
+    pub(super) fn agent_kept(&self, config: &Definition) -> Definition {
+        let had = self.args.iter().any(|arg| super::AGENT.last().is_some_and(|port| arg == port));
+        Definition { guest_agent: config.guest_agent.or(Some(had)), ..config.clone() }
     }
 
     /// Best effort: a session without this record still runs, and says so when asked to suspend.
@@ -167,10 +203,19 @@ impl Saved {
 
     /// Refuse a start that would give the saved memory other hardware or another disk.
     pub(super) fn fits(&self, now: &Launch, files: &[&Path]) -> Result<(), String> {
-        // The serial log of a socket port is the host's copy of the output, not the guest's hardware, so a
-        // state saved before socket ports kept one still resumes.
+        // The serial log of a socket port and the host `-sandbox` seccomp policy are host-side
+        // choices, not virtual guest hardware, so a state saved before they existed still resumes.
         let guest = |args: &[String]| -> Vec<String> {
-            args.iter().map(|arg| arg.replace(super::serial::SOCKET_LOG, "")).collect()
+            let mut out = Vec::with_capacity(args.len());
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "-sandbox" {
+                    let _ = iter.next();
+                    continue;
+                }
+                out.push(arg.replace(super::serial::SOCKET_LOG, ""));
+            }
+            out
         };
         if guest(&now.args) != guest(&self.launch.args) {
             return Err(CHANGED.into());
@@ -248,6 +293,21 @@ fn finish(stream: &mut Monitor) -> Result<(), String> {
     }
 }
 
+pub(super) const OPTICAL_EJECTED: &str = "its optical disc was ejected while it ran";
+
+pub(super) fn optical_ejected_error(had_optical: bool, blocks: &Value) -> Option<String> {
+    if had_optical
+        && blocks
+            .as_array()
+            .is_some_and(|devices| !devices.iter().any(|d| d["removable"] == true && d["inserted"].is_object()))
+    {
+        return Some(format!(
+            "This guest cannot be suspended to disk because {OPTICAL_EJECTED}. Shut it down instead."
+        ));
+    }
+    None
+}
+
 impl Instance {
     /// Save the guest's memory and devices to the machine folder and stop QEMU. A failure before the
     /// state is complete leaves the guest running as it was. The disk is not written by this.
@@ -259,13 +319,23 @@ impl Instance {
         if self.guided {
             return Err("Guided setup cannot be suspended to disk. Wait for it to finish.".into());
         }
+        if self.disposable {
+            return Err(
+                "A disposable session discards its changes when it stops, so it cannot be suspended to disk.".into()
+            );
+        }
+        let _lock = lock(&self.dir, "command.lock")?;
         let launch = read::<Launch>(&self.dir, LAUNCH)?.filter(|launch| launch.token == self.token).ok_or(
             "This guest was started by a BoxCraft without suspend to disk. Shut it down and start it again to be able to suspend it.",
         )?;
         if let Some(why) = &launch.blocker {
             return Err(format!("This guest cannot be suspended to disk because {why}. Shut it down instead."));
         }
-        let _lock = lock(&self.dir, "command.lock")?;
+        if launch.hotplug_usb {
+            return Err(format!(
+                "This guest cannot be suspended to disk because {DEVICES_BLOCKER}. Shut it down instead."
+            ));
+        }
         let mut stream = self.monitor("commands").map_err(text)?;
         let before = request(&mut stream, "query-status").map_err(text)?;
         let paused = match before["status"].as_str() {
@@ -273,6 +343,12 @@ impl Instance {
             Some("paused") => true,
             other => return Err(format!("A guest in state {} cannot be suspended.", other.unwrap_or("unknown"))),
         };
+        if launch.optical.is_some()
+            && let Ok(blocks) = request(&mut stream, "query-block")
+            && let Some(err) = optical_ejected_error(true, &blocks)
+        {
+            return Err(err);
+        }
         let qemu = version(&mut stream)?;
         // An earlier state is gone before a new one is written, so a half-written file never counts.
         discard(&self.dir)?;
@@ -338,8 +414,51 @@ fn launch(args: &[&str]) -> Launch {
         optical: None,
         installer: false,
         disc_prompt: false,
+        pxe: false,
         blocker: None,
+        boot_devices: false,
+        hotplug_usb: false,
     }
+}
+
+#[test]
+fn hotplug_usb_unblock_restores_suspend_only_when_no_boot_devices_or_other_blocker() {
+    let dir = tempfile::tempdir().unwrap();
+    // Without launch.json, updating the hot-plug guard is a no-op.
+    set_hotplug_usb(dir.path(), true).unwrap();
+    let base = launch(&["qemu-system-x86_64"]);
+    write(dir.path(), LAUNCH, &base).unwrap();
+    set_hotplug_usb(dir.path(), true).unwrap();
+    let after_attach = read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap();
+    assert!(after_attach.hotplug_usb && after_attach.blocker.is_none());
+    set_hotplug_usb(dir.path(), false).unwrap();
+    let after_detach = read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap();
+    assert!(!after_detach.hotplug_usb && after_detach.blocker.is_none());
+
+    // A media-change blocker recorded while USB is attached stays intact after USB detaches.
+    set_hotplug_usb(dir.path(), true).unwrap();
+    block(dir.path(), "its floppy image was changed while it ran");
+    set_hotplug_usb(dir.path(), false).unwrap();
+    let after_floppy = read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap();
+    assert!(!after_floppy.hotplug_usb);
+    assert_eq!(after_floppy.blocker.as_deref(), Some("its floppy image was changed while it ran"));
+
+    // Boot-time devices keep suspend blocked even after detaching hot-plugged USB.
+    let with_boot = Launch { boot_devices: true, blocker: Some(DEVICES_BLOCKER.into()), ..base.clone() };
+    write(dir.path(), LAUNCH, &with_boot).unwrap();
+    set_hotplug_usb(dir.path(), false).unwrap();
+    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some(DEVICES_BLOCKER));
+
+    // Independent blockers (such as encryption) stay untouched.
+    let encrypted = Launch { blocker: Some("its disk is encrypted".into()), ..base };
+    write(dir.path(), LAUNCH, &encrypted).unwrap();
+    set_hotplug_usb(dir.path(), true).unwrap();
+    set_hotplug_usb(dir.path(), false).unwrap();
+    assert_eq!(read::<Launch>(dir.path(), LAUNCH).unwrap().unwrap().blocker.as_deref(), Some("its disk is encrypted"));
+
+    // Corrupted launch metadata propagates an error so attach_usb does not silently succeed unguarded.
+    fs::write(dir.path().join(LAUNCH), "{not json").unwrap();
+    assert!(set_hotplug_usb(dir.path(), true).is_err());
 }
 
 #[cfg(test)]
@@ -391,6 +510,19 @@ fn a_resume_is_refused_when_the_arguments_or_the_disk_changed_since_the_suspend(
     let (old, _) = folder_with_state(&port(before));
     let logged = port(&format!("{before}{}", super::serial::SOCKET_LOG));
     Saved::load(old.path()).unwrap().fits(&Launch { token: MachineId::new_v4(), ..logged }, &[]).unwrap();
+    // Host-side `-sandbox` confinement changes neither guest hardware nor migration layout.
+    let sandboxed = launch(&[
+        "qemu",
+        "-m",
+        "512M",
+        "-name",
+        "BoxCraft-SESSION",
+        "-sandbox",
+        "on,obsolete=deny,resourcecontrol=deny",
+    ]);
+    saved.fits(&sandboxed, &files).unwrap();
+    let (from_sandboxed, _) = folder_with_state(&sandboxed);
+    Saved::load(from_sandboxed.path()).unwrap().fits(&same, &[]).unwrap();
     // Another disk state under the saved memory would damage the disk: a restored snapshot, a resize.
     fs::write(&disk, b"another disk").unwrap();
     assert_eq!(saved.fits(&same, &files).err().as_deref(), Some(DISK_CHANGED));
@@ -417,7 +549,7 @@ fn a_session_without_its_own_launch_record_or_with_a_blocker_is_not_suspended() 
     let error = run.suspend().unwrap_err();
     assert!(error.contains("because its floppy disk was changed while it ran"), "{error}");
     assert!(!saved(dir.path()));
-    for refused in [Instance { live: true, ..run }, {
+    for refused in [Instance { live: true, ..run.clone() }, Instance { disposable: true, ..run }, {
         let guided: Instance =
             serde_json::from_value(json!({"id":id,"token":id,"guided":true,"optical":false})).unwrap();
         Instance { dir: dir.path().into(), ..guided }
@@ -437,4 +569,103 @@ fn the_state_files_are_never_followed_through_a_link() {
     assert!(!saved(dir.path()));
     assert!(discard(dir.path()).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"kept");
+}
+
+#[test]
+fn a_resumed_guest_keeps_the_agent_channel_its_label_had_when_it_was_suspended() {
+    for guest in ["Debian", "Windows XP"] {
+        let config = Definition { guest: guest.into(), ..Default::default() };
+        assert!(launch(&super::AGENT).agent_kept(&config).agent_channel(), "{guest}");
+        assert!(!launch(&["-S"]).agent_kept(&config).agent_channel(), "{guest}");
+        // A choice made for the machine is a setting like any other.
+        let chosen = Definition { guest_agent: Some(false), ..config };
+        assert!(!launch(&super::AGENT).agent_kept(&chosen).agent_channel(), "{guest}");
+    }
+}
+
+#[test]
+fn ejecting_an_optical_disc_blocks_suspend_and_empty_tray_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run: Instance = serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":true})).unwrap();
+    let run = Instance { dir: dir.path().into(), ..run };
+    Launch { token: id, optical: Some(PathBuf::from("/tmp/disc.iso")), ..launch(&["qemu"]) }.record(dir.path());
+    block(dir.path(), OPTICAL_EJECTED);
+    let err = run.suspend().unwrap_err();
+    assert!(err.contains("optical disc was ejected while it ran"), "{err}");
+
+    let empty_tray = json!([{"removable": true}]);
+    let inserted = json!([{"removable": true, "inserted": {"file": "/tmp/disc.iso"}}]);
+    assert!(optical_ejected_error(true, &empty_tray).is_some_and(|m| m.contains(OPTICAL_EJECTED)));
+    assert!(optical_ejected_error(true, &inserted).is_none());
+    assert!(optical_ejected_error(false, &empty_tray).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn qmp_eject_and_guest_ejected_tray_both_refuse_suspend() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let id = MachineId::new_v4();
+    let run: Instance = serde_json::from_value(json!({"id":id,"token":id,"guided":false,"optical":true})).unwrap();
+    let run = Instance { dir: dir.path().into(), ..run };
+    let initial = Launch { token: id, optical: Some(PathBuf::from("/tmp/disc.iso")), ..launch(&["qemu"]) };
+    initial.record(dir.path());
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "managed::a_process_that_waits", &run.name()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    fs::write(dir.path().join("qemu.pid"), child.id().to_string()).unwrap();
+    let seen = (0..100).any(|_| {
+        let up = run.running();
+        if !up {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        up
+    });
+    assert!(seen);
+
+    let listener = UnixListener::bind(dir.path().join("commands")).unwrap();
+    let session_name = run.name();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            writeln!(stream, r#"{{"QMP":{{"version":{{}}}}}}"#).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let reply = match req["execute"].as_str() {
+                    Some("query-name") => json!({"return":{"name": session_name}}),
+                    Some("query-status") => json!({"return":{"status":"running"}}),
+                    Some("query-block") => json!({"return":[{"removable":true}]}),
+                    _ => json!({"return":{}}),
+                };
+                writeln!(stream, "{reply}").unwrap();
+            }
+        }
+    });
+
+    // 1. Ejecting through Instance::control records the suspend blocker.
+    run.control(super::Control::Eject).unwrap();
+    let blocked = run.suspend().unwrap_err();
+    assert!(blocked.contains(OPTICAL_EJECTED), "{blocked}");
+
+    // 2. Without a recorded blocker (e.g. guest-initiated eject), suspend inspects query-block.
+    initial.record(dir.path());
+    let detected = run.suspend().unwrap_err();
+    assert!(detected.contains(OPTICAL_EJECTED), "{detected}");
+
+    let _ = server.join();
+    let _ = child.kill();
+    let _ = child.wait();
 }

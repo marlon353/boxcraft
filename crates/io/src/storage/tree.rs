@@ -13,9 +13,23 @@
 //!   an unfinished rename is undone on the next read.
 //! - **Restore** cannot be told from the names. It is marked as pending first, and while the mark
 //!   stands the current state's parent is reported as unknown.
+use boxcraft_model::MachineId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// A bounded screenshot of the guest immediately before a live checkpoint.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SnapshotPreview {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl SnapshotPreview {
+    pub const MAX_WIDTH: u32 = 320;
+    pub const MAX_HEIGHT: u32 = 200;
+}
 
 pub(super) const FILE: &str = "snapshots.json";
 /// Far more than 128 entries with 64-byte names need.
@@ -47,6 +61,9 @@ struct Entry {
     renamed_from: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     description: String,
+    /// Local sidecar identifier, not the snapshot name. Renames keep the same file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<MachineId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +104,25 @@ pub struct SnapshotNode {
     /// Optional text kept in the local snapshot record, not in the disk image.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
+    #[serde(skip)]
+    preview: Option<MachineId>,
     /// Nesting below a root, which has 0.
     pub depth: usize,
+}
+
+impl SnapshotNode {
+    /// A preview may be absent, unreadable, or removed by a later edit. These do not affect the snapshot.
+    pub fn preview(&self, dir: &Path) -> Option<SnapshotPreview> {
+        #[cfg(qcow_store)]
+        {
+            super::snapshot_preview::read(dir, self.preview?).ok()
+        }
+        #[cfg(not(qcow_store))]
+        {
+            let _ = (dir, self.preview);
+            None
+        }
+    }
 }
 
 /// Where the machine's present disk state comes from.
@@ -144,6 +178,7 @@ impl SnapshotTree {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Change<'a> {
     pub create: Option<&'a str>,
+    pub create_description: Option<&'a str>,
     pub restore: Option<&'a str>,
     pub delete: &'a [String],
     pub rename: Option<(&'a str, &'a str)>,
@@ -267,6 +302,7 @@ impl Record {
                     .snapshots
                     .get(&disk[at].name)
                     .map_or_else(String::new, |entry| entry.description.clone()),
+                preview: self.snapshots.get(&disk[at].name).and_then(|entry| entry.preview),
                 depth,
             });
             stack.extend(
@@ -354,6 +390,30 @@ pub(super) fn imported<'a>(
     Ok(())
 }
 
+/// Copy a reconciled snapshot tree record from `source_dir` into a freshly staged clone folder.
+/// Refuses an unreadable record so a full-history clone never drops parent relationships silently.
+#[cfg(qcow_store)]
+pub(super) fn copy_for_clone(source_dir: &Path, stage_dir: &Path, disk: &[String]) -> Result<(), super::Error> {
+    use std::io::Write;
+    if !source_dir.join(FILE).try_exists()? {
+        return Ok(());
+    }
+    let (mut record, unreadable) = load(source_dir);
+    if let Some(note) = unreadable {
+        return Err(super::Error::Disk(note));
+    }
+    record.reconcile(&disk.iter().map(String::as_str).collect());
+    record.version = 1;
+    record.restoring = None;
+    for entry in record.snapshots.values_mut() {
+        entry.preview = None;
+    }
+    let mut file = super::os::create_new(&stage_dir.join(FILE))?;
+    file.write_all(&serde_json::to_vec_pretty(&record)?)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Read the tree of the snapshots `disk` reports. Listing writes nothing, so read-only clients stay
 /// read-only: records of snapshots that are gone are left out here and removed by the next edit.
 pub fn list(dir: &Path, disk: &[OnDisk]) -> SnapshotTree {
@@ -368,10 +428,7 @@ pub(super) fn describe(dir: &Path, disk: &[String], name: &str, text: &str) -> R
     if !disk.iter().any(|known| known == name) {
         return Err(super::Error::Disk(format!("No snapshot named {name:?}")));
     }
-    let description = text.trim();
-    if description.chars().count() > 256 || text.chars().any(char::is_control) {
-        return Err(super::Error::Disk("Use up to 256 characters on one line for a snapshot description".into()));
-    }
+    let description = clean_description(text)?;
     let (mut record, unreadable) = load(dir);
     if let Some(note) = unreadable {
         return Err(super::Error::Disk(note));
@@ -381,7 +438,19 @@ pub(super) fn describe(dir: &Path, disk: &[String], name: &str, text: &str) -> R
         return Ok(());
     }
     record.snapshots.entry(name.into()).or_default().description = description.into();
-    let bytes = serde_json::to_vec_pretty(&record)?;
+    save_description_record(dir, &record)
+}
+
+pub(super) fn clean_description(text: &str) -> Result<&str, super::Error> {
+    let description = text.trim();
+    if description.chars().count() > 256 || text.chars().any(char::is_control) {
+        return Err(super::Error::Disk("Use up to 256 characters on one line for a snapshot description".into()));
+    }
+    Ok(description)
+}
+
+fn save_description_record(dir: &Path, record: &Record) -> Result<(), super::Error> {
+    let bytes = serde_json::to_vec_pretty(record)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(super::Error::Disk("The snapshot record is too large to save another description".into()));
     }
@@ -389,15 +458,60 @@ pub(super) fn describe(dir: &Path, disk: &[String], name: &str, text: &str) -> R
     Ok(())
 }
 
+/// For a requested description, save the record before publishing the disk change. A write failure
+/// must not silently drop the user's text. An unpublished snapshot remains invisible on reload.
+#[cfg(any(qcow_store, target_os = "windows"))]
+pub(super) fn prepare_offline(dir: &Path, disk: &[String], change: &Change) -> Result<Plan, super::Error> {
+    let (Some(name), Some(description)) = (change.create, change.create_description) else {
+        return Ok(before(dir, disk, change));
+    };
+    let (mut record, unreadable) = load(dir);
+    if let Some(note) = unreadable {
+        return Err(super::Error::Disk(note));
+    }
+    record.reconcile(&disk.iter().map(String::as_str).collect());
+    let entry =
+        Entry { taken: now(), parent: record.current.clone(), description: description.into(), ..Default::default() };
+    record.snapshots.insert(name.into(), entry.clone());
+    record.current = Origin::Snapshot(name.into());
+    record.restoring = None;
+    save_description_record(dir, &record)?;
+    Ok(Plan { created: Some(entry) })
+}
+
 /// Call just before the disk changes, with the names on disk now.
 pub fn before(dir: &Path, disk: &[String], change: &Change) -> Plan {
+    before_with_preview(dir, disk, change, None)
+}
+
+/// Stage a preview only for a live create. A capture or thumbnail write failure leaves the checkpoint usable.
+/// The record is reconciled against the disk before any reader can show a staged preview.
+pub fn before_with_preview(dir: &Path, disk: &[String], change: &Change, picture: Option<&SnapshotPreview>) -> Plan {
+    #[cfg(qcow_store)]
+    let preview = change.create.and(picture).and_then(|picture| super::snapshot_preview::write(dir, picture).ok());
+    #[cfg(not(qcow_store))]
+    let preview = {
+        let _ = picture;
+        None
+    };
     let mut plan = Plan::default();
     edit(dir, disk, |record| {
         if let Some(name) = change.create {
-            let entry = Entry { taken: now(), parent: record.current.clone(), ..Default::default() };
-            record.snapshots.insert(name.to_owned(), entry.clone());
-            record.current = Origin::Snapshot(name.to_owned());
-            record.restoring = None;
+            let mut entry = Entry { taken: now(), parent: record.current.clone(), preview, ..Default::default() };
+            if change.delete.is_empty() {
+                record.snapshots.insert(name.to_owned(), entry.clone());
+                record.current = Origin::Snapshot(name.to_owned());
+                record.restoring = None;
+            } else {
+                // A create-and-prune is replayed from the journal. Do not write a transient extra
+                // entry to the tree: at the cap, the next load would reject the entire record.
+                while let Origin::Snapshot(parent) = &entry.parent {
+                    if !change.delete.iter().any(|name| name == parent) {
+                        break;
+                    }
+                    entry.parent = record.origin(parent);
+                }
+            }
             plan.created = Some(entry);
         }
         if let Some((from, to)) = change.rename {
@@ -423,6 +537,7 @@ pub fn after(dir: &Path, disk: &[String], change: &Change, plan: &Plan) {
         }
         // Deleted names are no longer on disk, so reconciling has already moved their children up.
     });
+    prune_previews(dir);
 }
 
 /// Call when the edit failed with the disk unchanged, with the names on disk.
@@ -432,6 +547,21 @@ pub fn failed(dir: &Path, disk: &[String], change: &Change) {
             record.restoring = None;
         }
     });
+    prune_previews(dir);
+}
+
+fn prune_previews(dir: &Path) {
+    #[cfg(qcow_store)]
+    {
+        let (record, note) = load(dir);
+        if note.is_none() && record.version == 1 {
+            // Use only the durable record, not a speculative edit that may have failed to save.
+            let keep = record.snapshots.values().filter_map(|entry| entry.preview).collect();
+            super::snapshot_preview::prune(dir, &keep);
+        }
+    }
+    #[cfg(not(qcow_store))]
+    let _ = dir;
 }
 
 #[cfg(test)]
@@ -441,6 +571,69 @@ mod tests {
     use proptest::option;
     use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
     use proptest::sample::{select, subsequence};
+
+    #[cfg(any(qcow_store, target_os = "windows"))]
+    #[test]
+    fn a_described_create_refuses_to_replace_an_unreadable_snapshot_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, b"unreadable snapshot record").unwrap();
+        let create = Change { create: Some("New"), create_description: Some("Keep this note"), ..Default::default() };
+        assert!(prepare_offline(dir.path(), &[], &create).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"unreadable snapshot record");
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn preview_follows_rename_is_not_cloned_and_is_removed_with_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let picture = SnapshotPreview { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 0, 255, 255] };
+        let create = Change { create: Some("Before"), ..Default::default() };
+        let plan = before_with_preview(dir.path(), &[], &create, Some(&picture));
+        assert!(list(dir.path(), &[]).nodes.is_empty());
+        after(dir.path(), &["Before".into()], &create, &plan);
+        let visible = |name: &str| [OnDisk { name: name.into(), memory: true, taken: None }];
+        let tree = list(dir.path(), &visible("Before"));
+        let node = tree.node("Before").unwrap();
+        assert_eq!(node.preview(dir.path()), Some(picture));
+        assert_eq!(serde_json::to_value(node).unwrap().get("preview"), None);
+        let folder = dir.path().join(super::super::tx::SNAPSHOT_META);
+        let path = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let rename = Change { rename: Some(("Before", "Renamed")), ..Default::default() };
+        let plan = before(dir.path(), &["Before".into()], &rename);
+        assert!(list(dir.path(), &visible("Before")).node("Before").unwrap().preview(dir.path()).is_some());
+        after(dir.path(), &["Renamed".into()], &rename, &plan);
+        let renamed = list(dir.path(), &visible("Renamed"));
+        assert!(renamed.node("Renamed").unwrap().preview(dir.path()).is_some());
+        copy_for_clone(dir.path(), copy.path(), &["Renamed".into()]).unwrap();
+        let copied = list(copy.path(), &visible("Renamed"));
+        assert!(copied.node("Renamed").unwrap().preview.is_none());
+        assert!(!copy.path().join(super::super::tx::SNAPSHOT_META).exists());
+        std::fs::write(folder.join("other.png"), b"not ours").unwrap();
+        let gone = ["Renamed".into()];
+        let delete = Change { delete: &gone, ..Default::default() };
+        let plan = before(dir.path(), &gone, &delete);
+        after(dir.path(), &[], &delete, &plan);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(folder.join("other.png")).unwrap(), b"not ours");
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn a_failed_create_leaves_no_preview_and_an_offline_create_does_not_make_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = SnapshotPreview { width: 1, height: 1, rgba: vec![255; 4] };
+        let create = Change { create: Some("Base"), ..Default::default() };
+        before_with_preview(dir.path(), &[], &create, Some(&picture));
+        failed(dir.path(), &[], &create);
+        let folder = dir.path().join(super::super::tx::SNAPSHOT_META);
+        assert!(std::fs::read_dir(folder).unwrap().next().is_none());
+        let plan = before(dir.path(), &[], &create);
+        after(dir.path(), &["Base".into()], &create, &plan);
+        let disk = [OnDisk { name: "Base".into(), ..Default::default() }];
+        assert!(list(dir.path(), &disk).node("Base").unwrap().preview(dir.path()).is_none());
+    }
 
     #[test]
     fn description_is_metadata_and_follows_a_snapshot_through_rename() {
@@ -464,6 +657,36 @@ mod tests {
         std::fs::write(dir.path().join(FILE), unreadable).unwrap();
         assert!(describe(dir.path(), &after, "Later", "leave the old record alone").is_err());
         assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), unreadable);
+    }
+
+    #[cfg(qcow_store)]
+    #[test]
+    fn copy_for_clone_preserves_reconciled_tree_and_refuses_corrupt_record() {
+        let mut src = Fixture::new();
+        src.create("Root");
+        src.create("BranchA");
+        src.restore("Root");
+        src.create("BranchB");
+        describe(src.path(), &src.disk, "BranchA", "Experiment A").unwrap();
+
+        // Copy valid branched tree with description intact.
+        let dst = tempfile::tempdir().unwrap();
+        copy_for_clone(src.path(), dst.path(), &src.disk).unwrap();
+        let on_disk: Vec<OnDisk> =
+            src.disk.iter().map(|name| OnDisk { name: name.clone(), ..Default::default() }).collect();
+        let cloned = list(dst.path(), &on_disk);
+        assert_eq!(cloned.current.parent.as_deref(), Some("BranchB"));
+        assert!(cloned.current.parent_known);
+        assert_eq!(cloned.node("BranchA").unwrap().parent.as_deref(), Some("Root"));
+        assert_eq!(cloned.node("BranchA").unwrap().description, "Experiment A");
+        assert_eq!(cloned.node("BranchB").unwrap().parent.as_deref(), Some("Root"));
+
+        // Corrupt source record fails closed rather than silently dropping parent history.
+        let corrupt = tempfile::tempdir().unwrap();
+        std::fs::write(corrupt.path().join(FILE), b"not json").unwrap();
+        let dst2 = tempfile::tempdir().unwrap();
+        assert!(copy_for_clone(corrupt.path(), dst2.path(), &src.disk).is_err());
+        assert!(!dst2.path().join(FILE).exists());
     }
 
     struct Fixture {
@@ -644,10 +867,19 @@ mod tests {
         f.create("Auto 2026-12-20 08.31.55");
         let pruned = ["Auto 2026-12-20 08.31.55".to_owned()];
         let change = Change { create: Some("Auto 2026-12-21 08.31.55"), delete: &pruned, ..Default::default() };
+        let before_shape = f.shape();
+        before(f.path(), &f.disk, &change);
+        assert_eq!(f.shape(), before_shape);
+        failed(f.path(), &f.disk, &change);
+        assert_eq!(f.shape(), before_shape);
+
         let plan = before(f.path(), &f.disk, &change);
         f.disk = vec!["Auto 2026-12-21 08.31.55".into()];
         after(f.path(), &f.disk, &change, &plan);
-        assert_eq!(f.shape(), "Auto 2026-12-21 08.31.55<- current<Auto 2026-12-21 08.31.55");
+        let after_shape = "Auto 2026-12-21 08.31.55<- current<Auto 2026-12-21 08.31.55";
+        assert_eq!(f.shape(), after_shape);
+        after(f.path(), &f.disk, &change, &plan);
+        assert_eq!(f.shape(), after_shape);
     }
 
     #[test]

@@ -1,17 +1,19 @@
 //! Opt-in local REST API: 127.0.0.1 only, a bearer token on every request, no TLS.
 //! Routes map onto the MCP tools, so both surfaces share one grant model and one set of engine calls.
 use boxcraft_engine::MachineId;
+use craft_http_server::{
+    DEFAULT_MAX_HEAD_BYTES as MAX_HEAD, Head, RequestError, Response, TokenError, host_matches_loopback,
+    sanitize_log_line, token_matches,
+};
 use serde_json::{Value, json};
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-const MAX_HEAD: usize = 8 * 1024;
 const MAX_BODY: usize = 4 * 1024;
+const MAX_HEADERS: usize = 32;
 const MAX_CONNECTIONS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -63,93 +65,21 @@ fn bind(port: u16) -> Result<TcpListener, Failure> {
 
 /// Create the file with a new random token, or read an existing private one.
 fn token(path: &Path) -> Result<Zeroizing<String>, Failure> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(path) {
-        Ok(mut file) => {
-            let mut bytes = Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut *bytes).map_err(|error| format!("No random source for the token: {error}"))?;
-            let token = Zeroizing::new(bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-            file.write_all(token.as_bytes())?;
-            file.write_all(b"\n")?;
-            Ok(token)
+    craft_http_server::load_or_create_token(path).map_err(|err| match err {
+        TokenError::InsecurePermissions => {
+            "The token file must be a regular file that only you can read (chmod 600)".into()
         }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let file = std::fs::File::open(path)?;
-            let metadata = file.metadata()?;
-            // shortcut: Windows has no mode bits and its ACL is not read; check it when Windows guests are served.
-            #[cfg(unix)]
-            let private = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 == 0;
-            #[cfg(not(unix))]
-            let private = true;
-            if !metadata.is_file() || !private {
-                return Err("The token file must be a regular file that only you can read (chmod 600)".into());
-            }
-            let mut text = Zeroizing::new(String::new());
-            file.take(1024).read_to_string(&mut text)?;
-            let token = text.trim();
-            if !(32..=512).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-                return Err("The token file must hold one line of 32 to 512 printable ASCII characters".into());
-            }
-            Ok(Zeroizing::new(token.to_owned()))
-        }
-        Err(error) => Err(format!("Cannot create the token file: {error}").into()),
-    }
+        other => other.to_string().into(),
+    })
 }
 
-fn header<'a>(request: &httparse::Request<'_, 'a>, name: &str) -> Result<Option<&'a [u8]>, Reply> {
-    let mut found = request.headers.iter().filter(|header| header.name.eq_ignore_ascii_case(name));
-    let first = found.next().map(|header| header.value);
-    if found.next().is_some() { Err(error(400, "Repeated header")) } else { Ok(first) }
-}
-
-fn read_some(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> Result<(), Reply> {
-    let slow = || error(408, "The request took too long");
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-        return Err(slow());
-    }
-    let mut chunk = [0; 1024];
-    match stream.read(&mut chunk) {
-        Ok(0) => Err(error(400, "Incomplete request")),
-        Ok(count) => {
-            buffer.extend_from_slice(&chunk[..count]);
-            Ok(())
-        }
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Err(slow()),
-        Err(_) => Err(error(400, "Incomplete request")),
-    }
+fn map_request_error(err: RequestError) -> Reply {
+    error(err.status_code(), &err.to_string())
 }
 
 fn respond(stream: &mut TcpStream, (status, body): Reply, timeout: Duration) {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        413 => "Content Too Large",
-        415 => "Unsupported Media Type",
-        431 => "Request Header Fields Too Large",
-        _ => "Service Unavailable",
-    };
-    let body = body.to_string();
-    let challenge = if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" };
-    let reply = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{challenge}Connection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(reply.as_bytes()).is_ok() && stream.shutdown(Shutdown::Write).is_ok() {
-        // Let a client that is still sending read the refusal instead of a connection reset.
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        let _ = std::io::copy(&mut (&*stream).take(64 * 1024), &mut std::io::sink());
-    }
+    let response = Response::json(status, body.to_string().into_bytes());
+    let _ = craft_http_server::write_response(stream, &response, timeout, true);
 }
 
 impl Api {
@@ -181,65 +111,33 @@ impl Api {
     fn exchange(&self, stream: &mut TcpStream, line: &mut String) -> Result<Reply, Reply> {
         let deadline = Instant::now() + self.timeout;
         let mut buffer = Vec::new();
-        let (head, length, method, path, json_body) = loop {
-            let mut headers = [httparse::EMPTY_HEADER; 32];
-            let mut request = httparse::Request::new(&mut headers);
-            match request.parse(&buffer) {
-                Ok(httparse::Status::Complete(head)) => {
-                    let (method, path) = (request.method.unwrap_or_default(), request.path.unwrap_or_default());
-                    // Request text is untrusted: log a short, plain form and never a header.
-                    *line = format!("{method} {path}")
-                        .chars()
-                        .take(100)
-                        .map(|c| if c.is_ascii_alphanumeric() || " /-_".contains(c) { c } else { '?' })
-                        .collect();
-                    let length = self.admit(&request)?;
-                    let json_body = header(&request, "content-type")?
-                        .is_some_and(|value| value.to_ascii_lowercase().starts_with(b"application/json"));
-                    break (head, length, method.to_owned(), path.to_owned(), json_body);
-                }
-                Ok(httparse::Status::Partial) if buffer.len() >= MAX_HEAD => {
-                    return Err(error(431, "Request headers are too large"));
-                }
-                Ok(httparse::Status::Partial) => read_some(stream, &mut buffer, deadline)?,
-                Err(httparse::Error::TooManyHeaders) => return Err(error(431, "Too many request headers")),
-                Err(_) => return Err(error(400, "Malformed request")),
-            }
-        };
-        while buffer.len() < head + length {
-            read_some(stream, &mut buffer, deadline)?;
-        }
-        Ok(self.route(&method, &path, json_body, &buffer[head..head + length]).unwrap_or_else(|refusal| refusal))
+        let (head, head_end) = craft_http_server::read_head(stream, &mut buffer, MAX_HEAD, MAX_HEADERS, deadline)
+            .map_err(map_request_error)?;
+        // Request text is untrusted: log a short, plain form and never a header.
+        *line = sanitize_log_line(&head.method, &head.path, 100);
+        let length = self.admit(&head)?;
+        let json_body = head.is_json_content_type().map_err(map_request_error)?;
+        let body =
+            craft_http_server::read_body(stream, &mut buffer, head_end, length, deadline).map_err(map_request_error)?;
+        Ok(self.route(&head.method, &head.path, json_body, &body).unwrap_or_else(|refusal| refusal))
     }
 
     /// Decide from the headers alone whether to read any further. Returns the body length.
-    fn admit(&self, request: &httparse::Request<'_, '_>) -> Result<usize, Reply> {
+    fn admit(&self, head: &Head) -> Result<usize, Reply> {
         // A page in the user's browser can reach loopback. It cannot forge Host (DNS rebinding
         // leaves the attacker's name there) or drop Origin from a cross-site write.
-        let host = header(request, "host")?.unwrap_or_default().to_ascii_lowercase();
-        let name = host.strip_suffix(format!(":{}", self.port).as_bytes()).unwrap_or(&host);
-        if name != b"127.0.0.1" && name != b"localhost" {
+        let host = head.header_str("host").map_err(map_request_error)?.unwrap_or_default();
+        if !host_matches_loopback(host, self.port) {
             return Err(error(403, "The Host header must name 127.0.0.1 or localhost"));
         }
-        if header(request, "origin")?.is_some() {
+        if head.header("origin").map_err(map_request_error)?.is_some() {
             return Err(error(403, "Requests with an Origin header are refused"));
         }
-        let sent = header(request, "authorization")?.and_then(|value| value.strip_prefix(b"Bearer "));
-        if !sent.is_some_and(|sent| bool::from(sent.ct_eq(self.token.as_bytes()))) {
+        let sent = head.bearer_token().map_err(map_request_error)?;
+        if !sent.is_some_and(|sent| token_matches(sent, self.token.as_bytes())) {
             return Err(error(401, "A valid bearer token is required"));
         }
-        if header(request, "transfer-encoding")?.is_some() {
-            return Err(error(400, "Send the body with Content-Length"));
-        }
-        let length = match header(request, "content-length")? {
-            None => 0,
-            Some(value) => std::str::from_utf8(value)
-                .ok()
-                .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|text| text.parse::<usize>().ok())
-                .ok_or_else(|| error(400, "Invalid Content-Length"))?,
-        };
-        if length > MAX_BODY { Err(error(413, "The request body is too large")) } else { Ok(length) }
+        head.content_length(MAX_BODY).map_err(map_request_error)
     }
 
     fn route(&self, method: &str, path: &str, json_body: bool, body: &[u8]) -> Result<Reply, Reply> {
@@ -308,7 +206,8 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
-    use super::{Api, Duration, MAX_BODY, MAX_CONNECTIONS, MAX_HEAD, MachineId, Mutex, Read, Value, Write, bind, json};
+    use super::{Api, Duration, MAX_BODY, MAX_CONNECTIONS, MAX_HEAD, MachineId, Mutex, Value, bind, json};
+    use std::io::{Read, Write};
     use std::net::TcpStream;
     use tempfile::TempDir;
     use zeroize::Zeroizing;
@@ -374,6 +273,10 @@ mod tests {
         assert_eq!(send(&server, "GET", "/v1/machines", "", "").0, 401);
         assert_eq!(send(&server, "GET", "/v1/machines", "Authorization: Bearer 0123456789abcdef\r\n", "").0, 401);
         assert_eq!(send(&server, "GET", "/v1/machines", &format!("Authorization: Basic {TOKEN}\r\n"), "").0, 401);
+        // The name of the scheme has no case. The token has.
+        assert_eq!(send(&server, "GET", "/v1/machines", &format!("Authorization: bearer {TOKEN}\r\n"), "").0, 200);
+        let upper = format!("Authorization: Bearer {}\r\n", TOKEN.to_uppercase());
+        assert_eq!(send(&server, "GET", "/v1/machines", &upper, "").0, 401);
         assert_eq!(send(&server, "GET", "/v1/machines", &format!("{auth}Origin: http://127.0.0.1\r\n"), "").0, 403);
         assert_eq!(send(&server, "OPTIONS", "/v1/machines", "Origin: https://example.com\r\n", "").0, 403);
         for host in ["evil.example", "evil.example:80", "127.0.0.1.evil.example", "127.0.0.1:1", ""] {
@@ -436,6 +339,23 @@ mod tests {
         let (status, refusal) = authorized(&writer, "POST", &power, off);
         assert_eq!(status, 409, "{refusal}");
         assert_eq!(authorized(&writer, "POST", &power, r#"{"action":"pause"}"#).0, 409);
+        assert_eq!(authorized(&writer, "GET", &format!("/v1/machines/{}/activity", writer.machines[0]), "").0, 409);
+        assert_eq!(authorized(&writer, "POST", &format!("/v1/machines/{}/start", writer.machines[0]), "").0, 409);
+
+        // Unknown machine IDs return 404 across every machine route, not 409.
+        let unknown = MachineId::nil();
+        for (method, path, body) in [
+            ("GET", format!("/v1/machines/{unknown}"), ""),
+            ("GET", format!("/v1/machines/{unknown}/state"), ""),
+            ("GET", format!("/v1/machines/{unknown}/activity"), ""),
+            ("POST", format!("/v1/machines/{unknown}/start"), ""),
+            ("POST", format!("/v1/machines/{unknown}/power"), r#"{"action":"pause"}"#),
+            ("POST", format!("/v1/machines/{unknown}/power"), r#"{"action":"suspend"}"#),
+        ] {
+            let (status, reply) = authorized(&writer, method, &path, body);
+            assert_eq!(status, 404, "{method} {path}: {reply}");
+            assert_eq!(reply["error"], "No such machine");
+        }
     }
 
     #[test]
@@ -519,12 +439,14 @@ mod tests {
         assert_eq!(*super::token(&path).unwrap(), *created);
         assert_ne!(*super::token(&dir.path().join("other")).unwrap(), *created);
         let short = dir.path().join("short");
-        std::fs::write(&short, "too-short\n").unwrap();
+        // Create private first (0600 on Unix, owner-only ACL on Windows), then overwrite in place
+        // so format validation runs instead of failing the permissions check.
+        let _ = super::token(&short).unwrap();
+        std::fs::OpenOptions::new().write(true).truncate(true).open(&short).unwrap().write_all(b"too-short\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-            std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(super::token(&path).unwrap_err().to_string().contains("only you"));
         }

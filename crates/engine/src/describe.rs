@@ -1,6 +1,8 @@
 //! One machine's definition in plain words: every saved setting with a label, a readable value, a short
 //! explanation and the place that changes it. The desktop's configuration page and `config --explain` show it.
-use boxcraft_model::{Architecture, Firmware, Machine, Network as Mode, agent_by_default, utc_label};
+use boxcraft_model::{
+    Architecture, CpuModel, Firmware, Machine, MachineType, Network as Mode, agent_by_default, utc_label,
+};
 
 /// Where a setting is changed without editing JSON.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,15 +74,21 @@ pub enum Runner {
 impl Runner {
     /// The runner of a machine by its definition alone: what a new disk for it would get here.
     pub fn of(config: &boxcraft_model::Definition) -> Self {
-        if cfg!(target_os = "linux") {
-            return Self::Linux;
-        }
         #[cfg(qemu_host)]
-        if boxcraft_host::qemu_disk(config).is_ok() {
-            return Self::Qemu;
+        let qemu_ok = || boxcraft_host::qemu_disk(config).is_ok();
+        #[cfg(not(qemu_host))]
+        let qemu_ok = || false;
+        Self::select(cfg!(target_os = "linux"), config, qemu_ok)
+    }
+
+    fn select(is_linux: bool, config: &boxcraft_model::Definition, qemu_ok: impl FnOnce() -> bool) -> Self {
+        if is_linux {
+            Self::Linux
+        } else if !crate::is_macos(config) && qemu_ok() {
+            Self::Qemu
+        } else {
+            Self::Native
         }
-        let _ = config;
-        Self::Native
     }
 }
 
@@ -128,7 +136,7 @@ impl Here {
                 Some(format!("On this computer this machine gets {given}, whatever is saved here."))
             }
             Self::Refused => Some(
-                "This computer cannot give a QEMU guest this yet, and the machine does not start from its disk while it is on."
+                "This computer cannot give the guest this setting, and the machine does not start from its disk while it is on."
                     .into(),
             ),
         }
@@ -136,18 +144,101 @@ impl Here {
 }
 
 /// What a QEMU guest of this machine does with the setting `key`, asked of the code that builds QEMU's arguments.
+fn nested_here(nested_supported: bool, requested: Option<bool>) -> Here {
+    if nested_supported {
+        Here::Used
+    } else if requested == Some(true) {
+        Here::Refused
+    } else {
+        Here::Unused
+    }
+}
+
 #[cfg(qemu_host)]
-fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
+fn qemu_reads<'a>(
+    machine: &Machine,
+    linux: bool,
+    key: &str,
+    get_cpu: impl FnOnce() -> &'a crate::HostCpuReport,
+) -> Here {
     use boxcraft_host::managed::{DiskBus, LinuxOnly, network_card, processor_read};
     let c = &machine.config;
     let given = |board: &'static str, saved: &str| if board == saved { Here::Used } else { Here::Instead(board) };
     match key {
-        "config.boot_menu" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
+        "config.watchdog" if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 => {
+            return if c.watchdog { Here::Refused } else { Here::Unused };
+        }
+        "config.boot_menu" | "config.boot_order"
+            if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64 =>
+        {
+            return Here::Unused;
+        }
+        "config.vram_mib"
+            if c.architecture.resolved() == boxcraft_model::Architecture::Aarch64
+                && boxcraft_host::arm_display(c) == "ramfb" =>
+        {
             return Here::Unused;
         }
         "config.disk_controller" => return given(DiskBus::of(c).label(), c.disk_controller.label()),
         "config.network_card" => return given(network_card(c).1, c.network_card.label()),
+        "config.machine_type" => {
+            return match c.architecture.resolved() {
+                Architecture::Aarch64 => {
+                    if c.machine_type != MachineType::Auto {
+                        Here::Refused
+                    } else {
+                        Here::Instead("virt")
+                    }
+                }
+                Architecture::X86 => {
+                    if c.machine_type == MachineType::Q35 {
+                        Here::Refused
+                    } else {
+                        Here::Used
+                    }
+                }
+                _ => Here::Used,
+            };
+        }
+        "config.processor.mitigations" => {
+            if c.architecture.resolved() == Architecture::Aarch64 || crate::emulates(c) {
+                return Here::Unused;
+            }
+            if c.processor.mitigations {
+                let report = get_cpu();
+                if !report.supported || !report.mitigations_probed {
+                    return Here::Refused;
+                }
+            }
+            if linux {
+                return Here::Used;
+            }
+        }
+        "config.processor.model" if c.architecture.resolved() != Architecture::Aarch64 => {
+            let emulated = crate::emulates(c);
+            if matches!(c.processor.model, CpuModel::HostModel | CpuModel::Named(_))
+                && boxcraft_host::cpu::check_cpu_model_with_report(c, emulated, true, get_cpu).is_err()
+            {
+                return Here::Refused;
+            }
+            if linux {
+                return Here::Used;
+            }
+        }
+        "config.usb_devices" if !linux => return Here::Unused,
+        "config.sound_model" => {
+            if !c.sound {
+                return Here::Unused;
+            }
+            return if !(linux || cfg!(target_os = "macos")) || boxcraft_host::managed::ac97_supported(c).is_err() {
+                Here::Refused
+            } else {
+                Here::Used
+            };
+        }
         _ if linux => return Here::Used,
+        "config.display" if c.display.is_3d() => return Here::Refused,
+        "config.network" if c.network == boxcraft_model::Network::Bridged => return Here::Refused,
         _ => {}
     }
     let holds = |feature: &&LinuxOnly| {
@@ -163,31 +254,69 @@ fn qemu_reads(machine: &Machine, linux: bool, key: &str) -> Here {
         };
     }
     let (model, nested, sockets) = processor_read(c);
+    if key == "config.processor.nested" {
+        return nested_here(nested, c.processor.nested);
+    }
     let unused = match key {
         "config.processor.model" => !model,
-        "config.processor.nested" => !nested,
-        "config.processor.sockets" => !sockets,
-        // The desktop starts marked machines, and checks free memory before a start, on Linux only.
-        "config.autostart" | "config.overcommit" => true,
+        "config.processor.sockets" | "config.processor.threads" => !sockets,
+        // The desktop starts marked machines on Linux only.
+        "config.autostart" => true,
         "data_disks" => machine.data_disks.is_empty(),
         _ => false,
     };
     if unused { Here::Unused } else { Here::Used }
 }
 
-fn reads(machine: &Machine, runner: Runner, key: &str, linux_only: bool) -> Here {
+fn native_sound_used(is_apple_silicon: bool, config: &boxcraft_model::Definition) -> bool {
+    is_apple_silicon && crate::is_macos(config)
+}
+
+fn reads<'a>(
+    machine: &Machine,
+    runner: Runner,
+    key: &str,
+    linux_only: bool,
+    get_cpu: impl FnOnce() -> &'a crate::HostCpuReport,
+) -> Here {
     #[cfg(qemu_host)]
     if runner != Runner::Native {
-        return qemu_reads(machine, runner == Runner::Linux, key);
+        return qemu_reads(machine, runner == Runner::Linux, key, get_cpu);
     }
-    let _ = machine;
+    #[cfg(not(qemu_host))]
+    let _ = get_cpu;
+    if key == "config.sound_model" && runner == Runner::Native {
+        return if machine.config.wants_ac97() { Here::Refused } else { Here::Unused };
+    }
+    // A macOS guest on Apple Virtualization attaches a playback-only VirtIO sound device when sound is on.
+    if key == "config.sound"
+        && runner == Runner::Native
+        && native_sound_used(cfg!(all(target_os = "macos", target_arch = "aarch64")), &machine.config)
+    {
+        return Here::Used;
+    }
     // Hyper-V has no clipboard channel here, so a clipboard choice saved on
     // another computer does nothing. Apple's framework reads the directions.
     if key.starts_with("config.clipboard") && runner == Runner::Native && !cfg!(target_os = "macos") {
         return Here::Unused;
     }
-    if matches!(key, "config.guest_reset" | "config.boot_menu") && runner == Runner::Native {
+    if key == "config.watchdog" && runner == Runner::Native {
+        return if machine.config.watchdog { Here::Refused } else { Here::Unused };
+    }
+    if matches!(
+        key,
+        "config.guest_reset"
+            | "config.boot_menu"
+            | "config.boot_order"
+            | "config.disk_serial"
+            | "config.machine_type"
+            | "config.processor.mitigations"
+    ) && runner == Runner::Native
+    {
         return Here::Unused;
+    }
+    if key == "config.virtual_network" && runner == Runner::Native {
+        return if machine.config.network == boxcraft_model::Network::Named { Here::Refused } else { Here::Unused };
     }
     if linux_only && runner != Runner::Linux { Here::Unused } else { Here::Used }
 }
@@ -247,8 +376,35 @@ pub fn describe(machine: &Machine) -> Vec<Setting> {
 
 /// The same, with what `runner` does with each setting for this machine on this computer.
 pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
+    describe_for_impl(machine, runner, None)
+}
+
+/// Non-blocking variant of [`describe_for`] for UI frame loops that supply an already-probed
+/// [`crate::HostCpuReport`] (or `None` while discovery is still running in the background).
+pub fn describe_for_with_cpu_report(
+    machine: &Machine,
+    runner: Runner,
+    cpu_report: Option<&crate::HostCpuReport>,
+) -> Vec<Setting> {
+    describe_for_impl(machine, runner, Some(cpu_report))
+}
+
+fn describe_for_impl(
+    machine: &Machine,
+    runner: Runner,
+    cpu_override: Option<Option<&crate::HostCpuReport>>,
+) -> Vec<Setting> {
     use Place::*;
     let c = &machine.config;
+    let live_report = std::cell::OnceCell::new();
+    let empty_report = crate::HostCpuReport::default();
+    let get_cpu = || -> &crate::HostCpuReport {
+        match cpu_override {
+            Some(Some(report)) => report,
+            Some(None) => &empty_report,
+            None => live_report.get_or_init(crate::cpu_models),
+        }
+    };
     let row = |key, label, value: String, about, place, linux_only| Setting {
         key,
         label,
@@ -256,14 +412,17 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
         about,
         place,
         linux_only,
-        here: reads(machine, runner, key, linux_only),
+        here: reads(machine, runner, key, linux_only, get_cpu),
     };
     let emulated_x86 =
         runner == Runner::Qemu && crate::emulates(c) && c.architecture.resolved() == crate::Architecture::X86_64;
-    let sockets = match c.cpus.checked_div(c.processor.sockets) {
+    let per_socket = c.processor.sockets.checked_mul(c.processor.threads);
+    let sockets = match per_socket.and_then(|per| c.cpus.checked_div(per)) {
         Some(cores) if c.processor.sockets > 1 => format!("{}, with {cores} cores each", c.processor.sockets),
         _ => c.processor.sockets.to_string(),
     };
+    let cpu_affinity =
+        if c.cpu_affinity.is_empty() { "Automatic".into() } else { crate::format_cpu_affinity(&c.cpu_affinity) };
     vec![
         row(
             "config.name",
@@ -342,12 +501,32 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             true,
         ),
         row(
+            "config.watchdog",
+            "Guest watchdog",
+            on(c.watchdog),
+            "Restarts an x86 QEMU disk guest if its armed watchdog stops receiving a heartbeat. Needs a driver and service inside the guest. Off by default. No watchdog during an installer boot or a live ISO session.",
+            Devices,
+            false,
+        ),
+        row(
             "config.gpu_partition",
             "GPU partition",
             on(c.gpu_partition),
             "A share of this computer's GPU for a Windows 10 or 11 guest, through Hyper-V GPU partitioning. Windows hosts only.",
             Devices,
             false,
+        ),
+        row(
+            "config.usb_devices",
+            "USB devices",
+            if c.usb_devices.is_empty() {
+                "None".into()
+            } else {
+                c.usb_devices.iter().map(boxcraft_model::UsbDevice::display_name).collect::<Vec<_>>().join(", ")
+            },
+            "Host USB devices attached when this QEMU disk guest starts on Linux x86-64. Missing, blocked or already-held devices warn without stopping the start. Live attach and detach also work while the guest runs.",
+            Devices,
+            true,
         ),
         row(
             "config.autostart",
@@ -366,10 +545,26 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             false,
         ),
         row(
+            "config.disk_serial",
+            "System disk serial",
+            if c.disk_serial.is_empty() { "Controller default".into() } else { c.disk_serial.clone() },
+            "The serial a QEMU guest sees for its system disk. Only used on a disk boot. Set it with --disk-serial; the default leaves the controller's serial unchanged.",
+            Devices,
+            false,
+        ),
+        row(
             "config.boot_menu",
             "Firmware boot menu",
             c.boot_menu.label().into(),
             "Show or hide the firmware boot menu for an x86 QEMU disk guest. Default keeps the menu available. Installer starts and the device order do not change.",
+            General,
+            false,
+        ),
+        row(
+            "config.boot_order",
+            "Boot order",
+            c.boot_order.label().into(),
+            "Optical first tries the attached ISO before the system disk on ordinary x86 QEMU starts. Without an ISO, the disk starts as usual. Installer and floppy starts do not change.",
             General,
             false,
         ),
@@ -380,6 +575,26 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Leaves the guest running when the BoxCraft window closes, without asking.",
             General,
             true,
+        ),
+        row(
+            "config.host_sleep",
+            "When host sleeps",
+            c.host_sleep.label().into(),
+            "Pause pauses this running guest when `boxcraft-cli host-sleep prepare` runs and resumes it on `host-sleep resume`. Never forces power off.",
+            General,
+            true,
+        ),
+        row(
+            "config.idle_pause_minutes",
+            "Pause when idle",
+            match c.idle_pause_minutes {
+                None => "Off".into(),
+                Some(1) => "1 minute".into(),
+                Some(m) => format!("{m} minutes"),
+            },
+            "Pauses a running persistent guest in the desktop after this much console inactivity and wakes it automatically on use. Off by default and never forces power off.",
+            General,
+            false,
         ),
         row(
             "config.clock",
@@ -412,6 +627,21 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             false,
         ),
         row(
+            "config.machine_type",
+            "Machine type",
+            match c.machine_type {
+                MachineType::Auto => match c.architecture.resolved() {
+                    Architecture::Aarch64 => "Automatic (virt)".into(),
+                    _ if c.legacy_pc() => "Automatic (i440FX)".into(),
+                    _ => "Automatic (Q35)".into(),
+                },
+                other => other.label().into(),
+            },
+            "Chipset for an x86-64 QEMU disk guest: Q35 (modern PCIe/SATA, required for Secure Boot, no legacy IDE) or i440FX (legacy PC with IDE ports, no built-in SATA or Secure Boot). 32-bit x86 uses i440FX and Arm64 uses virt.",
+            System,
+            false,
+        ),
+        row(
             "config.cpus",
             "Virtual CPUs",
             c.cpus.to_string(),
@@ -428,16 +658,55 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             true,
         ),
         row(
+            "config.processor.threads",
+            "Threads per core",
+            c.processor.threads.to_string(),
+            "Hardware threads per virtual core (1 or 2). Sockets times threads must divide virtual CPUs evenly.",
+            System,
+            true,
+        ),
+        row(
+            "config.cpu_priority",
+            "CPU scheduling priority",
+            c.cpu_priority.label().into(),
+            "Unprivileged host scheduling priority for QEMU on Linux and macOS (Normal, Low, or Idle).",
+            System,
+            true,
+        ),
+        row(
+            "config.cpu_affinity",
+            "Host CPU affinity",
+            cpu_affinity,
+            "Host logical CPUs to pin QEMU and its vCPU threads to on Linux, or Automatic to let the kernel place them.",
+            System,
+            true,
+        ),
+        row(
             "config.processor.model",
             "CPU model",
-            if emulated_x86 { c.processor.model.emulated_label() } else { c.processor.model.label() }.into(),
+            match &c.processor.model {
+                _ if emulated_x86 => c.processor.model.emulated_label().into(),
+                CpuModel::HostModel => match get_cpu().host_model.as_deref() {
+                    Some(resolved) => format!("Copy host CPU (host-model → {resolved})"),
+                    None => c.processor.model.label().into(),
+                },
+                model => model.label().into(),
+            },
             if emulated_x86 {
-                "Emulator maximum uses the features QEMU provides. Baseline uses a fixed Nehalem CPU with NX."
+                "Emulator maximum uses the features QEMU provides. Baseline uses a fixed Nehalem CPU with NX. Named models pick a specific QEMU CPU definition."
             } else {
-                "Host passthrough shows the guest this computer's processor. Baseline is a fixed older Intel model."
+                "Host passthrough shows this computer's processor directly. Copy host CPU (host-model) chooses the closest migratable named QEMU model. Baseline is a fixed older Intel model, or pick any runnable model reported by QEMU."
             },
             System,
             !emulated_x86,
+        ),
+        row(
+            "config.processor.mitigations",
+            "CPU security mitigations",
+            on(c.processor.mitigations),
+            "Add available host x86 CPU security flaw mitigation flags (such as spec-ctrl, ssbd and md-clear) to the guest CPU on the next start.",
+            System,
+            true,
         ),
         row(
             "config.processor.nested",
@@ -482,7 +751,7 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             allowed(c.overcommit),
             "Whether the machine may start when this computer has less free memory than the guest is given.",
             System,
-            true,
+            false,
         ),
         row(
             "config.tpm",
@@ -517,7 +786,23 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "config.sound",
             "Sound",
             on(c.sound),
-            "Plays the guest's sound on this computer. The guest never gets a microphone.",
+            "Plays the guest's sound on this computer. Microphone input stays off unless separately enabled below.",
+            Sound,
+            true,
+        ),
+        row(
+            "config.sound_model",
+            "Sound model",
+            c.sound_model.label().into(),
+            "Default keeps the engine's usual sound card. AC97 is an optional legacy card for x86 or x86-64 QEMU disk guests. Used only while Sound is on.",
+            Sound,
+            true,
+        ),
+        row(
+            "config.microphone",
+            "Microphone",
+            if c.microphone { "Shared with guest".into() } else { "Off".into() },
+            "Opt-in host microphone input for a QEMU disk guest (requires Sound). Off by default; turn off and restart the guest to revoke.",
             Sound,
             true,
         ),
@@ -534,6 +819,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Render node",
             c.render_node.clone().unwrap_or_else(|| "Automatic".into()),
             "The GPU of this computer a VirtIO 3D display draws with. Automatic uses the boot GPU's.",
+            Display,
+            true,
+        ),
+        row(
+            "config.vram_mib",
+            "Video memory (VRAM)",
+            c.vram_mib.map_or_else(|| "Automatic".into(), memory),
+            "Per-VM video memory or VirtIO GPU host-memory budget in MiB. Standard VGA takes 16–256 MiB; VirtIO takes 16–4096 MiB.",
             Display,
             true,
         ),
@@ -578,6 +871,9 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
                 Mode::Bridged => {
                     "The guest joins the local network directly, through the host bridge, tap device or External virtual switch named in Bridge."
                 }
+                Mode::Named => {
+                    "The guest attaches to the library-defined virtual network named in Virtual network, using its mode, subnet, DHCP and isolation rules."
+                }
             },
             Network,
             false,
@@ -587,6 +883,14 @@ pub fn describe_for(machine: &Machine, runner: Runner) -> Vec<Setting> {
             "Bridge",
             if c.bridge.is_empty() { "None chosen".into() } else { c.bridge.clone() },
             "What a Bridged guest joins: a host bridge or tap device on Linux, an External virtual switch on Windows.",
+            Network,
+            false,
+        ),
+        row(
+            "config.virtual_network",
+            "Virtual network",
+            if c.virtual_network.is_empty() { "None chosen".into() } else { c.virtual_network.clone() },
+            "The named virtual network from this library that the machine attaches to when Network is set to Named network.",
             Network,
             false,
         ),
@@ -713,13 +1017,17 @@ mod tests {
     fn every_saved_setting_is_described_and_a_change_to_it_shows() {
         // Every optional member set away from its default, so each one is written out.
         let full = machine(json!({
-            "display": "virtio", "render_node": "/dev/dri/renderD129", "monitors": 2, "cpus": 2, "disk_controller": "ide", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
+            "display": "virtio", "render_node": "/dev/dri/renderD129", "vram_mib": 512, "monitors": 2, "cpus": 4, "disk_controller": "ide", "machine_type": "pc", "clipboard": {"to_guest": true, "to_host": true, "automatic": true}, "serial": "log", "tpm": true,
             "firmware": "uefi", "architecture": "x86_64", "secure_boot": "capable", "auto_snapshots": 3,
-            "processor": {"sockets": 2, "nested": true, "model": "baseline"}, "sound": true, "balloon": true,
+            "processor": {"sockets": 2, "threads": 2, "nested": true, "model": "baseline", "mitigations": true}, "cpu_priority": "low", "cpu_affinity": [0, 1], "sound": true, "sound_model": "ac97", "balloon": true,
             "overcommit": true, "network_delay_ms": 20, "remote_display": {"port": 5901, "address": "0.0.0.0"},
             "notes": "n", "group": "g", "favorite": true, "autostart": true, "clock": "local",
-            "keep_running_on_close": true, "network_card": "pcnet", "guest_agent": false, "network": "nat",
+            "keep_running_on_close": true, "host_sleep": "pause", "idle_pause_minutes": 15, "network_card": "pcnet", "guest_agent": false, "network": "nat",
+            "usb_devices": [{"vendor": "1050", "product": "0407", "label": "Key"}],
         }));
+        let one_min = machine(json!({"idle_pause_minutes": 1}));
+        let one_row = describe(&one_min).into_iter().find(|r| r.key == "config.idle_pause_minutes").unwrap();
+        assert_eq!(one_row.value, "1 minute");
         let plain = machine(json!({}));
         let (full_rows, plain_rows) = (describe(&full), describe(&plain));
         let mut paths = Vec::new();
@@ -758,30 +1066,159 @@ mod tests {
             assert_eq!(disk(&pc), Here::Used);
             // A 32-bit PC has IDE ports whatever is saved.
             assert!(matches!(disk(&old), Here::Instead(_)));
+            assert_eq!(here(&arm, runner, "config.machine_type"), Here::Instead("virt"));
+            assert_eq!(here(&pc, runner, "config.machine_type"), Here::Used);
+            assert_eq!(here(&old, runner, "config.machine_type"), Here::Used);
+            assert_eq!(
+                here(
+                    &machine(json!({"architecture": "aarch64", "machine_type": "q35"})),
+                    runner,
+                    "config.machine_type"
+                ),
+                Here::Refused
+            );
+            assert_eq!(
+                here(&machine(json!({"architecture": "x86", "machine_type": "q35"})), runner, "config.machine_type"),
+                Here::Refused
+            );
+            assert_eq!(here(&arm, runner, "config.processor.mitigations"), Here::Unused);
             assert!(matches!(here(&arm, runner, "config.network_card"), Here::Instead(_)));
             assert_eq!(here(&pc, runner, "config.network_card"), Here::Used);
-            for key in ["config.guest_agent", "config.clock", "config.display", "forwards", "config.name"] {
+            for key in
+                ["config.guest_agent", "config.clock", "config.display", "config.overcommit", "forwards", "config.name"]
+            {
                 assert_eq!(here(&arm, runner, key), Here::Used, "{key}");
             }
         }
+        let native_pc = machine(json!({"architecture": "x86_64", "machine_type": "q35"}));
+        assert_eq!(here(&native_pc, Runner::Native, "config.machine_type"), Here::Unused);
+        assert_eq!(here(&native_pc, Runner::Native, "config.processor.mitigations"), Here::Unused);
+        let q35_row =
+            describe_for(&native_pc, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(q35_row.value, "Q35");
+        let arm_auto = describe_for(&arm, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(arm_auto.value, "Automatic (virt)");
+        let old_auto = describe_for(&old, Runner::Linux).into_iter().find(|r| r.key == "config.machine_type").unwrap();
+        assert_eq!(old_auto.value, "Automatic (i440FX)");
+        let host_model_vm =
+            machine(json!({"architecture": "x86_64", "processor": {"model": "host-model", "mitigations": true}}));
+        let model_row = describe_for(&host_model_vm, Runner::Linux)
+            .into_iter()
+            .find(|r| r.key == "config.processor.model")
+            .unwrap();
+        assert!(model_row.value.contains("Copy host CPU"), "{}", model_row.value);
+        let mit_row = describe_for(&host_model_vm, Runner::Linux)
+            .into_iter()
+            .find(|r| r.key == "config.processor.mitigations")
+            .unwrap();
+        assert_eq!(mit_row.value, "On");
+        // Named/HostModel and enabled mitigations match the launch requirement when the CPU probe fails.
+        let named_vm =
+            machine(json!({"architecture": "x86_64", "processor": {"model": "Nehalem", "mitigations": true}}));
+        let emulated_x86_64 = crate::emulates(&named_vm.config);
+        let failed = crate::HostCpuReport::default();
+        let failed_rows = describe_for_with_cpu_report(&named_vm, Runner::Linux, Some(&failed));
+        assert_eq!(failed_rows.iter().find(|r| r.key == "config.processor.model").unwrap().here, Here::Refused);
+        assert_eq!(
+            failed_rows.iter().find(|r| r.key == "config.processor.mitigations").unwrap().here,
+            if emulated_x86_64 { Here::Unused } else { Here::Refused }
+        );
+        let ready = crate::HostCpuReport {
+            supported: true,
+            mitigations_probed: true,
+            host_model: Some("Nehalem".into()),
+            models: vec![crate::CpuDefinition {
+                name: "Nehalem".into(),
+                runnable: true,
+                unavailable_features: Vec::new(),
+                migration_safe: true,
+                deprecated: false,
+                alias_of: None,
+            }],
+            ..Default::default()
+        };
+        let ready_rows = describe_for_with_cpu_report(&named_vm, Runner::Linux, Some(&ready));
+        assert_eq!(ready_rows.iter().find(|r| r.key == "config.processor.model").unwrap().here, Here::Used);
+        assert_eq!(
+            ready_rows.iter().find(|r| r.key == "config.processor.mitigations").unwrap().here,
+            if emulated_x86_64 { Here::Unused } else { Here::Used }
+        );
         // Another engine reads none of QEMU's settings, and the board's devices are not claimed for it.
+        let mac_guest = machine(json!({"guest": "macOS 27", "sound": true}));
+        assert_eq!(
+            Runner::of(&mac_guest.config),
+            if cfg!(target_os = "linux") { Runner::Linux } else { Runner::Native }
+        );
+        assert_eq!(Runner::select(false, &mac_guest.config, || true), Runner::Native);
+        assert_eq!(Runner::select(false, &pc.config, || true), Runner::Qemu);
+        assert_eq!(Runner::select(false, &pc.config, || false), Runner::Native);
+        assert!(native_sound_used(true, &mac_guest.config));
+        assert!(!native_sound_used(true, &arm.config));
+        assert!(!native_sound_used(false, &mac_guest.config));
+        let native_mac_sound =
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Here::Used } else { Here::Unused };
+        assert_eq!(here(&mac_guest, Runner::Native, "config.sound"), native_mac_sound);
+        assert_eq!(here(&mac_guest, Runner::Native, "config.microphone"), Here::Unused);
+        assert_eq!(here(&arm, Runner::Native, "config.sound"), Here::Unused);
+        assert_eq!(here(&arm, Runner::Native, "config.microphone"), Here::Unused);
         for key in ["config.guest_agent", "config.disk_controller", "config.network_card", "config.balloon"] {
             assert_eq!(here(&arm, Runner::Native, key), Here::Unused, "{key}");
         }
         assert_eq!(here(&arm, Runner::Native, "config.name"), Here::Used);
+        assert_eq!(here(&arm, Runner::Native, "config.overcommit"), Here::Used);
+        // Host-only is read by QEMU on every host where QEMU runs disks.
+        assert_eq!(here(&machine(json!({"network": "host-only"})), Runner::Qemu, "config.network"), Here::Used);
         // What only Linux gives a QEMU guest so far: unused while off, and in the way of a start while on.
         let balloon = machine(json!({"architecture": "x86_64", "balloon": true}));
         assert_eq!(here(&balloon, Runner::Linux, "config.balloon"), Here::Used);
+        let shared =
+            machine(json!({"clipboard": {"to_guest": true, "to_host": false}, "sound": true, "microphone": true}));
+        let sound_on_qemu =
+            if cfg!(any(target_os = "linux", target_os = "macos")) { Here::Used } else { Here::Refused };
+        assert_eq!(here(&shared, Runner::Qemu, "config.sound"), sound_on_qemu);
+        assert_eq!(here(&shared, Runner::Qemu, "config.microphone"), sound_on_qemu);
         if cfg!(not(target_os = "linux")) {
             assert_eq!(here(&balloon, Runner::Qemu, "config.balloon"), Here::Refused);
             assert_eq!(here(&pc, Runner::Qemu, "config.balloon"), Here::Unused);
             // The clipboard members belong to the one feature, which a Mac's QEMU also gives.
-            let shared = machine(json!({"clipboard": {"to_guest": true, "to_host": false}}));
             let clipboard = if cfg!(target_os = "macos") { Here::Used } else { Here::Refused };
             assert_eq!(here(&shared, Runner::Qemu, "config.clipboard.to_host"), clipboard);
-            // NAT is read. Only the Internal network is missing.
+            // NAT is read. Internal and Bridged are refused on non-Linux QEMU hosts.
             assert_eq!(here(&pc, Runner::Qemu, "config.network"), Here::Used);
             assert_eq!(here(&machine(json!({"network": "internal"})), Runner::Qemu, "config.network"), Here::Refused);
+            assert_eq!(
+                here(&machine(json!({"network": "bridged", "bridge": "en0"})), Runner::Qemu, "config.network"),
+                Here::Refused
+            );
+        }
+        // On non-Linux QEMU runners, 3D display adapters, Bridged networking, and exposed nested virtualization
+        // are refused at start and must be reported as refused regardless of the test host OS.
+        #[cfg(qemu_host)]
+        {
+            let empty = crate::HostCpuReport::default();
+            assert_eq!(
+                qemu_reads(&machine(json!({"display": "virgl"})), false, "config.display", || &empty),
+                Here::Refused
+            );
+            assert_eq!(
+                qemu_reads(&machine(json!({"display": "venus"})), false, "config.display", || &empty),
+                Here::Refused
+            );
+            assert_eq!(
+                qemu_reads(&machine(json!({"display": "virtio"})), false, "config.display", || &empty),
+                Here::Used
+            );
+            assert_eq!(
+                qemu_reads(&machine(json!({"network": "bridged", "bridge": "en0"})), false, "config.network", || {
+                    &empty
+                }),
+                Here::Refused
+            );
+            assert_eq!(nested_here(false, Some(true)), Here::Refused);
+            assert_eq!(nested_here(false, Some(false)), Here::Unused);
+            assert_eq!(nested_here(false, None), Here::Unused);
+            assert_eq!(nested_here(true, Some(true)), Here::Used);
+            assert_eq!(nested_here(true, None), Here::Used);
         }
         assert!(Here::Refused.note().is_some() && Here::Instead("x").note().is_some() && Here::Used.note().is_none());
     }
@@ -836,5 +1273,35 @@ mod tests {
         // `config.disk_gib` is not a member of `disk`, and `config` alone names no single setting.
         assert_eq!(label("config.disk_gib"), Some("Disk capacity"));
         assert_eq!(label("config"), None);
+    }
+
+    #[cfg(qemu_host)]
+    #[test]
+    fn arm_ramfb_reports_vram_budget_as_unused_while_virtio_uses_it() {
+        let arm_vga = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "display": "vga",
+            "vram_mib": 64
+        }));
+        let arm_win = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "guest": "Windows 11",
+            "vram_mib": 64
+        }));
+        let arm_virtio = machine(json!({
+            "architecture": "aarch64",
+            "firmware": "uefi",
+            "display": "virtio",
+            "vram_mib": 256
+        }));
+        let find = |m: &Machine, runner: Runner| {
+            describe_for(m, runner).into_iter().find(|row| row.key == "config.vram_mib").unwrap().here
+        };
+        assert_eq!(find(&arm_vga, Runner::Linux), Here::Unused);
+        assert_eq!(find(&arm_win, Runner::Qemu), Here::Unused);
+        assert_eq!(find(&arm_virtio, Runner::Linux), Here::Used);
+        assert_eq!(find(&arm_virtio, Runner::Qemu), Here::Used);
     }
 }
