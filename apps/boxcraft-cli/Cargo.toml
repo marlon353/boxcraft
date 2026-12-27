@@ -14,12 +14,9 @@ boxcraft-engine.workspace = true
 boxcraft-mcp.workspace = true
 boxcraft-provider.workspace = true
 clap.workspace = true
+craft-http-server.workspace = true
 craft-jsonrpc.workspace = true
 craft-png.workspace = true
-# Already in the tree through uuid, ureq and rustls. Used only by the opt-in REST listener.
-getrandom = "0.4"
-httparse = "1"
-subtle = "2"
 serde_json.workspace = true
 zeroize = "1"
 

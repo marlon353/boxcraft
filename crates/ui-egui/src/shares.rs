@@ -63,7 +63,7 @@ impl Folders {
                 "Offer host folders to this machine on its next start from disk. A Linux guest with {kind} support mounts each one with the command shown. Nothing is mounted automatically. Live ISO and guided setup never receive host folders."
             ),
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Host folder and guest tag");
         caption(
             ui,
@@ -123,15 +123,16 @@ impl Row {
     fn show(&mut self, ui: &mut Ui, virtiofs: bool) -> bool {
         let share = &mut self.share;
         ui.horizontal_wrapped(|ui| {
-            for (label, text, width) in [("Tag", &mut share.tag, 140.), ("Host folder", &mut share.path, 380.)] {
-                ui.allocate_ui(egui::vec2(width, 30.), |ui| {
-                    TextField::new(label, Bind::bound(text))
-                        .id_salt(label)
-                        .placeholder(label)
-                        .sizing(Sizing::Fill)
-                        .show(ui);
-                });
-            }
+            TextField::new("Tag", Bind::bound(&mut share.tag))
+                .id_salt("Tag")
+                .placeholder("Tag")
+                .width_chars(14)
+                .show(ui);
+            TextField::new("Host folder", Bind::bound(&mut share.path))
+                .id_salt("Host folder")
+                .placeholder("Host folder")
+                .width_chars(38)
+                .show(ui);
             Checkbox::new(Bind::bound(&mut share.read_only)).label("Read-only").show(ui);
         });
         let command = share.validate().is_ok().then(|| share.mount_command(virtiofs));
@@ -148,7 +149,7 @@ impl Row {
                 action(ui, "Remove", "trash", Variant::GHOST)
             })
             .inner;
-        ui.add_space(6.);
+        ui.add_space(gaps(ui).inline);
         remove
     }
 }

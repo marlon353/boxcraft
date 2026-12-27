@@ -3,6 +3,7 @@ use super::*;
 use crate::install::{Account, Review};
 use boxcraft_engine::{LiveSession, Machine, SnapshotAction, SnapshotRow, SnapshotTree};
 use craft_behavior::{DisplayOrder, ItemSource, Selection};
+use craft_ui::choice::Checkbox;
 use craft_ui::contract::ShowCollection as _;
 use craft_ui::list::{List, ListRow};
 use std::sync::{
@@ -22,7 +23,10 @@ pub(super) enum Page {
     /// Recorded traffic files, with their summaries.
     Captures(Captures),
     Snapshots(Snapshots),
-    Clone(String),
+    Clone {
+        name: String,
+        with_snapshots: bool,
+    },
     Encryption(crate::encryption::Form),
     Log(Result<String, String>),
     /// What the guest wrote to its serial port. Reached from the troubleshooting log.
@@ -36,12 +40,19 @@ pub(super) enum Request {
     /// Create an empty disk for the engine picked on the review page.
     Allocate(boxcraft_engine::EngineChoice),
     Recover,
-    Clone(String),
+    Clone {
+        name: String,
+        with_snapshots: bool,
+    },
     Start {
         installer: Option<PathBuf>,
         devices: Passthrough,
         /// The engine of the disk this start creates first, for a machine that has none.
         engine: boxcraft_engine::EngineChoice,
+    },
+    /// Start a QEMU disk guest against temporary overlays that are discarded when it stops.
+    StartDisposable {
+        devices: Passthrough,
     },
     /// Start from disk as `boxcraft-cli start` does. The guest runs with no console in this window.
     StartBackground {
@@ -69,6 +80,7 @@ pub(super) enum Request {
     List,
     Snapshot(SnapshotAction, String),
     Rename(String, String),
+    Describe(String, String),
     Power(Control),
     /// Save the running guest's memory to its folder and stop it.
     Suspend,
@@ -93,6 +105,8 @@ pub(super) enum Request {
     Export(crate::export::Target),
     /// Copy the host's GPU driver into the running Hyper-V guest.
     GpuDrivers,
+    /// Create an explicit pre-change rollback checkpoint before installing or upgrading guest tools or drivers.
+    DriverCheckpoint,
 }
 
 enum Outcome {
@@ -115,6 +129,7 @@ enum Outcome {
         tree: SnapshotTree,
         restored: bool,
     },
+    Described(Result<SnapshotTree, String>),
     /// A snapshot restore committed on disk and in the library, but refreshing the snapshot tree failed.
     RestoreCommittedListFailed(String),
     /// What was written and where.
@@ -134,6 +149,8 @@ pub(super) struct Job {
     start: bool,
     /// A macOS install, which can be cancelled while it downloads and installs.
     macos: bool,
+    /// A description save returns to the existing snapshot page, also after a failed write.
+    describe: bool,
 }
 
 impl Job {
@@ -144,14 +161,18 @@ impl Job {
                 "Rewriting and verifying the virtual disk. Large disks may take a few minutes."
             }
             Request::Recover => "Checking the disk before recovery…",
-            Request::Clone(_) => "Copying the virtual disk. Large disks may take a few minutes.",
+            Request::Clone { with_snapshots: true, .. } => {
+                "Copying the virtual disks and offline snapshot history. Large disks may take a few minutes."
+            }
+            Request::Clone { .. } => "Copying the virtual disk. Large disks may take a few minutes.",
             Request::Start { .. } | Request::Unlock { .. } => "Starting the machine…",
+            Request::StartDisposable { .. } => "Starting a disposable session…",
             Request::StartBackground { .. } => "Starting the machine in the background…",
             Request::Install { .. } | Request::InstallWindows { .. } => "Preparing guided setup…",
             Request::InstallMacos { .. } => "Preparing the macOS install…",
             Request::Connect => "Connecting to the running machine…",
             Request::List => "Reading disk snapshots…",
-            Request::Snapshot(..) | Request::Rename(..) => "Updating disk snapshots…",
+            Request::Snapshot(..) | Request::Rename(..) | Request::Describe(..) => "Updating disk snapshots…",
             Request::Power(_) => "Sending the power request…",
             Request::Suspend => "Saving the guest's memory to disk…",
             Request::Resize(_) => "Resizing the virtual disk. Large disks may take a few minutes.",
@@ -159,6 +180,7 @@ impl Job {
             Request::RemoveDataDisk(_) => "Removing the data disk…",
             Request::Export(_) => "Exporting the virtual disk. Large disks may take a few minutes.",
             Request::GpuDrivers => "Copying the GPU driver into the guest. This may take a few minutes.",
+            Request::DriverCheckpoint => "Creating pre-change rollback checkpoint…",
         };
         let phase = Arc::new(Mutex::new(text.to_owned()));
         // A Windows install may first download the driver disc, which can be cancelled like a recipe's preparation.
@@ -166,7 +188,8 @@ impl Job {
             matches!(request, Request::Install { .. } | Request::InstallWindows { .. } | Request::InstallMacos { .. })
                 .then(|| Arc::new(AtomicBool::new(false)));
         let macos = matches!(request, Request::InstallMacos { .. });
-        let start = matches!(request, Request::Start { .. });
+        let describe = matches!(request, Request::Describe(..));
+        let start = matches!(request, Request::Start { .. } | Request::StartDisposable { .. });
         let (sender, result) = mpsc::channel();
         let message = Arc::clone(&phase);
         let stop = cancel.clone();
@@ -181,12 +204,12 @@ impl Job {
             let result = run(&expected, &library, request, update);
             let _ = sender.send(result);
         });
-        Self { machine, phase, cancel, result, start, macos }
+        Self { machine, phase, cancel, result, start, macos, describe }
     }
 
     pub fn show(&self, ui: &mut Ui) {
         heading(ui, &self.machine.config.name);
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         if let Ok(phase) = self.phase.lock() {
             // The spinner says the work goes on while the words stay the same.
             ui.horizontal(|ui| {
@@ -262,7 +285,14 @@ fn run(
                 })
             }),
         Request::Recover => manager.recover_disk(id).map(|_| Outcome::Recovered),
-        Request::Clone(name) => manager.clone_machine(id, name).map(Outcome::Cloned),
+        Request::Clone { name, with_snapshots } => {
+            let mode = if with_snapshots {
+                boxcraft_engine::CloneMode::FullHistory
+            } else {
+                boxcraft_engine::CloneMode::CurrentState
+            };
+            manager.clone_machine_with_mode(id, name, mode).map(Outcome::Cloned)
+        }
         Request::Start { installer, devices, engine } => {
             if expected.disk.is_none() {
                 let iso = installer.as_ref().ok_or("Select installer media first.")?;
@@ -273,6 +303,7 @@ fn run(
             }
             manager.start_desktop(id, installer.as_deref(), &devices).map(Outcome::Console)
         }
+        Request::StartDisposable { devices } => manager.start_desktop_disposable(id, &devices).map(Outcome::Console),
         Request::Install { iso, account, online } => {
             let account = boxcraft_engine::guided::Account {
                 user: &account.user,
@@ -282,8 +313,8 @@ fn run(
             manager.install(id, &iso, &account, online, progress).map(Outcome::Console)
         }
         Request::InstallWindows { iso, account, answers } => {
-            // A machine whose network adapter Windows has no driver for gets the VirtIO driver disc by
-            // itself, as `boxcraft-cli install` does: made from the drivers this package carries, or
+            // The machine gets the VirtIO driver disc, with the guest agent, by itself, as
+            // `boxcraft-cli install` does: made from the drivers this package carries, or
             // downloaded once into the Media folder. The review page said which before Install was pressed.
             let drivers = if manager.windows_wants_drivers(id) {
                 let mut last = String::new();
@@ -374,6 +405,12 @@ fn run(
                 copied.guest_folder
             ))
         }),
+        Request::DriverCheckpoint => manager.create_driver_checkpoint(id, None, None).map(|checkpoint| {
+            Outcome::Done(format!(
+                "Saved pre-change rollback checkpoint \"{}\" ({}). Restore it from Snapshots if a driver or guest-tools update breaks the guest.",
+                checkpoint.name, checkpoint.scope
+            ))
+        }),
         Request::List => manager.snapshot_tree(id).map(|tree| Outcome::Snapshots { tree, restored: false }),
         Request::Snapshot(operation, name) => {
             let restored = operation == SnapshotAction::Restore;
@@ -402,6 +439,10 @@ fn run(
                 ))),
                 Err(error) => Err(error),
             }
+        }
+        Request::Describe(name, text) => {
+            manager.describe_snapshot(id, &name, &text)?;
+            Ok(Outcome::Described(manager.snapshot_tree(id)))
         }
         Request::Rename(from, to) => {
             manager.rename_snapshot(id, &from, &to)?;
@@ -451,6 +492,58 @@ fn a_background_start_says_how_to_see_the_guest_again() {
         assert!(!detached.contains("Reconnect") && detached.contains("shut it down"), "{detached}");
     }
     assert_ne!(background_started(true, true), background_started(false, true));
+}
+
+fn should_prompt_background_remote_display(
+    host_supported: bool,
+    reconnect: bool,
+    selected: bool,
+    has_remote_display: bool,
+) -> bool {
+    host_supported && reconnect && selected && has_remote_display
+}
+
+#[test]
+fn background_start_prompts_remote_display_password_on_linux_and_apple_silicon() {
+    use boxcraft_engine::Definition;
+
+    assert!(should_prompt_background_remote_display(true, true, true, true));
+    assert!(!should_prompt_background_remote_display(false, true, true, true));
+    assert!(!should_prompt_background_remote_display(true, false, true, true));
+    assert!(!should_prompt_background_remote_display(true, true, false, true));
+    assert!(!should_prompt_background_remote_display(true, true, true, false));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("library.json"))).unwrap();
+    let id = manager
+        .create(Definition {
+            name: "Remote".into(),
+            cpus: 1,
+            memory_mib: 512,
+            remote_display: Some(boxcraft_engine::RemoteDisplay { port: 5901, address: None }),
+            ..Default::default()
+        })
+        .unwrap();
+    let machine = manager.get(id).unwrap().clone();
+    let ctx = Context::default();
+    let mut desktop = Desktop::new(&ctx, manager, None);
+    desktop.select(Some(id));
+    let (tx, result) = mpsc::channel();
+    tx.send(Ok(Outcome::Background { resumed: false, clock: String::new() })).unwrap();
+    desktop.job = Some(Job {
+        machine,
+        phase: Default::default(),
+        cancel: None,
+        result,
+        start: true,
+        macos: false,
+        describe: false,
+    });
+    let mut output = ctx.run_ui(Default::default(), |ui| desktop.poll_storage(ui.ctx()));
+    output.textures_delta.clear();
+    assert!(desktop.job.is_none());
+    assert!(!desktop.message.is_empty());
+    assert!(desktop.page.is_none());
 }
 
 impl Desktop {
@@ -503,7 +596,7 @@ impl Desktop {
             return;
         }
         // A suspend stops the guest of the open console itself, so it does not wait for that session to end.
-        let own = matches!(request, Request::Suspend | Request::GpuDrivers)
+        let own = matches!(request, Request::Suspend | Request::GpuDrivers | Request::DriverCheckpoint)
             && self.session.as_ref().is_some_and(|r| r.id == id);
         if !BACKGROUND_HOST && self.session.is_some() && !own {
             self.message = "Finish or detach the current session first.".into();
@@ -537,14 +630,20 @@ impl Desktop {
         }
         let Some(id) = self.selection else { return };
         let Ok(m) = self.manager.get(id) else { return };
+        let powered_off = self.status(id) == "Powered off";
         let response = match &mut self.page {
-            Some(Page::Forwarding(rules)) => rules.show(ui, m),
+            Some(Page::Forwarding(rules)) => {
+                let named_mode = (m.config.network == boxcraft_engine::Network::Named)
+                    .then(|| self.manager.network(&m.config.virtual_network).map(|n| n.mode))
+                    .flatten();
+                rules.show(ui, m, named_mode)
+            }
             Some(Page::Shares(folders)) => folders.show(ui, m),
             Some(Page::Install(review)) => review.show(ui, m, self.manager.path(), self.manager.disk_engine(id)),
             Some(Page::InstallMacos(review)) => review.show(ui, m, &self.manager),
             Some(Page::Captures(captures)) => captures.show(ui, &m.config.name),
-            Some(Page::Snapshots(view)) => view.show(ui, m),
-            Some(Page::Clone(name)) => clone_view(ui, name, m, &self.manager),
+            Some(Page::Snapshots(view)) => view.show(ui, m, &self.manager, powered_off),
+            Some(Page::Clone { name, with_snapshots }) => clone_view(ui, name, with_snapshots, m, &self.manager),
             Some(Page::Encryption(form)) => form.show(ui, m, &mut self.message),
             Some(Page::Log(log)) => {
                 log_view(ui, log, &m.config.name, Some(m.config.serial == boxcraft_engine::Serial::Log))
@@ -598,14 +697,6 @@ impl Desktop {
             Response::ChooseFolder => {
                 self.dialogs.ask(FileDialog::folder().title("Choose a host folder to share"), Pick::SharedFolder)
             }
-            Response::SaveRaw(json) => match (self.manager.set_raw_config(id, &json), &mut self.page) {
-                (Ok(()), _) => {
-                    self.select(Some(id));
-                    self.message = "Configuration saved.".into();
-                }
-                (Err(error), Some(Page::Raw(raw))) => raw.error = error,
-                (Err(error), _) => self.message = error,
-            },
             Response::SaveLog => {
                 if let Some(Page::Log(Ok(text)) | Page::Serial(Ok(text))) = &self.page {
                     let (title, suffix) = match self.page {
@@ -696,10 +787,14 @@ impl Desktop {
             let id = job.machine.id;
             let name = job.machine.config.name.clone();
             let started = job.start;
+            let describe = job.describe;
             self.job = None;
             let reload = self.manager.reload();
+            self.rollback = None;
             self.next_probe = None;
-            self.page = None;
+            if !describe {
+                self.page = None;
+            }
             self.devices = None;
             self.selected_devices = Passthrough::default();
             let mut restored_hardware = false;
@@ -752,13 +847,16 @@ impl Desktop {
                     self.background.insert(id);
                     let reconnect = self.manager.can_reconnect(id);
                     // A saved remote display stays closed until its password is given for this session.
-                    if PERSISTENT_HOST
-                        && reconnect
-                        && self.selection == Some(id)
-                        && let Ok(machine) = self.manager.get(id)
-                        && machine.config.remote_display.is_some()
+                    let (host, sel) = (PERSISTENT_HOST || APPLE_MANAGED_HOST, self.selection == Some(id));
+                    if let Ok(m) = self.manager.get(id)
+                        && should_prompt_background_remote_display(
+                            host,
+                            reconnect,
+                            sel,
+                            m.config.remote_display.is_some(),
+                        )
                     {
-                        self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(machine, true, None)));
+                        self.page = Some(Page::RemoteDisplay(crate::remote_display::Page::new(m, true, None)));
                     }
                     format!("{} {clock}", background_started(resumed, reconnect)).trim_end().to_owned()
                 }
@@ -767,6 +865,18 @@ impl Desktop {
                     self.page = Some(Page::Snapshots(Snapshots { tree, ..Default::default() }));
                     String::new()
                 }
+                Ok(Outcome::Described(tree)) => match tree {
+                    Ok(tree) => {
+                        if self.selection == Some(id)
+                            && let Some(Page::Snapshots(view)) = &mut self.page
+                        {
+                            view.tree = tree;
+                            view.description = None;
+                        }
+                        "Snapshot description saved.".into()
+                    }
+                    Err(error) => format!("Description saved, but reading the snapshot list failed: {error}"),
+                },
                 Ok(Outcome::RestoreCommittedListFailed(message)) => {
                     restored_hardware = true;
                     message
@@ -814,7 +924,7 @@ impl Desktop {
             self.refresh_settings(id);
             if let Err(error) = reload {
                 self.message = format!("{}  Reload failed. {error}", self.message);
-            } else if self.manager.get(id).is_err() {
+            } else if self.manager.get(id).is_err() && (!describe || self.selection == Some(id)) {
                 self.page = None;
                 self.selection = self.manager.machines().first().map(|m| m.id);
             }
@@ -863,7 +973,6 @@ pub(super) enum Response {
     Captures(Option<String>),
     RevealCaptures,
     SaveAuto(u8),
-    SaveRaw(String),
     /// Leave the configuration page for the place that changes a setting.
     Open(boxcraft_engine::Place),
     SaveLog,
@@ -883,10 +992,44 @@ pub(super) struct Snapshots {
     proposal: String,
     confirm: Option<(SnapshotAction, String)>,
     rename: Option<(String, String)>,
+    description: Option<Description>,
+    preview: Option<(String, Option<egui::TextureHandle>)>,
+}
+
+struct Description {
+    name: String,
+    original: String,
+    draft: String,
+}
+
+impl Description {
+    fn show(&mut self, ui: &mut Ui, powered_off: bool) -> Response {
+        Text::new(format!("Edit description for “{}”", self.name)).show(ui);
+        TextField::new("Snapshot description", Bind::bound(&mut self.draft)).sizing(Sizing::FillWidth).show(ui);
+        caption(ui, "Use up to 256 characters on one line. Leave it empty to clear the description.");
+        if !powered_off {
+            caption(ui, "Power off the guest to change a snapshot description.");
+        }
+        let text = self.draft.trim();
+        let ready = powered_off
+            && text != self.original
+            && text.chars().count() <= 256
+            && !self.draft.chars().any(char::is_control);
+        let mut result = Response::None;
+        ui.horizontal_wrapped(|ui| {
+            if super::cancel(ui) {
+                result = Response::Back;
+            }
+            if Button::new("Save description").variant(Variant::PRIMARY).enabled(ready).show(ui).clicked() {
+                result = Response::Run(Request::Describe(self.name.clone(), text.to_owned()));
+            }
+        });
+        result
+    }
 }
 
 impl Snapshots {
-    fn show(&mut self, ui: &mut Ui, machine: &Machine) -> Response {
+    fn show(&mut self, ui: &mut Ui, machine: &Machine, manager: &Manager, powered_off: bool) -> Response {
         let keep = machine.config.auto_snapshots;
         heading(ui, &format!("{}   ·   Snapshots", machine.config.name));
         caption(
@@ -899,7 +1042,7 @@ impl Snapshots {
                 "A snapshot of a powered-off guest records its system disk, attached data disks, UEFI variables and hardware settings. One taken while a single-disk BIOS guest runs in the background also records memory and devices, and restoring it there resumes from that moment."
             },
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         if let Some((operation, name)) = &self.confirm {
             let restore = matches!(operation, SnapshotAction::Restore);
             let prompt = if restore {
@@ -926,9 +1069,7 @@ impl Snapshots {
         if let Some((from, to)) = &mut self.rename {
             Text::new(format!("Rename “{from}”. Its saved disk contents and the current disk stay unchanged."))
                 .show(ui);
-            ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-                TextField::new("New snapshot name", Bind::bound(to)).sizing(Sizing::Fill).show(ui);
-            });
+            TextField::new("New snapshot name", Bind::bound(to)).sizing(Sizing::FillWidth).show(ui);
             caption(ui, "Start with a letter. Use up to 64 letters, numbers, spaces, dots, dashes or underscores.");
             let ready = !to.trim().is_empty() && to.trim() != from;
             let mut result = Response::None;
@@ -944,6 +1085,15 @@ impl Snapshots {
             });
             return result;
         }
+        if let Some(description) = &mut self.description {
+            return match description.show(ui, powered_off) {
+                Response::Back => {
+                    self.description = None;
+                    Response::None
+                }
+                response => response,
+            };
+        }
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {
             if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -955,13 +1105,11 @@ impl Snapshots {
         });
         Divider::horizontal().show(ui);
         section(ui, "New snapshot");
-        ui.horizontal_wrapped(|ui| {
-            ui.allocate_ui(egui::vec2((ui.available_width() - 140.).max(190.), 32.), |ui| {
-                TextField::new("Snapshot name", Bind::bound(&mut self.proposal))
-                    .placeholder("Before updates")
-                    .sizing(Sizing::Fill)
-                    .show(ui);
-            });
+        craft_ui::layout_components::Row::new().fill_width().gap(craft_ui::contract::Gap::Inline).show(ui, |ui, _| {
+            TextField::new("Snapshot name", Bind::bound(&mut self.proposal))
+                .placeholder("Before updates")
+                .sizing(Sizing::FillWidth)
+                .show(ui);
             if Button::new("Create")
                 .icon(IconId::new("plus"))
                 .variant(Variant::PRIMARY)
@@ -978,7 +1126,7 @@ impl Snapshots {
         );
         // Windows snapshots are full disk copies, so the policy is for the QEMU disks of Linux and a Mac.
         if PERSISTENT_HOST || APPLE_MANAGED_HOST {
-            ui.add_space(12.);
+            ui.add_space(space(ui).pad.regular);
             section(ui, "Automatic snapshots");
             ui.horizontal_wrapped(|ui| {
                 for (label, count) in [("Off", 0), ("Keep 3", 3), ("Keep 5", 5), ("Keep 10", 10)] {
@@ -996,7 +1144,7 @@ impl Snapshots {
                 "When on, BoxCraft saves the powered-off disk before each start from disk, named “Auto” with the date and time in UTC, and deletes the oldest automatic snapshots beyond the number kept. Snapshots you create or rename are never deleted. If space is low or the snapshot fails, the guest still starts and the troubleshooting log says why. Nothing is saved while the guest runs. Change this while the guest is powered off.",
             );
         }
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Snapshot tree");
         if let Some(note) = &self.tree.note {
             ui.horizontal_top(|ui| {
@@ -1067,6 +1215,15 @@ impl Snapshots {
             {
                 self.rename = Some((name.clone(), name.clone()));
             }
+            if Button::new("Edit description").variant(Variant::GHOST).enabled(ready && powered_off).show(ui).clicked()
+                && let Some(node) = chosen.as_deref().and_then(|name| tree.node(name))
+            {
+                self.description = Some(Description {
+                    name: node.name.clone(),
+                    original: node.description.clone(),
+                    draft: node.description.clone(),
+                });
+            }
             if Button::new("Delete")
                 .icon(IconId::new("trash"))
                 .variant(Variant::GHOST)
@@ -1083,6 +1240,37 @@ impl Snapshots {
         {
             Text::new(format!("Description: {}", node.description)).show(ui);
         }
+        if let Some(node) = chosen.as_deref().and_then(|name| tree.node(name)) {
+            if self.preview.as_ref().is_none_or(|(name, _)| name != &node.name) {
+                let texture = manager.snapshot_preview(machine.id, node).map(|picture| {
+                    let size = [picture.width as usize, picture.height as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
+                    ui.ctx().load_texture("Snapshot preview", image, egui::TextureOptions::LINEAR)
+                });
+                self.preview = Some((node.name.clone(), texture));
+            }
+            if let Some((_, Some(texture))) = &self.preview {
+                let label = format!("Guest display before the snapshot {}", node.name);
+                let size = texture.size_vec2();
+                let tex_id = texture.id();
+                let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+                let aspect = craft_ui::list::ThumbAspect::of_size(size.x, size.y);
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width().min(size.x));
+                    craft_ui::display::Picture::painter(label, aspect, move |painter, rect| {
+                        painter.picture(tex_id, rect, uv, 0.);
+                    })
+                    .extent(craft_ui::display::PictureSize::Fill)
+                    .show(ui);
+                });
+            } else if !node.memory {
+                caption(ui, "No guest display preview for this snapshot.");
+            } else {
+                caption(ui, "No screenshot was saved with this snapshot.");
+            }
+        } else {
+            self.preview = None;
+        }
         caption(
             ui,
             &match &chosen {
@@ -1091,8 +1279,7 @@ impl Snapshots {
                 }
                 Some(name) => format!("Selected: {name}."),
                 None if self.selection.items.is_empty() => {
-                    "Select a snapshot to restore, rename or delete it. The arrow keys move through the tree."
-                        .to_owned()
+                    "Select a snapshot to see its details and actions. The arrow keys move through the tree.".to_owned()
                 }
                 None => "The current state is what the disk holds now. Create a snapshot above to keep it.".to_owned(),
             },
@@ -1193,7 +1380,7 @@ fn log_view(ui: &mut Ui, log: &Result<String, String>, machine: &str, serial: Op
             "Records when this VM was started, asked to stop or failed to start, and what QEMU printed while starting. Host paths outside the VM's folder are hidden. The guest screen, keystrokes and passwords are never recorded. Kept in the VM's folder, up to 128 KiB."
         },
     );
-    ui.add_space(12.);
+    ui.add_space(space(ui).pad.regular);
     let mut result = Response::None;
     ui.horizontal_wrapped(|ui| {
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -1286,11 +1473,11 @@ impl Captures {
         caption(
             ui,
             &format!(
-                "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder, move to Trash with it and are never copied into a clone or a support bundle.",
+                "Network traffic recorded from this VM's console with Devices → Start traffic capture, as pcap files for Wireshark or tcpdump. A capture holds everything the guest sent and received, including passwords, cookies and personal data sent without encryption. Keep the files private and read them before you share one. Each stops at {} and a VM keeps up to 16. They stay in the VM's folder. Removing the VM and choosing to delete its files deletes the captures for good. Captures are never copied into a clone or a support bundle.",
                 activity::bytes(boxcraft_engine::CAPTURE_LIMIT)
             ),
         );
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         let mut result = Response::None;
         ui.horizontal_wrapped(|ui| {
             if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
@@ -1369,35 +1556,74 @@ fn capture_summary(summary: &boxcraft_engine::CaptureSummary) -> String {
     parts.join("   ·   ")
 }
 
-fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manager) -> Response {
+fn clone_view(
+    ui: &mut Ui,
+    name: &mut String,
+    with_snapshots: &mut bool,
+    source: &Machine,
+    manager: &Manager,
+) -> Response {
+    clone_view_with_engine(ui, name, with_snapshots, source, manager, manager.disk_engine(source.id))
+}
+
+fn clone_view_with_engine(
+    ui: &mut Ui,
+    name: &mut String,
+    with_snapshots: &mut bool,
+    source: &Machine,
+    manager: &Manager,
+    engine: Option<boxcraft_engine::DiskEngine>,
+) -> Response {
+    let qemu_disk = engine == Some(boxcraft_engine::DiskEngine::Qemu);
+    if !qemu_disk {
+        *with_snapshots = false;
+    }
     heading(ui, &format!("Clone   ·   {}", source.config.name));
     caption(
         ui,
-        "Copy the current disk and machine settings. Snapshots and port forwarding rules stay with the original.",
+        "Copy the virtual disks and machine settings into an independent machine. Port forwarding rules, shared folders and TPM state stay with the original.",
     );
-    ui.add_space(12.);
+    ui.add_space(space(ui).pad.regular);
     section(ui, "Name of copy");
     // Opened from Clone or its shortcut, the page starts in its one field.
     let focus = super::opened(ui, ui.make_persistent_id("clone opened"));
-    ui.allocate_ui(egui::vec2(ui.available_width(), 32.), |ui| {
-        let field =
-            TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::Fill);
-        if focus { field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { field }.show(ui);
-    });
-    ui.add_space(12.);
+    let field =
+        TextField::new("Name of copy", Bind::bound(name)).placeholder("New machine name").sizing(Sizing::FillWidth);
+    if focus { field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { field }.show(ui);
+    ui.add_space(space(ui).pad.regular);
     section(ui, "Full clone");
+    let extra = match source.data_disks.len() {
+        0 => String::new(),
+        1 => format!(" + 1 data disk ({} GiB)", source.data_disks[0].gib),
+        n => {
+            let total: u32 = source.data_disks.iter().map(|d| d.gib).sum();
+            format!(" + {n} data disks ({total} GiB total)")
+        }
+    };
     Text::new(format!(
-        "{} GiB {}   ·   {} MiB memory   ·   {} {}",
+        "{} GiB {}{extra}   ·   {} MiB memory   ·   {} {}",
         source.config.disk_gib,
-        super::disk_format(manager.disk_engine(source.id)),
+        super::disk_format(engine),
         source.config.memory_mib,
         source.config.cpus,
         super::virtual_cpus(source.config.cpus)
     ))
     .show(ui);
+    if qemu_disk {
+        ui.add_space(craft_ui::runtime::env::Env::of(ui).tokens.space.gap.inline);
+        Checkbox::new(Bind::bound(with_snapshots)).label("Include offline snapshot history").show(ui);
+        caption(
+            ui,
+            if *with_snapshots {
+                "Copies all attached QCOW2 disks together with their offline checkpoints, snapshot tree, saved UEFI variables and snapshot metadata. Live-memory snapshots are refused."
+            } else {
+                "Copies only the current state of the system and attached data disks; snapshot history stays with the original."
+            },
+        );
+    }
     caption(
         ui,
-        "The copy receives a new machine ID. Guest accounts, passwords and hostnames are copied with the disk.",
+        "The copy receives a new machine ID and fresh disk IDs. Guest accounts, passwords and hostnames are copied with the disk.",
     );
     let suggestion = name.trim();
     let duplicate = manager.machines().iter().any(|m| m.config.name.to_lowercase() == suggestion.to_lowercase());
@@ -1405,7 +1631,7 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
         caption(ui, "Choose a name that isn’t already in your library.");
     }
     let mut result = Response::None;
-    ui.add_space(12.);
+    ui.add_space(space(ui).pad.regular);
     ui.horizontal_wrapped(|ui| {
         if Button::new("Create full clone")
             .icon(IconId::new("drive"))
@@ -1414,7 +1640,10 @@ fn clone_view(ui: &mut Ui, name: &mut String, source: &Machine, manager: &Manage
             .show(ui)
             .clicked()
         {
-            result = Response::Run(Request::Clone(suggestion.to_owned()));
+            result = Response::Run(Request::Clone {
+                name: suggestion.to_owned(),
+                with_snapshots: qemu_disk && *with_snapshots,
+            });
         }
         if super::cancel(ui) {
             result = Response::Back;
@@ -1445,5 +1674,212 @@ fn what_a_disk_offers_follows_its_engine_and_not_the_host() {
     assert!(!snapshots_supported(&none, Some(DiskEngine::Qemu)));
     assert!(
         clone_supported(Some(DiskEngine::Qemu)) && !clone_supported(Some(DiskEngine::Apple)) && !clone_supported(None)
+    );
+}
+
+#[test]
+fn clone_page_shows_data_disks_and_toggles_snapshot_history_for_qemu_disks() {
+    use boxcraft_engine::{Architecture, DataDisk, Definition, Disk, DiskEngine, Firmware};
+    use craft_ui::testing::Fixture;
+    use std::{cell::RefCell, rc::Rc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("lab.json");
+    let mut manager = Manager::open(Some(library)).unwrap();
+    let id = manager.create(Definition { name: "Origin".into(), disk_gib: 8, ..Default::default() }).unwrap();
+    let mut source = manager.get(id).unwrap().clone();
+    source.disk =
+        Some(Disk { id: MachineId::new_v4(), gib: 8, firmware: Firmware::Bios, architecture: Architecture::X86_64 });
+    source.data_disks.push(DataDisk { id: MachineId::new_v4(), gib: 12 });
+
+    let name = Rc::new(RefCell::new("Origin copy".to_owned()));
+    let with_snapshots = Rc::new(RefCell::new(false));
+    let response = Rc::new(RefCell::new(Response::None));
+    let (name_c, snaps_c, resp_c) = (Rc::clone(&name), Rc::clone(&with_snapshots), Rc::clone(&response));
+    let source_q = source.clone();
+    let mut fixture = Fixture::new(move |ui| {
+        let r = clone_view_with_engine(
+            ui,
+            &mut name_c.borrow_mut(),
+            &mut snaps_c.borrow_mut(),
+            &source_q,
+            &manager,
+            Some(DiskEngine::Qemu),
+        );
+        if !matches!(r, Response::None) {
+            *resp_c.borrow_mut() = r;
+        }
+    });
+    fixture.room(egui::vec2(720., 540.)).settle();
+    let texts: Vec<String> = fixture.texts().iter().map(|run| run.text.clone()).collect();
+    assert!(texts.iter().any(|t| t.contains("1 data disk (12 GiB)")), "{texts:?}");
+    let tree = fixture.tree();
+    let checkbox = tree
+        .keys()
+        .into_iter()
+        .find(|key| tree.name_of(*key) == Some("Include offline snapshot history"))
+        .expect("snapshot history checkbox for QEMU disk");
+    let target = fixture.target(checkbox).unwrap();
+    fixture.click(&target);
+    fixture.settle();
+    assert!(*with_snapshots.borrow());
+    let submit = fixture
+        .tree()
+        .keys()
+        .into_iter()
+        .find(|key| fixture.tree().name_of(*key) == Some("Create full clone"))
+        .expect("Create full clone button");
+    let target = fixture.target(submit).unwrap();
+    fixture.click(&target);
+    fixture.settle();
+    assert!(matches!(
+        &*response.borrow(),
+        Response::Run(Request::Clone { name, with_snapshots: true }) if name == "Origin copy"
+    ));
+
+    // Non-QEMU disks (Hyper-V) do not offer offline snapshot history cloning and reset the flag.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let mut hv_manager = Manager::open(Some(tmp2.path().join("hv.json"))).unwrap();
+    let hv_id = hv_manager.create(Definition { name: "HV".into(), disk_gib: 8, ..Default::default() }).unwrap();
+    let hv_source = hv_manager.get(hv_id).unwrap().clone();
+    let hv_name = Rc::new(RefCell::new("HV copy".to_owned()));
+    let hv_snaps = Rc::new(RefCell::new(true));
+    let (hv_n, hv_s) = (Rc::clone(&hv_name), Rc::clone(&hv_snaps));
+    let mut hv_fixture = Fixture::new(move |ui| {
+        let _ = clone_view_with_engine(
+            ui,
+            &mut hv_n.borrow_mut(),
+            &mut hv_s.borrow_mut(),
+            &hv_source,
+            &hv_manager,
+            Some(DiskEngine::HyperV),
+        );
+    });
+    hv_fixture.room(egui::vec2(720., 540.)).settle();
+    assert!(!*hv_snaps.borrow());
+    assert!(
+        hv_fixture
+            .tree()
+            .keys()
+            .into_iter()
+            .all(|key| hv_fixture.tree().name_of(key) != Some("Include offline snapshot history"))
+    );
+}
+
+#[test]
+fn snapshot_description_editor_can_clear_but_cannot_change_a_running_guest() {
+    use craft_ui::testing::Fixture;
+    use std::{cell::RefCell, rc::Rc};
+
+    let editor = Rc::new(RefCell::new(Description {
+        name: "Before updates".into(),
+        original: "Old notes".into(),
+        draft: String::new(),
+    }));
+    let powered_off = Rc::new(RefCell::new(false));
+    let result = Rc::new(RefCell::new(Response::None));
+    let (draft, off, response) = (editor.clone(), powered_off.clone(), result.clone());
+    let mut fixture = Fixture::new(move |ui| {
+        let submitted = draft.borrow_mut().show(ui, *off.borrow());
+        if !matches!(submitted, Response::None) {
+            *response.borrow_mut() = submitted;
+        }
+    });
+    fixture.room(egui::vec2(720., 540.)).settle();
+    let save = |fixture: &mut Fixture| {
+        let tree = fixture.tree();
+        let key = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some("Save description")).unwrap();
+        fixture.click(&fixture.target(key).unwrap());
+        fixture.settle();
+    };
+    save(&mut fixture);
+    assert!(matches!(*result.borrow(), Response::None));
+    *powered_off.borrow_mut() = true;
+    editor.borrow_mut().draft = "a".repeat(257);
+    fixture.settle();
+    save(&mut fixture);
+    assert!(matches!(*result.borrow(), Response::None));
+    editor.borrow_mut().draft.clear();
+    fixture.settle();
+    save(&mut fixture);
+    assert!(matches!(
+        &*result.borrow(),
+        Response::Run(Request::Describe(name, text)) if name == "Before updates" && text.is_empty()
+    ));
+}
+
+#[test]
+fn snapshot_description_completion_keeps_the_view_and_only_updates_the_selected_machine() {
+    use boxcraft_engine::Definition;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = Manager::open(Some(dir.path().join("library.json"))).unwrap();
+    let mut machine = |name: &str| {
+        let id =
+            manager.create(Definition { name: name.into(), cpus: 1, memory_mib: 512, ..Default::default() }).unwrap();
+        manager.get(id).unwrap().clone()
+    };
+    let original = machine("Original");
+    let other = machine("Other");
+    let ctx = Context::default();
+    let mut desktop = Desktop::new(&ctx, manager, None);
+    let report = |desktop: &mut Desktop, outcome: ResultOfJob| {
+        let (tx, result) = mpsc::channel();
+        tx.send(outcome).unwrap();
+        desktop.job = Some(Job {
+            machine: original.clone(),
+            phase: Default::default(),
+            cancel: None,
+            result,
+            start: false,
+            macos: false,
+            describe: true,
+        });
+        let mut output = ctx.run_ui(Default::default(), |ui| desktop.poll_storage(ui.ctx()));
+        // This headless test does not paint the frame or use its font atlas.
+        output.textures_delta.clear();
+    };
+    let open = |desktop: &mut Desktop, id, draft: &str| {
+        desktop.select(Some(id));
+        desktop.page = Some(Page::Snapshots(Snapshots {
+            description: Some(Description {
+                name: "Before updates".into(),
+                original: String::new(),
+                draft: draft.into(),
+            }),
+            ..Default::default()
+        }));
+    };
+    let tree = SnapshotTree { note: Some("Refreshed tree".into()), ..Default::default() };
+    open(&mut desktop, original.id, "Keep this draft");
+    report(&mut desktop, Err("Could not write the description".into()));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.description.as_ref().is_some_and(|d| d.draft == "Keep this draft")
+        ),
+        "a failed save must keep the page and draft"
+    );
+    assert_eq!(desktop.message, "Could not write the description");
+
+    report(&mut desktop, Ok(Outcome::Described(Ok(tree.clone()))));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.description.is_none() && view.tree == tree
+        ),
+        "a successful save must update the tree and keep the page open"
+    );
+
+    open(&mut desktop, other.id, "Other machine draft");
+    report(&mut desktop, Ok(Outcome::Described(Ok(tree))));
+    assert_eq!(desktop.selection, Some(other.id));
+    assert!(
+        matches!(
+            &desktop.page,
+            Some(Page::Snapshots(view)) if view.tree == SnapshotTree::default()
+                && view.description.as_ref().is_some_and(|d| d.draft == "Other machine draft")
+        ),
+        "a late completion must not change a different machine's page"
     );
 }

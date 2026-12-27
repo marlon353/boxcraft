@@ -11,24 +11,26 @@ workspace = true
 
 [dependencies]
 chrono = { workspace = true, features = ["now"] }
+craft-qmp.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 boxcraft-model.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 kvm-ioctls.workspace = true
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+craft-rfb.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+craft-rfb.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+craft-rfb.workspace = true
 uds_windows = "1.2"
 win32job = "2.1"
 # The Hyper-V WMI provider for GPU partitioning, through a safe API and no script host. MIT OR Apache-2.0.
@@ -40,5 +42,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # Tests on every host use temporary folders; the Linux build also needs it at run time.
 [dev-dependencies]
+craft-gzip.workspace = true
+# Dev-only model of the terminal reader and output drain, MIT.
+loom = "0.7.3"
 tempfile.workspace = true
-serde_json.workspace = true

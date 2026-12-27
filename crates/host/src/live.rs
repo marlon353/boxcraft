@@ -16,6 +16,8 @@ pub struct LiveSession {
     pub(crate) hypervisor: bool,
     /// Something about this start the guest cannot report itself, such as NAT that will not answer DNS.
     pub(crate) notice: Option<&'static str>,
+    /// Non-fatal warnings from start (for example a saved USB device that was disconnected or held by another guest).
+    pub(crate) warnings: Vec<String>,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
     pub(crate) _disk_lock: Option<std::fs::File>,
@@ -144,6 +146,7 @@ impl LiveSession {
             emulated: false,
             hypervisor: false,
             notice: None,
+            warnings: Vec::new(),
             #[cfg(target_os = "windows")]
             _disk_lock: None,
             #[cfg(target_os = "windows")]
@@ -153,6 +156,10 @@ impl LiveSession {
     /// Something about this start that the user should act on while the guest runs.
     pub fn notice(&self) -> Option<&'static str> {
         self.notice
+    }
+    /// Non-fatal warnings recorded while starting this session (for example skipped saved USB devices).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
     /// Changes outlive the session on a virtual disk.
     pub fn has_disk(&self) -> bool {
@@ -178,6 +185,16 @@ impl LiveSession {
             Process::HyperV(_) => false,
             #[cfg(qemu_host)]
             Process::Managed(runtime) => runtime.live,
+        }
+    }
+    /// A disposable QEMU disk session whose disk, UEFI and TPM writes are discarded when it stops.
+    pub fn disposable(&self) -> bool {
+        match &self.process {
+            Process::Local(_) => false,
+            #[cfg(target_os = "windows")]
+            Process::HyperV(_) => false,
+            #[cfg(qemu_host)]
+            Process::Managed(runtime) => runtime.disposable,
         }
     }
     /// Software CPU emulation instead of the host's hypervisor.
@@ -381,11 +398,21 @@ fn boot(config: &Definition, iso: &Path, devices: &Passthrough, embedded: bool) 
     launch(config, &iso, firmware, devices, embedded)
 }
 fn checked(config: &Definition, iso: &Path, devices: &Passthrough) -> Result<(std::path::PathBuf, Firmware), String> {
+    checked_with_available(config, iso, devices, crate::memory().available_mib)
+}
+
+fn checked_with_available(
+    config: &Definition,
+    iso: &Path,
+    devices: &Passthrough,
+    available_mib: Option<u64>,
+) -> Result<(std::path::PathBuf, Firmware), String> {
     config.validate().map_err(|e| e.to_string())?;
     crate::cpus_fit(config)?;
     crate::memory_exists(config)?;
     crate::no_secure_boot(config)?;
     let firmware = compatibility(config)?;
+    crate::memory_free(config, available_mib)?;
     let iso = iso.canonicalize().map_err(|e| format!("Cannot locate ISO ({e})"))?;
     if !iso.is_file() || !iso.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso")) {
         return Err("Choose a regular .iso file".into());
@@ -397,6 +424,30 @@ fn checked(config: &Definition, iso: &Path, devices: &Passthrough) -> Result<(st
 }
 
 /// A live boot for a client with no window. QEMU runs headless as a child of this process and
+#[cfg(target_os = "linux")]
+fn live_fs_policy(
+    program: &std::ffi::OsStr,
+    session_dir: Option<&Path>,
+    iso: &Path,
+    config: &Definition,
+    firmware: Firmware,
+    devices: &Passthrough,
+) -> Option<crate::sandbox::FsPolicy> {
+    if !devices.is_empty() || config.display.is_3d() {
+        return None;
+    }
+    let iso_path = iso.canonicalize().unwrap_or_else(|_| iso.to_path_buf());
+    let efi = (firmware == Firmware::Uefi)
+        .then(|| boxcraft_model::firmware::pick(boxcraft_model::SecureBoot::Off).ok())
+        .flatten();
+    Some(crate::sandbox::FsPolicy::for_live(
+        Path::new(program),
+        session_dir,
+        &iso_path,
+        efi.as_ref().map(|pair| (pair.code.as_path(), pair.vars.as_path())),
+    ))
+}
+
 /// keeps a disk guest's private display and control sockets in `dir`, so capture, named keys,
 /// power requests and the desktop console all reach it. `emulator` selects software emulation.
 #[cfg(qemu_host)]
@@ -419,9 +470,13 @@ pub fn boot_headless(
             prepare(config, &iso, firmware, devices)?
         }
     };
+    #[cfg(target_os = "linux")]
+    let fs_policy = live_fs_policy(cmd.get_program(), Some(dir), iso, config, config.firmware, devices);
+    #[cfg(not(target_os = "linux"))]
+    let fs_policy: Option<crate::sandbox::FsPolicy> = None;
     // An Arm64 guest under QEMU on a Mac runs on the hypervisor and is not emulated.
     let emulated = emulator.is_some() && config.architecture.resolved() != Architecture::Aarch64;
-    let mut session = super::managed::headless(cmd, dir, id, emulated)?;
+    let mut session = super::managed::headless(cmd, dir, id, emulated, fs_policy.as_ref())?;
     session.hypervisor = emulator.is_some() && !emulated;
     Ok(session)
 }
@@ -439,7 +494,7 @@ fn launch(
     // Windows on Arm has no QEMU path yet, so `compatibility` refuses its live boots before this point.
     #[cfg(all(target_os = "windows", qemu_host))]
     if embedded && super::windows::ready().is_ok() {
-        return super::console::qemu::launch(prepare(config, iso, firmware, _devices)?)
+        return super::console::qemu::launch(prepare(config, iso, firmware, _devices)?, None)
             .map_err(|e| format!("Cannot start QEMU ({e})"));
     }
     let path = iso.to_str().ok_or("Expected a Unicode image path")?;
@@ -497,6 +552,7 @@ pub fn boot_hyperv_disk(
     crate::cpus_fit(config)?;
     crate::memory_exists(config)?;
     let firmware = compatibility(config)?;
+    crate::memory_free(config, crate::memory().available_mib)?;
     // Hyper-V gives a UEFI disk guest the saved TPM and Secure Boot. Anything it cannot do is refused here.
     let security = crate::hyperv_security::plan(config, firmware)?;
     let local = |path: &Path| {
@@ -572,6 +628,7 @@ pub fn boot_hyperv_disk(
             emulated: false,
             hypervisor: false,
             notice: None,
+            warnings: Vec::new(),
             _disk_lock: Some(lock),
             hyperv_disk: Some(disk),
         });
@@ -594,6 +651,7 @@ pub fn boot_hyperv_disk(
         emulated: false,
         hypervisor: false,
         notice: None,
+        warnings: Vec::new(),
         _disk_lock: Some(lock),
         hyperv_disk: None,
     })
@@ -611,6 +669,7 @@ pub fn reconnect_hyperv(image: &Path, nat: bool) -> Result<LiveSession, String> 
         emulated: false,
         hypervisor: false,
         notice: None,
+        warnings: Vec::new(),
         _disk_lock: None,
         hyperv_disk: None,
     })
@@ -869,8 +928,9 @@ fn launch(
         // QEMU never gets a window of its own. A client without one uses `boot_headless`.
         return Err("A live guest on Linux needs a BoxCraft console or a session folder".into());
     }
-    super::console::qemu::launch(prepare(config, iso, firmware, devices)?)
-        .map_err(|e| format!("Cannot start embedded QEMU ({e})"))
+    let cmd = prepare(config, iso, firmware, devices)?;
+    let fs_policy = live_fs_policy(cmd.get_program(), None, iso, config, firmware, devices);
+    super::console::qemu::launch(cmd, fs_policy).map_err(|e| format!("Cannot start embedded QEMU ({e})"))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -888,6 +948,7 @@ fn prepare(
         _ => return Err("KVM is unavailable".into()),
     }
     nested_allowed(config)?;
+    crate::cpu::check_cpu_model(config, false, true)?;
     let gl = crate::gl::launch_args(config)?;
     let mut cmd = command_with(
         boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64),
@@ -895,7 +956,7 @@ fn prepare(
         config,
         iso.to_str().ok_or("Expected a UTF-8 image path")?,
         gl.as_ref(),
-    );
+    )?;
     if firmware == Firmware::Uefi {
         // Immutable code plus a temporary QEMU overlay over the variables template.
         let pair = boxcraft_model::firmware::pick(boxcraft_model::SecureBoot::Off)?;
@@ -907,6 +968,9 @@ fn prepare(
         crate::devices::locked_memory_fits(Path::new("/"), config.memory_mib)?;
     }
     add_devices(&mut cmd, devices)?;
+    if let Some(sandbox) = crate::sandbox::args(cmd.get_program(), false, devices.gpu.is_some()) {
+        cmd.args(sandbox);
+    }
     cmd.args(crate::tablet(config.architecture.resolved() == Architecture::X86));
     Ok(cmd)
 }
@@ -928,6 +992,7 @@ fn prepare(
     if config.processor.nested == Some(true) {
         return Err("The Windows Hypervisor Platform gives QEMU guests no nested virtualization. Turn it off in Settings → System.".into());
     }
+    crate::cpu::check_cpu_model(config, false, true)?;
     let qemu = super::windows::ready()?;
     let path = iso.to_str().ok_or("Expected a Unicode image path")?;
     let mut cmd = command_with(
@@ -936,7 +1001,7 @@ fn prepare(
         config,
         path.strip_prefix(r"\\?\").unwrap_or(path),
         None,
-    );
+    )?;
     if firmware == Firmware::Uefi {
         cmd.arg("-drive").arg(crate::pflash(0, &super::windows::uefi_code(&qemu)?, "readonly=on")?);
     }
@@ -947,6 +1012,7 @@ fn prepare(
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn command(config: &Definition, path: &str) -> std::process::Command {
     command_with(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64), "kvm", config, path, None)
+        .unwrap()
 }
 
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "windows", qemu_host)))]
@@ -956,13 +1022,13 @@ fn command_with(
     config: &Definition,
     path: &str,
     gl: Option<&crate::gl::GlArgs>,
-) -> std::process::Command {
+) -> Result<std::process::Command, String> {
     use std::process::Stdio;
     // QEMU parses commas in -drive even when the OS passes one argument.
     // Explicit raw + an absolute local path prevent format and URI probing.
     let media =
         format!("media=cdrom,readonly=on,format=raw,file={}{}", path.replace(',', ",,"), crate::portal_lock(path));
-    let (cpu, smp) = processor_args(config, crate::nested_virtualization().ok());
+    let (cpu, smp) = processor_args(config, crate::nested_virtualization().ok())?;
     let mut machine = String::from(if config.legacy_pc() { "pc" } else { "q35" });
     if let Some(memory) = gl.and_then(|gl| gl.memory.as_deref()) {
         machine.push_str(&format!(",memory-backend={}", crate::gl::MEMORY_ID));
@@ -984,7 +1050,7 @@ fn command_with(
         "-display",
         gl.map_or("none", |gl| gl.display.as_str()),
         "-device",
-        gl.map_or(display_device(config), |gl| gl.device.as_str()),
+        &gl.map_or_else(|| display_device_arg(config), |gl| gl.device.clone()),
         "-nic",
         "none",
         "-boot",
@@ -998,7 +1064,7 @@ fn command_with(
     .arg(format!("{}M", config.memory_mib))
     .stdin(Stdio::null())
     .stdout(Stdio::null());
-    cmd
+    Ok(cmd)
 }
 
 /// A start that asks for nested virtualization is refused with the host's reason when the kernel forbids it.
@@ -1012,24 +1078,65 @@ pub(crate) fn nested_allowed(config: &Definition) -> Result<(), String> {
 
 /// QEMU's -cpu and -smp values. `extension` is the host's vmx or svm flag when guests may use it.
 /// Untouched processor settings give the arguments used before the settings existed.
-#[cfg(qemu_host)]
-pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (String, String) {
-    let processor = config.processor;
-    let mut cpu = String::from(match processor.model {
-        boxcraft_model::CpuModel::Host => "host",
-        boxcraft_model::CpuModel::Baseline => "Nehalem",
-    });
+#[cfg(all(qemu_host, not(target_os = "macos")))]
+pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> Result<(String, String), String> {
+    let needs_probe =
+        matches!(config.processor.model, boxcraft_model::CpuModel::HostModel | boxcraft_model::CpuModel::Named(_))
+            || config.processor.mitigations;
+    let report = if needs_probe { Some(crate::cpu::probe()) } else { None };
+    processor_args_with_report(config, extension, report.as_ref())
+}
+
+#[cfg(all(qemu_host, not(target_os = "macos")))]
+pub(crate) fn processor_args_with_report(
+    config: &Definition,
+    extension: Option<&str>,
+    report: Option<&crate::cpu::HostCpuReport>,
+) -> Result<(String, String), String> {
+    let processor = &config.processor;
+    let mut cpu = match &processor.model {
+        boxcraft_model::CpuModel::Host => "host".to_owned(),
+        boxcraft_model::CpuModel::Baseline => "Nehalem".to_owned(),
+        boxcraft_model::CpuModel::HostModel => {
+            let report =
+                report.ok_or_else(|| "Could not probe QEMU CPU models on this host for host-model.".to_owned())?;
+            crate::cpu::resolve_cpu_model(config, report, false)?
+        }
+        boxcraft_model::CpuModel::Named(name) => match report {
+            Some(report) => crate::cpu::resolve_cpu_model(config, report, false)?,
+            None => name.clone(),
+        },
+    };
     if config.architecture.resolved() == Architecture::X86 {
         cpu.push_str(",-lm");
+    }
+    if processor.mitigations {
+        let Some(report) = report else {
+            return Err(
+                "Could not verify host CPU security flaw mitigation flags from QEMU; turn off CPU mitigations or check the QEMU installation."
+                    .into(),
+            );
+        };
+        if !report.supported || !report.mitigations_probed {
+            return Err(report.note.clone().unwrap_or_else(|| {
+                "Could not verify host CPU security flaw mitigation flags from QEMU; turn off CPU mitigations or check the QEMU installation."
+                    .into()
+            }));
+        }
+        for flag in crate::cpu::resolve_mitigations(config, report, false) {
+            cpu.push_str(&format!(",+{flag}"));
+        }
     }
     if let (Some(on), Some(flag)) = (processor.nested, extension) {
         cpu.push_str(&format!(",{flag}={}", if on { "on" } else { "off" }));
     }
-    let smp = match processor.sockets {
-        1 => config.cpus.to_string(),
-        sockets => format!("{},sockets={sockets},cores={},threads=1", config.cpus, config.cpus / sockets),
+    let smp = match (processor.sockets, processor.threads) {
+        (1, 1) => config.cpus.to_string(),
+        (sockets, threads) => {
+            format!("{},sockets={sockets},cores={},threads={threads}", config.cpus, config.cpus / (sockets * threads))
+        }
     };
-    (cpu, smp)
+    Ok((cpu, smp))
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -1037,20 +1144,68 @@ pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (S
 fn processor_settings_pick_the_qemu_cpu_and_topology() {
     use boxcraft_model::{CpuModel, Processor};
     let args = |architecture, processor, extension| {
-        processor_args(&Definition { cpus: 4, architecture, processor, ..Default::default() }, extension)
+        processor_args(&Definition { cpus: 4, architecture, processor, ..Default::default() }, extension).unwrap()
     };
     let (x64, x86) = (Architecture::X86_64, Architecture::X86);
     let untouched = Processor::default();
     for extension in [None, Some("vmx")] {
-        assert_eq!(args(x64, untouched, extension), ("host".into(), "4".into()));
-        assert_eq!(args(x86, untouched, extension), ("host,-lm".into(), "4".into()));
+        assert_eq!(args(x64, untouched.clone(), extension), ("host".into(), "4".into()));
+        assert_eq!(args(x86, untouched.clone(), extension), ("host,-lm".into(), "4".into()));
     }
-    let split = Processor { sockets: 2, nested: Some(true), model: CpuModel::Baseline };
+    let split = Processor { sockets: 2, threads: 1, nested: Some(true), model: CpuModel::Baseline, mitigations: false };
     assert_eq!(args(x64, split, Some("svm")), ("Nehalem,svm=on".into(), "4,sockets=2,cores=2,threads=1".into()));
-    let hidden = Processor { nested: Some(false), ..untouched };
-    assert_eq!(args(x86, hidden, Some("vmx")).0, "host,-lm,vmx=off");
+    let smt = Processor { sockets: 1, threads: 2, ..untouched.clone() };
+    assert_eq!(args(x64, smt, None).1, "4,sockets=1,cores=2,threads=2");
+    let both = Processor { sockets: 2, threads: 2, ..untouched.clone() };
+    assert_eq!(args(x64, both, None).1, "4,sockets=2,cores=1,threads=2");
+    let hidden = Processor { nested: Some(false), ..untouched.clone() };
+    assert_eq!(args(x86, hidden.clone(), Some("vmx")).0, "host,-lm,vmx=off");
     // Without a usable extension there is nothing to hide, and asking for it is refused before launch.
     assert_eq!(args(x64, hidden, None).0, "host");
+
+    let report = crate::cpu::HostCpuReport {
+        supported: true,
+        accel: Some("kvm".into()),
+        host_model: Some("Skylake-Client-v4".into()),
+        host_mitigations: vec!["spec-ctrl".into(), "ssbd".into(), "md-clear".into()],
+        mitigations_probed: true,
+        models: vec![crate::cpu::CpuDefinition {
+            name: "Nehalem-v2".into(),
+            runnable: true,
+            unavailable_features: vec![],
+            migration_safe: true,
+            deprecated: false,
+            alias_of: None,
+        }],
+        note: None,
+    };
+    let host_model_cfg = Definition {
+        cpus: 2,
+        architecture: x64,
+        processor: Processor { model: CpuModel::HostModel, mitigations: true, ..Default::default() },
+        ..Default::default()
+    };
+    assert_eq!(
+        processor_args_with_report(&host_model_cfg, Some("vmx"), Some(&report)).unwrap(),
+        ("Skylake-Client-v4,+spec-ctrl,+ssbd,+md-clear".into(), "2".into())
+    );
+    // An unavailable host-model report refuses instead of falling back to host passthrough.
+    assert!(processor_args_with_report(&host_model_cfg, Some("vmx"), None).is_err());
+    let named_cfg = Definition {
+        cpus: 2,
+        architecture: x64,
+        processor: Processor {
+            model: CpuModel::Named("Nehalem-v2".into()),
+            mitigations: true,
+            nested: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        processor_args_with_report(&named_cfg, Some("vmx"), Some(&report)).unwrap(),
+        ("Nehalem-v2,+spec-ctrl,+ssbd,+md-clear,vmx=on".into(), "2".into())
+    );
 }
 
 /// QEMU's device for the machine's display setting. Only virtio-vga takes a display size from the console.
@@ -1060,6 +1215,34 @@ pub(crate) fn display_device(config: &Definition) -> &'static str {
         boxcraft_model::DisplayAdapter::Vga => "VGA",
         _ => "virtio-vga",
     }
+}
+
+/// QEMU's `-device` argument for a single-head 2D display, applying an explicit VRAM/host-memory budget when set.
+#[cfg(qemu_host)]
+pub(crate) fn display_device_arg(config: &Definition) -> String {
+    let base = display_device(config);
+    match (base, config.vram_mib) {
+        ("VGA", Some(mib)) => format!("VGA,vgamem_mb={mib}"),
+        (_, Some(mib)) => format!("{base},max_hostmem={mib}M"),
+        (_, None) => base.to_owned(),
+    }
+}
+
+#[cfg(all(test, qemu_host))]
+#[test]
+fn display_device_arg_preserves_default_and_applies_vram_budget() {
+    use boxcraft_model::DisplayAdapter;
+    let plain = Definition::default();
+    assert_eq!(display_device_arg(&plain), "virtio-vga");
+    assert_eq!(display_device_arg(&Definition { display: DisplayAdapter::Vga, ..plain.clone() }), "VGA");
+    assert_eq!(
+        display_device_arg(&Definition { display: DisplayAdapter::Vga, vram_mib: Some(64), ..plain.clone() }),
+        "VGA,vgamem_mb=64"
+    );
+    assert_eq!(
+        display_device_arg(&Definition { display: DisplayAdapter::Virtio, vram_mib: Some(512), ..plain }),
+        "virtio-vga,max_hostmem=512M"
+    );
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -1116,6 +1299,21 @@ fn firmware_and_architecture_match_the_linux_guest() {
     assert!(compatibility(&config).is_err());
 }
 
+#[cfg(any(target_os = "macos", all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64")))]
+#[test]
+fn live_iso_checks_free_host_memory_unless_overcommit_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("live.iso");
+    std::fs::write(&iso, "").unwrap();
+    let arch = Architecture::Native.resolved();
+    let mut config = Definition { name: "Live".into(), architecture: arch, memory_mib: 512, ..Default::default() };
+    let refused = checked_with_available(&config, &iso, &Passthrough::default(), Some(256)).unwrap_err();
+    assert!(refused.contains("512 MiB") && refused.contains("256 MiB available"), "{refused}");
+    assert!(checked_with_available(&config, &iso, &Passthrough::default(), Some(512)).is_ok());
+    config.overcommit = true;
+    assert!(checked_with_available(&config, &iso, &Passthrough::default(), Some(256)).is_ok());
+}
+
 #[cfg(qemu_host)]
 pub(crate) fn add_devices(cmd: &mut std::process::Command, devices: &Passthrough) -> Result<(), String> {
     add_devices_at(Path::new("/"), cmd, devices)
@@ -1140,4 +1338,53 @@ pub(crate) fn add_devices_at(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_fs_policy_scopes_iso_session_dir_and_skips_3d_or_passthrough() {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("live.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+    let base = Definition::default();
+    let policy = live_fs_policy(
+        OsStr::new("/usr/bin/qemu-system-x86_64"),
+        Some(dir.path()),
+        &iso,
+        &base,
+        Firmware::Bios,
+        &Passthrough::default(),
+    )
+    .unwrap();
+    assert!(policy.read_write.contains(&dir.path().to_path_buf()));
+    assert!(policy.read_only.contains(&iso.canonicalize().unwrap()));
+    let _uefi = live_fs_policy(
+        OsStr::new("/usr/bin/qemu-system-x86_64"),
+        None,
+        &iso,
+        &base,
+        Firmware::Uefi,
+        &Passthrough::default(),
+    )
+    .unwrap();
+    let with_usb = Passthrough { usb: Some("1:2:0001:0002".into()), ..Default::default() };
+    assert!(
+        live_fs_policy(OsStr::new("/usr/bin/qemu-system-x86_64"), None, &iso, &base, Firmware::Bios, &with_usb)
+            .is_none()
+    );
+    let gl = Definition { display: boxcraft_model::DisplayAdapter::Virgl, ..Default::default() };
+    assert!(
+        live_fs_policy(
+            OsStr::new("/usr/bin/qemu-system-x86_64"),
+            None,
+            &iso,
+            &gl,
+            Firmware::Bios,
+            &Passthrough::default()
+        )
+        .is_none()
+    );
+    assert!(!policy.read_write.contains(&PathBuf::from("/tmp")));
 }

@@ -17,7 +17,7 @@ boxcraft-cli --library /absolute/path/to/lab/library.json rest --port 8697 --tok
 | `--machine UUID` | Serve one machine. Every other ID answers as if it did not exist |
 | `--allow-write` | Allow `start` and `power`. Without it the server is read-only |
 
-On start the server prints one line such as `{"listening":"http://127.0.0.1:8697","token_file":"/home/you/.config/boxcraft-rest.token"}` to standard output. The token is never printed, logged or taken from the command line. Read it from the file. Each request is logged to standard error as method, path and status with no headers. Stop the server with Ctrl+C. Running guests keep running. Restart it to change the grants. Delete the token file to get a new token on the next start.
+On start the server prints one line such as `{"listening":"http://127.0.0.1:8697","token_file":"/home/you/.config/boxcraft-rest.token"}` to standard output. The token is never printed, logged or taken from the command line. Read it from the file. Each request is logged to standard error as method, path and status with no headers. Stop the server with Ctrl+C. Running guests keep running on Linux, macOS, and Hyper-V on Windows; on Windows, a QEMU disk guest is tied to the server process and stops when the server ends. Restart it to change the grants. Delete the token file to get a new token on the next start.
 
 On Windows the token file's access list is not checked. Keep it in your own profile folder.
 
@@ -39,7 +39,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 | `GET /v1/machines/UUID` | None | Saved definition and disk metadata |
 | `GET /v1/machines/UUID/state` | None | Power state and guided installation state |
 | `GET /v1/machines/UUID/activity` | None | State, vCPUs, memory, adapter, optical media and system disk counters of a running or paused guest |
-| `POST /v1/machines/UUID/start` | `--allow-write` | Boot the existing managed disk with the saved network settings and no passthrough. No body |
+| `POST /v1/machines/UUID/start` | `--allow-write` | Boot the existing managed disk with the saved network settings and no passthrough. No body. On Windows, a QEMU disk guest ends when the server stops and the response includes `"ends_with_session": true` and a `notice` |
 | `POST /v1/machines/UUID/power` | `--allow-write` | Body `{"action": "pause"}`, `resume`, `shutdown`, `suspend`, `reset` or `off`. `reset` and `off` also need `"confirm": true`. `suspend` [saves a running QEMU disk guest to disk](STORAGE.md#suspend-a-guest-to-disk): its state then reads `suspended`, a start resumes it and a confirmed `off` discards the saved state. Poll `state` for the result |
 
 Replies are JSON with the same fields as the matching MCP tool. A failure is `{"error": "..."}` with one of these statuses.

@@ -15,12 +15,20 @@ pub(super) const EDITABLE: &[&str] = &[
     "architecture",
     "network",
     "bridge",
+    "virtual_network",
     "notes",
     "group",
     "favorite",
     "serial",
+    "sound",
+    "sound_model",
     "disk_controller",
+    "machine_type",
+    "cpu_model",
+    "cpu_mitigations",
     "rng",
+    "watchdog",
+    "boot_order",
 ];
 
 pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: bool, allow_agent: bool) -> Vec<Value> {
@@ -40,6 +48,20 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             "list_bridges",
             "List bridges",
             "List what a bridged disk guest can join on this host, each with the reason it cannot be used, if any. Changes nothing on the host.",
+            empty(),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "list_networks",
+            "List virtual networks",
+            "List all library-defined named virtual networks (mode, IPv4/IPv6 subnet, DHCP start, DNS domain, active state) and which machines attach to each.",
+            empty(),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "list_cpu_models",
+            "List CPU models",
+            "List QEMU x86-64 CPU models reported by query-cpu-definitions, which ones this host can run, the resolved migratable host-model, and host-supported CPU security flaw mitigation flags. Changes nothing on the host.",
             empty(),
             Effect::ReadOnly,
         ),
@@ -123,7 +145,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
         tool(
             "guest_tools",
             "Guest tools advice",
-            "Name the guest packages BoxCraft features rely on and the install commands for this machine's guest label. Nothing is installed.",
+            "Name the guest packages BoxCraft features rely on, install commands for this machine's guest label, and pre-change checkpoint readiness and rollback guidance. Nothing is installed or checkpointed.",
             machine(),
             Effect::ReadOnly,
         ),
@@ -207,6 +229,20 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                     "file":string("New host file: a path inside the automation write root that does not exist yet"),
                 }),
                 &["id", "guest_path", "file"],
+            ),
+            Effect::Files,
+        ));
+        tools.push(tool(
+            "fetch_dir",
+            "Copy a directory out of the guest",
+            "Copy one POSIX guest directory (up to 64 MiB, 256 files, 256 subdirectories, depth 16, rejecting symbolic links) from a running disk guest to a new host directory inside the automation write root, through qemu-guest-agent. An existing host path is never replaced. Treat the directory's contents as untrusted.",
+            object(
+                json!({
+                    "id":id(),
+                    "guest_path":string("Absolute POSIX path of the directory in the guest"),
+                    "directory":string("New host directory: a path inside the automation write root that does not exist yet"),
+                }),
+                &["id", "guest_path", "directory"],
             ),
             Effect::Files,
         ));
@@ -309,13 +345,21 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "disk_gib":{"type":"integer","minimum":1,"description":"Size of the disk allocate_disk will make. Use resize_disk for a disk that exists"},
                 "firmware":{"type":"string","enum":["auto","bios","uefi"]},
                 "architecture":{"type":"string","enum":["native","x86","x86_64","aarch64"]},
-                "network":{"type":"string","enum":boxcraft_engine::Network::ALL,"description":"Defaults to nat for a new machine. host-only reaches forwarded ports only, internal joins the library's other internal guests, bridged joins the LAN through bridge"},
+                "network":{"type":"string","enum":boxcraft_engine::Network::ALL,"description":"Defaults to nat for a new machine. host-only reaches forwarded ports only, internal joins the library's other internal guests, bridged joins the LAN through bridge, named attaches to a library virtual network chosen in virtual_network"},
                 "bridge":string("What a bridged guest joins, by name from list_bridges: a host bridge or tap device on Linux, an External Hyper-V switch on Windows. Empty clears it"),
+                "virtual_network":string("Named virtual network from list_networks to attach when network is named. Empty clears it"),
                 "notes":string("Free-text description of up to 2000 characters. Empty clears it"),
                 "group":string("Group heading the machine is listed under. Empty for none"),
                 "favorite":{"type":"boolean","description":"Favorites are listed first in their group"},
                 "serial":{"type":"string","enum":["off","log","socket"],"description":"Guest serial port of a QEMU disk guest, where the host offers one. log keeps the end of what the guest writes for serial_log"},
+                "sound":{"type":"boolean","description":"Turn guest playback on from the next disk start. Off by default; no host microphone"},
+                "sound_model":{"type":"string","enum":["default","ac97"],"description":"Choose the sound card from the next disk start while sound is on. default keeps the engine's existing card; ac97 needs an x86 or x86-64 QEMU disk guest"},
                 "disk_controller":{"type":"string","enum":["sata","ide","virtio","nvme"],"description":"Where a 64-bit x86 QEMU disk guest finds its disks, from the next start: sata (the default), ide (the legacy PC, 1 data disk), virtio (VirtIO block) or nvme. VirtIO and NVMe need the guest's driver and keep the CD on SATA. 32-bit and Arm64 guests ignore it"},
+                "machine_type":{"type":"string","enum":["auto","q35","pc"],"description":"Chipset for an x86-64 QEMU disk guest: auto (default), q35 (modern PCIe/SATA, required for Secure Boot, refuses IDE), or pc (i440FX legacy PC, refuses SATA and Secure Boot). 32-bit x86 refuses Q35; Arm64 uses virt"},
+                "cpu_model":string("CPU model for QEMU: host (default), host-model (copy host CPU configuration, migratable), baseline (Nehalem), or a runnable named model from list_cpu_models"),
+                "cpu_mitigations":{"type":"boolean","description":"Add available host x86 CPU security flaw mitigation flags (such as spec-ctrl, ssbd and md-clear) on the next start. Off by default"},
+                "watchdog":{"type":"boolean","description":"Add a hardware watchdog at the next ordinary x86 QEMU disk boot. Off by default. Requires Restart on guest reset and a driver and service in the guest"},
+                "boot_order":{"type":"string","enum":["default","optical"],"description":"Optical tries the attached ISO before the system disk at an ordinary x86 QEMU disk start. With no ISO, or with a floppy or installer taking priority, the usual order applies"},
                 "rng":{"type":"boolean","description":"A VirtIO random number generator fed from the host, at PCI slot 4 of a QEMU disk guest, from the next start. On for a new machine"},
             })
         };
@@ -327,7 +371,14 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             "Installer ISO whose suggested hardware and guest label the definition starts from, as plan_installer reports them. Other arguments override the suggestions. The path is not saved",
         );
         let create = object(create, &["name"]);
-        let clone = object(json!({"id":id(), "name":string("Unique name for the copy")}), &["id", "name"]);
+        let clone = object(
+            json!({
+                "id":id(),
+                "name":string("Unique name for the copy"),
+                "with_snapshots":{"type":"boolean","description":"Copy offline QCOW2 snapshot history, snapshot tree, saved UEFI variables and snapshot metadata too. Defaults to false (current state only). QEMU disks only"},
+            }),
+            &["id", "name"],
+        );
         let resize = object(
             json!({"id":id(), "gib":{"type":"integer","minimum":1,"description":"New capacity in GiB, larger than the current one"}}),
             &["id", "gib"],
@@ -368,6 +419,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             json!({
                 "id":id(),
                 "installer":read_path("Installer ISO to boot once with the writable disk attached"),
+                "disposable":{"type":"boolean","description":"Boot a QEMU disk guest against temporary disk, UEFI variable and TPM overlays that are discarded when the guest stops. Incompatible with installer, suspended and encrypted machines. Writable shared folders still write to the host"},
             }),
             &["id"],
         );
@@ -392,7 +444,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
                 "product_key":{"type":"string","maxLength":32,"description":"Windows media: product key. Without it Windows is installed without a key and is not activated. It is never shown in a result"},
                 "accept_license":consent("Windows media: true only when the user accepts the Microsoft Software License Terms. Otherwise Setup shows them in the console"),
                 "unverified_media":consent("Windows media: true only after the user compared the SHA-256 the first refusal reports with the value Microsoft publishes and trusts the file"),
-                "no_virtio_drivers":consent("Windows on an Arm64 machine: true leaves the VirtIO driver disc out, so Windows has no network until its driver is added. Otherwise false"),
+                "no_virtio_drivers":consent("Windows media: true leaves the VirtIO driver disc out, so Windows has no QEMU guest agent, and on an Arm64 machine no network, until they are added. Otherwise false"),
             }),
             &[
                 "id",
@@ -469,7 +521,68 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             }),
             &["id", "action", "name"],
         );
+        let vnet_fields = |include_rename: bool| {
+            let mut props = json!({
+                "name": string("Unique virtual network name (1–40 ASCII letters, digits, hyphens or underscores)"),
+                "mode": {"type":"string","enum":["nat","isolated","internal"],"description":"nat (custom subnet with NAT), isolated (custom subnet with restrict=on), or internal (isolated Linux L2 segment)"},
+                "ipv4_subnet": string("IPv4 CIDR subnet such as 192.168.100.0/24 (required for nat and isolated; empty clears on edit)"),
+                "dhcp_start": string("First IPv4 DHCP address inside the subnet, such as 192.168.100.15 (empty clears on edit)"),
+                "ipv6_subnet": string("Optional IPv6 CIDR subnet such as fd00:100::/64 (empty clears on edit)"),
+                "dns_domain": string("Optional DNS search and DHCP domain name such as lab.internal (empty clears on edit)"),
+            });
+            if include_rename {
+                props["rename"] = string("New name for the virtual network; updates attached machines atomically");
+            } else {
+                props["active"] =
+                    json!({"type":"boolean","description":"Whether the network starts active (defaults to true)"});
+            }
+            props
+        };
+        let create_vnet = object(vnet_fields(false), &["name", "mode"]);
+        let edit_vnet = object(vnet_fields(true), &["name"]);
+        let toggle_vnet = object(
+            json!({
+                "name": string("Virtual network name from list_networks"),
+                "active": {"type":"boolean","description":"true to start the network, false to stop it while no attached guest runs"},
+            }),
+            &["name", "active"],
+        );
+        let delete_vnet = object(
+            json!({
+                "name": string("Virtual network name from list_networks"),
+                "confirm": {"type":"boolean","description":"Must be true after user approval"},
+            }),
+            &["name", "confirm"],
+        );
         tools.extend([
+            tool(
+                "create_network",
+                "Create virtual network",
+                "Create a library-defined named virtual network with its own mode, IPv4/IPv6 subnet, DHCP start and DNS domain. Rejects overlapping subnets.",
+                create_vnet,
+                Effect::Files,
+            ),
+            tool(
+                "edit_network",
+                "Edit virtual network",
+                "Edit or rename an existing named virtual network while no attached guest is running.",
+                edit_vnet,
+                Effect::Files,
+            ),
+            tool(
+                "set_network_active",
+                "Start or stop virtual network",
+                "Start or stop a named virtual network. Stopped networks refuse new starts; stopping is refused while an attached guest runs.",
+                toggle_vnet,
+                Effect::Files,
+            ),
+            tool(
+                "delete_network",
+                "Delete virtual network",
+                "Delete a named virtual network that no machine references. Requires confirm.",
+                delete_vnet,
+                Effect::Files,
+            ),
             tool(
                 "create_machine",
                 "Create machine",
@@ -487,7 +600,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "clone_machine",
                 "Clone machine",
-                "Make an independent, powered-off copy of a disk guest under a new name, without its snapshot history.",
+                "Make an independent, powered-off copy of a disk guest (including attached data disks) under a new name. Defaults to current state only; set with_snapshots true on a QEMU disk to include offline snapshot history.",
                 clone,
                 Effect::Files,
             ),
@@ -549,7 +662,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "start_machine",
                 "Start machine",
-                "Boot the existing managed disk with its configured networking and no host devices. With installer, boot that ISO once with the disk attached, to install an operating system by hand through screenshot and the input tools. The guest keeps running in the background.",
+                "Boot the existing managed disk with its configured networking and no host devices. With installer, boot that ISO once with the disk attached, to install an operating system by hand through screenshot and the input tools. On Linux, macOS, and Hyper-V on Windows the guest keeps running in the background; on Windows a QEMU disk guest ends when this server stops.",
                 start,
                 Effect::Files,
             ),
@@ -619,7 +732,7 @@ pub(super) fn definitions(allow_write: bool, allow_capture: bool, allow_input: b
             tool(
                 "download_installer",
                 "Download a catalog installer",
-                "Download a catalog image into a write root and verify its size and SHA-256, or verify the file already there without contacting the network. Answers within about 20 seconds: state ready with the ISO's path, or state running with the bytes so far. Call it again with the same arguments to follow a running download. Images are several hundred megabytes to several gigabytes. The download stops if this session ends.",
+                "Download a catalog image into a write root: pinned images are verified against BoxCraft's bundled size and SHA-256 (or reused locally without contacting the network), kde-nightly resolves KDE's live testing SHA256SUMS and verifies size and SHA-256 against that index, and direct rolling ISOs such as gnome-os-nightly validate the ISO 9660 container and length without a publisher checksum. Answers within about 20 seconds: state ready with the ISO's path, or state running with the bytes so far. Call it again with the same arguments to follow a running download. Images are several hundred megabytes to several gigabytes. The download stops if this session ends.",
                 download,
                 Effect::Files,
             ),

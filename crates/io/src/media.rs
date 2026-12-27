@@ -56,6 +56,79 @@ fn read(library: &Path) -> Result<Saved, Error> {
     Ok(saved)
 }
 
+/// A host-local kernel reference, kept separately so older builds can still open saved optical media.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kernels {
+    paths: BTreeMap<MachineId, PathBuf>,
+}
+
+fn kernels(library: &Path) -> Result<Kernels, Error> {
+    let path = sibling(library, ".kernels.json");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Kernels::default()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)?;
+    let invalid = || Error::Disk(format!("Invalid saved kernel settings {}", path.display()));
+    if bytes.len() as u64 > MAX {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+pub fn kernel(library: &Path, id: MachineId) -> Result<Option<PathBuf>, Error> {
+    Ok(kernels(library)?.paths.remove(&id))
+}
+
+/// Every host-local direct boot kernel saved on this computer, by machine.
+pub fn all_kernels(library: &Path) -> Result<BTreeMap<MachineId, PathBuf>, Error> {
+    Ok(kernels(library)?.paths)
+}
+
+pub fn check_kernel(path: &Path) -> Result<(), Error> {
+    if !path.is_absolute()
+        || path.to_str().is_none()
+        || !path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return Err(Error::Disk(format!("{} is not an existing nonempty regular kernel file", path.display())));
+    }
+    Ok(())
+}
+
+/// Save or clear one machine's host-local direct boot kernel. Reads the current inventory under the
+/// library lock before pruning removed machines so concurrent creates are never dropped.
+pub fn set_kernel(library: &Path, id: MachineId, path: Option<&Path>) -> Result<(), Error> {
+    let path = path.map(std::path::absolute).transpose()?;
+    if let Some(path) = &path {
+        check_kernel(path)?;
+    }
+    let lock = File::options().create(true).truncate(false).write(true).open(sibling(library, ".lock"))?;
+    let _guard = Locked::wait(lock)?;
+    let current = crate::load(library)?;
+    let mut saved = kernels(library)?;
+    saved.paths.retain(|machine, _| *machine == id || current.machines.iter().any(|m| m.id == *machine));
+    match path {
+        Some(path) => {
+            saved.paths.insert(id, path);
+        }
+        None => {
+            saved.paths.remove(&id);
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&saved)?;
+    if bytes.len() as u64 > MAX {
+        return Err(Error::Disk(format!(
+            "Saved kernel settings {} exceed the {MAX}-byte limit",
+            sibling(library, ".kernels.json").display()
+        )));
+    }
+    craft_atomic::atomic_write(&sibling(library, ".kernels.json"), &bytes)?;
+    Ok(())
+}
+
 /// The disc saved for a machine on this computer, if any. The file is not opened.
 pub fn optical(library: &Path, id: MachineId) -> Result<Option<PathBuf>, Error> {
     Ok(read(library)?.optical.remove(&id))
@@ -156,6 +229,49 @@ fn update(library: &Path, known: impl Fn(MachineId) -> bool, change: impl FnOnce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_kernel_stays_host_local_and_rejects_bad_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.json");
+        let id = MachineId::new_v4();
+        let other = MachineId::new_v4();
+        let gone = MachineId::new_v4();
+        let kernel_file = dir.path().join("vmlinuz");
+        let empty = dir.path().join("empty");
+        std::fs::write(&kernel_file, b"sample").unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(kernel(&library, id).unwrap(), None);
+        set_kernel(&library, id, Some(&kernel_file)).unwrap();
+        assert!(!library.exists() && !sibling(&library, ".media.json").exists());
+        assert!(set_kernel(&library, id, Some(&empty)).is_err());
+        assert!(set_kernel(&library, id, Some(dir.path())).is_err());
+        assert_eq!(kernel(&library, id).unwrap(), Some(kernel_file.clone()));
+        assert_eq!(all_kernels(&library).unwrap().get(&id), Some(&kernel_file));
+        // Pruning reads the current inventory under the lock: live siblings survive while deleted machines drop.
+        let mut live = boxcraft_model::Library::default();
+        for (mid, name) in [(id, "First"), (other, "Second")] {
+            live.machines.push(boxcraft_model::Machine {
+                id: mid,
+                config: boxcraft_model::Definition { name: name.into(), ..Default::default() },
+                created: Some(1),
+                disk: None,
+                data_disks: Vec::new(),
+                forwards: Vec::new(),
+                shares: Vec::new(),
+            });
+        }
+        crate::save(&library, &boxcraft_model::Library::default(), &live).unwrap();
+        set_kernel(&library, gone, Some(&kernel_file)).unwrap();
+        set_kernel(&library, other, Some(&kernel_file)).unwrap();
+        assert_eq!(kernel(&library, id).unwrap(), Some(kernel_file.clone()));
+        assert_eq!(kernel(&library, other).unwrap(), Some(kernel_file.clone()));
+        assert_eq!(kernel(&library, gone).unwrap(), None, "deleted machine entry is pruned");
+        set_kernel(&library, id, None).unwrap();
+        assert_eq!(kernel(&library, id).unwrap(), None);
+        assert_eq!(kernel(&library, other).unwrap(), Some(kernel_file.clone()));
+        assert_eq!(std::fs::read(kernel_file).unwrap(), b"sample");
+    }
 
     #[test]
     fn a_saved_disc_survives_reopening_and_stays_out_of_the_inventory() {

@@ -17,6 +17,10 @@ craft-pcap.workspace = true
 # Catalog downloads: resumed with HTTP range requests and checked against the pinned SHA-256.
 craft-update.workspace = true
 craft-tar.workspace = true
+craft-cpio.workspace = true
+craft-iso9660.workspace = true
+craft-osinfo.workspace = true
+craft-ovf.workspace = true
 craft-xml.workspace = true
 directories.workspace = true
 serde.workspace = true
@@ -31,15 +35,29 @@ tempfile.workspace = true
 
 # The hosts with QCOW2 storage (build.rs): they import and export other products' disk formats.
 [target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"), target_os = "windows"))'.dependencies]
-rust-img-vmdk = { version = "=0.7.0", default-features = false } # MIT
-rust-fs-core = { version = "=0.7.1", default-features = false } # MIT
+craft-png.workspace = true
+craft-qcow2.workspace = true
+craft-vdi.workspace = true
+craft-vhd.workspace = true
+craft-vmdk.workspace = true
+craft-vmx.workspace = true
+craft-libvirt-xml.workspace = true
+craft-vbox.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
 [dev-dependencies]
-rust-img-vmdk = { version = "=0.7.0", default-features = false }
-rust-fs-core = { version = "=0.7.1", default-features = false }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+craft-gzip.workspace = true
+craft-qcow2.workspace = true
+craft-vdi.workspace = true
+craft-vhd.workspace = true
+craft-vmdk.workspace = true
+craft-vmx.workspace = true
+craft-libvirt-xml.workspace = true
+craft-vbox.workspace = true
 craft-testkit.workspace = true
 proptest.workspace = true

@@ -13,11 +13,34 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Subcommand)]
 enum DeviceAction {
+    /// Connect the virtual network cable.
     Connect,
+    /// Disconnect the virtual network cable.
     Disconnect,
+    /// Request optical media ejection.
     Eject,
+    /// List saved USB passthrough rules, live attached USB devices, and detected host USB devices.
+    UsbList,
+    /// Save a host USB device rule (`vendor:product`, `vendor:product@bus-port`, or a `devices` ID) on a powered-off machine.
+    UsbAdd {
+        spec: String,
+        /// Optional human-readable label recorded with the rule.
+        #[arg(long)]
+        label: Option<String>,
+        /// Pin to the detected host device's bus and port when specifying a `devices` ID or `vendor:product`.
+        #[arg(long)]
+        pin_port: bool,
+    },
+    /// Remove a saved USB device rule from a powered-off machine.
+    UsbRemove { spec: String },
+    /// Clear all saved USB device rules from a powered-off machine.
+    UsbClear,
+    /// Hot-plug a host USB device into a running Linux QEMU disk guest via QMP (`device_add`).
+    UsbAttach { device: String },
+    /// Detach a host USB device from a running Linux QEMU disk guest via QMP (`device_del`).
+    UsbDetach { device: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -42,7 +65,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(version, about = "Manage BoxCraft definitions and inspect the host")]
+#[command(version = boxcraft_engine::DISPLAY_VERSION, about = "Manage BoxCraft definitions and inspect the host")]
 struct Cli {
     /// Inventory file. Defaults to the per-user BoxCraft data directory.
     #[arg(long, global = true)]
@@ -100,9 +123,20 @@ enum Command {
     Check,
     /// Suggest editable hardware and guest settings from a local ISO.
     Plan { iso: PathBuf },
-    /// Preview an OVF or the first descriptor of an OVA without extraction, or say what a .vbox or .vmx
-    /// machine or a standalone .img, .raw, .vdi, .vhd or .vmdk disk holds. Nothing is copied, started or changed.
+    /// Preview an OVF or the first descriptor of an OVA without extraction, a portable .boxcraft archive,
+    /// a .vbox, .vmx or libvirt .xml machine, or a standalone .img, .raw, .qcow2, .vdi, .vhd or .vmdk disk.
+    /// Nothing is copied, started or changed.
     Inspect { path: PathBuf },
+    /// Import a verified portable native .boxcraft archive with its disks, offline snapshot tree,
+    /// and portable machine settings. Leaves the imported machine powered off and disconnected.
+    ImportArchive {
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        /// Proceed after reviewing `inspect` for this untrusted archive source.
+        #[arg(long, required = true)]
+        trust_source: bool,
+    },
     /// Import one local raw or stream-optimized VMDK appliance as a QEMU disk machine. Leaves it powered off
     /// and disconnected. `inspect` shows what the appliance declares and what an import does not carry.
     ImportAppliance {
@@ -123,7 +157,7 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
-    /// Copy a standalone raw, VDI, VHD or sparse VMDK disk into a new powered-off, disconnected QEMU machine.
+    /// Copy a standalone raw, QCOW2, VDI, VHD or sparse VMDK disk (up to 128 GiB) into a new powered-off, disconnected QEMU machine.
     ImportDisk {
         path: PathBuf,
         #[arg(long)]
@@ -184,6 +218,20 @@ enum Command {
         #[arg(long, required = true)]
         trust_source: bool,
     },
+    /// Copy a trusted cold libvirt/QEMU domain XML (such as from GNOME Boxes or virt-manager) with 1 to 4
+    /// local file disks into a new powered-off, disconnected QEMU disk machine.
+    ImportLibvirt {
+        path: PathBuf,
+        /// Override the VM name stored in the domain XML.
+        #[arg(long)]
+        name: Option<String>,
+        /// Guest architecture (inferred from the domain XML when declared).
+        #[arg(long)]
+        architecture: Option<Architecture>,
+        /// Confirm the source VM is shut down and its domain XML and disks are trusted.
+        #[arg(long, required = true)]
+        trust_source: bool,
+    },
     /// Boot a disposable ISO (no disks or network). Wait for exit. On Linux the guest has no window:
     /// reconnect from the BoxCraft desktop or use capture, send-key and power with the same ID.
     Live {
@@ -230,7 +278,7 @@ enum Command {
     /// Grow a powered-off QEMU disk to a larger capacity. Never shrinks. Delete its snapshots first.
     Resize { id: MachineId, gib: u32 },
     /// List a machine's data disks. Add an empty one of a size in GiB, or delete one for good,
-    /// while the machine is powered off (Linux x86-64, or a QEMU disk on an Apple silicon Mac). Offline snapshots cover data disks; clones do not.
+    /// while the machine is powered off (Linux x86-64, or a QEMU disk on an Apple silicon Mac). Offline snapshots and clones cover attached data disks; appliance exports do not.
     DataDisk {
         id: MachineId,
         #[arg(long, value_name = "GIB")]
@@ -250,6 +298,14 @@ enum Command {
         #[arg(long, conflicts_with = "iso")]
         clear: bool,
     },
+    /// Show, save or clear the host-local kernel for direct boot on an x86-64 QEMU BIOS disk guest on Linux.
+    BootKernel {
+        id: MachineId,
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        #[arg(long, conflicts_with = "kernel")]
+        clear: bool,
+    },
     /// Start in the background. On Windows wait instead: in VMConnect for a Hyper-V disk, with no window for a QEMU disk. Optionally boot a manual installer once with the writable disk attached.
     Start {
         id: MachineId,
@@ -262,6 +318,12 @@ enum Command {
         /// Unlock an encrypted disk (Linux x86-64). Read one passphrase line from a pipe.
         #[arg(long)]
         passphrase_stdin: bool,
+        /// Run this QEMU disk against temporary disk, UEFI variable and TPM overlays that are discarded when the guest stops. Writable shared folders still write to the host.
+        #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin"])]
+        disposable: bool,
+        /// Boot once from a trusted PXE server on the guest's saved bridge or tap (Linux x86-64 QEMU BIOS).
+        #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin", "disposable"])]
+        pxe: bool,
     },
     /// Install a catalog image that has a guided recipe, or stock English (United States) Windows 11 media (x64 on Linux, Arm64 on an Apple silicon Mac), unattended onto a new disk. Read one password line from a pipe.
     Install {
@@ -288,7 +350,7 @@ enum Command {
         /// Windows media: you compared the SHA-256 this command reports with the value Microsoft publishes, and you trust the file.
         #[arg(long)]
         unverified_media: bool,
-        /// Windows on an Arm64 machine: do not download or attach the VirtIO driver disc. Windows then has no network until its driver is added.
+        /// Windows media: do not download or attach the VirtIO driver disc. Windows then has no QEMU guest agent, and on an Arm64 machine no network, until they are added.
         #[arg(long)]
         no_virtio_drivers: bool,
     },
@@ -336,6 +398,13 @@ enum Command {
     /// x86-64 disk guests). BoxCraft has no service that runs before login: call this from your own login script.
     /// A machine that fails to start is listed under `failed` and the others still start.
     Autostart,
+    /// Pause or resume running guests configured with `--on-host-sleep pause` around a host sleep/wake cycle
+    /// (for example from a systemd-sleep or power-management hook). Never forces power off and leaves manually
+    /// paused guests paused.
+    HostSleep {
+        #[command(subcommand)]
+        action: HostSleepAction,
+    },
     /// Set a running disk guest's clock from this computer's, for example after the host slept (on a Linux x86-64 or Apple silicon host).
     /// The guest must run qemu-guest-agent. `power UUID resume` does this by itself.
     SyncTime { id: MachineId },
@@ -438,8 +507,12 @@ enum Command {
         #[arg(long, conflicts_with = "image")]
         clear: bool,
     },
-    /// Connect or disconnect the virtual cable, or request optical ejection.
-    Device { id: MachineId, action: DeviceAction },
+    /// Connect or disconnect the virtual cable, request optical ejection, or manage host USB passthrough devices.
+    Device {
+        id: MachineId,
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
     /// Change the packet delay of a running Linux disk guest now, for this session only: packets are held and
     /// released together every MS milliseconds, 0 (off) to 1000. Save it with edit --network-delay-ms.
     NetworkDelay { id: MachineId, ms: u16 },
@@ -458,9 +531,16 @@ enum Command {
         #[arg(long)]
         discard: bool,
     },
-    /// Make an independent, powered-off copy of a disk guest without snapshot history.
-    Clone { id: MachineId, name: String },
-    /// Export a stopped QEMU disk as VDI, VHD or VMDK, selected by the filename extension. The result
+    /// Make an independent, powered-off copy of a disk guest (including attached data disks).
+    /// Pass --with-snapshots on a QEMU disk to copy offline snapshot history, tree and UEFI variables.
+    Clone {
+        id: MachineId,
+        name: String,
+        /// Copy offline QCOW2 snapshots, snapshot tree, saved UEFI variables and snapshot metadata.
+        #[arg(long)]
+        with_snapshots: bool,
+    },
+    /// Export a stopped QEMU system disk as VDI, VHD or VMDK, selected by the filename extension. The result
     /// lists what the file holds and what it leaves out.
     ExportDisk {
         id: MachineId,
@@ -481,6 +561,19 @@ enum Command {
         /// Export a machine that has a TPM without the TPM's state, which is never exported. The
         /// copy arrives with the TPM off and loses what the guest sealed to it: for Windows,
         /// BitLocker keys and Windows Hello.
+        #[arg(long)]
+        without_tpm: bool,
+    },
+    /// Export a powered-off QEMU machine as a portable native .boxcraft archive carrying its system
+    /// and data disks, offline snapshot DAG, and sanitized portable hardware settings. TPM secrets
+    /// and host-local settings are never exported.
+    ExportArchive {
+        id: MachineId,
+        destination: PathBuf,
+        /// Include UEFI variable stores (`vars.fd` and per-snapshot saved variables) for a UEFI machine.
+        #[arg(long)]
+        include_uefi_vars: bool,
+        /// Export a machine that has a TPM without its TPM state, which is never exported.
         #[arg(long)]
         without_tpm: bool,
     },
@@ -551,9 +644,15 @@ enum Command {
     /// Copy one host file of up to 64 MiB to a new path in a running disk guest.
     /// The guest must run qemu-guest-agent.
     SendFile { id: MachineId, file: PathBuf, guest_path: String },
+    /// Copy one host directory (up to 64 MiB, 256 files, depth 16, rejecting all symbolic links)
+    /// into a POSIX directory inside a running disk guest through qemu-guest-agent.
+    SendDir { id: MachineId, directory: PathBuf, guest_path: String },
     /// Copy one guest file of up to 64 MiB from a running disk guest to a new host path.
     /// The guest must run qemu-guest-agent.
     FetchFile { id: MachineId, guest_path: String, file: PathBuf },
+    /// Copy one POSIX guest directory (up to 64 MiB, 256 files, depth 16, rejecting symbolic links)
+    /// from a running disk guest to a new host directory through qemu-guest-agent.
+    FetchDir { id: MachineId, guest_path: String, directory: PathBuf },
     /// Ask qemu-guest-agent in a running disk guest for its OS, hostname and IP addresses.
     /// Fails within a few seconds when no agent answers.
     GuestInfo { id: MachineId },
@@ -567,7 +666,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Work with QEMU disk snapshots (covering the system disk, attached data disks, UEFI variables and portable hardware settings while powered off), or on Windows full copies of a powered-off Hyper-V disk. On a running single-disk Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to. Describe takes --description. Both need a powered-off guest.
+    /// Work with QEMU disk snapshots (covering the system disk, attached data disks, UEFI variables and portable hardware settings while powered off), or on Windows full copies of a powered-off Hyper-V disk. On a running single-disk Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to. Create accepts an optional --description and describe takes --description. A description or rename needs a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,
@@ -575,18 +674,28 @@ enum Command {
         /// New name for rename.
         #[arg(long)]
         to: Option<String>,
-        /// Snapshot description for describe. An empty string removes it.
+        /// Optional for create and required for describe. An empty string removes an existing description.
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
         confirm: bool,
     },
+    /// Manage library-defined named virtual networks (NAT, Isolated or Internal segments).
+    Network {
+        #[command(subcommand)]
+        action: NetworkAction,
+    },
     /// List what a Bridged disk guest can join here: host bridges and tap devices this account owns on Linux,
     /// Hyper-V virtual switches on Windows. Each one that cannot be used says why and what an administrator
     /// would change. Reads only: BoxCraft never creates a bridge, tap or switch, or edits network configuration.
     Bridges,
+    /// List QEMU x86-64 CPU models reported by `query-cpu-definitions`, which ones this host can run,
+    /// the resolved migratable `host-model`, and host-supported CPU security flaw mitigation flags.
+    CpuModels,
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
+    /// List PCI functions, drivers and IOMMU group numbers on Linux. Reads only.
+    PciDevices,
     /// Report what GPU passthrough still needs on this Linux host, with the host steps for each adapter and
     /// what is already done, or on Windows which GPUs Hyper-V can partition for a guest. Reads only and changes
     /// nothing: you run the steps. Not yet checked on physical GPUs.
@@ -603,7 +712,7 @@ enum Command {
     /// the Guest Service Interface, into C:\Windows\System32\HostDriverStore\FileRepository. Restart the
     /// guest afterwards. Windows hosts only; nothing runs in the guest and nothing is installed on the host.
     GpuDrivers { id: MachineId },
-    /// List pinned images without contacting the network.
+    /// List catalog images without contacting the network.
     Catalog {
         /// List HTTPS installer references from the bundled osinfo-db.
         #[arg(long, conflicts_with = "osinfo_dir")]
@@ -621,8 +730,20 @@ enum Command {
         #[arg(long, default_value = "added")]
         sort: Sort,
     },
-    /// Show the guest packages QEMU features rely on and the install commands for this machine's guest OS.
-    GuestTools { id: MachineId },
+    /// Show the guest packages BoxCraft features rely on, install commands, and driver rollback guidance.
+    /// Pass --checkpoint or --checkpoint-name to take an explicit pre-change rollback checkpoint first.
+    GuestTools {
+        id: MachineId,
+        /// Take an explicit rollback checkpoint before installing or upgrading guest tools or drivers.
+        #[arg(long)]
+        checkpoint: bool,
+        /// Custom name for the pre-change checkpoint (implies --checkpoint; preserves manual naming).
+        #[arg(long)]
+        checkpoint_name: Option<String>,
+        /// Description saved on an offline pre-change checkpoint.
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Save a definition without allocating any disks.
     Create {
         name: String,
@@ -752,6 +873,14 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum HostSleepAction {
+    /// Pause running guests configured with `--on-host-sleep pause` and mark them for wake.
+    Prepare,
+    /// Resume guests paused by `host-sleep prepare` whose live session still matches.
+    Resume,
+}
+
+#[derive(Subcommand)]
 enum MediaAction {
     /// Delete one file from the library's Media folder for good, by its file name there. Refused for a link
     /// and while a machine uses the file. Requires --confirm.
@@ -769,6 +898,35 @@ enum MediaAction {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+struct VramArg(Option<u32>);
+
+impl std::str::FromStr for VramArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("default") {
+            return Ok(Self(None));
+        }
+        let mib: u32 = trimmed
+            .parse()
+            .map_err(|_| "Enter a power-of-two VRAM size in MiB (16–4096), or auto for QEMU's default".to_owned())?;
+        Ok(Self(Some(mib)))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CpuAffinityArg(Vec<u16>);
+
+impl std::str::FromStr for CpuAffinityArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        boxcraft_engine::parse_cpu_affinity(value).map(Self)
+    }
+}
+
 #[derive(Args)]
 struct Options {
     /// Guest OS label, such as Debian, Windows 11 or FreeDOS. A new machine takes it from --iso when the media
@@ -781,9 +939,22 @@ struct Options {
     /// Sockets the virtual CPUs are split across evenly, for QEMU guests on Linux. 1 is the default.
     #[arg(long)]
     sockets: Option<u16>,
-    /// CPU model for QEMU: host (default) or baseline (Nehalem). Under x86-64 emulation, host means QEMU's maximum.
+    /// Hardware threads per virtual core (1 or 2). Sockets times threads must divide virtual CPUs evenly.
+    #[arg(long)]
+    threads: Option<u16>,
+    /// Unprivileged host scheduling priority for QEMU on Linux and macOS: normal (default), low, or idle.
+    #[arg(long)]
+    cpu_priority: Option<boxcraft_engine::CpuPriority>,
+    /// Logical host CPU list to pin QEMU and its vCPU threads to on Linux (e.g. 0-3,6), or auto to clear.
+    #[arg(long, value_name = "CPUS")]
+    cpu_affinity: Option<CpuAffinityArg>,
+    /// CPU model for QEMU: host (default), host-model (copy host CPU, migratable), baseline (Nehalem),
+    /// or a named model reported by `cpu-models`. Under x86-64 emulation, host means QEMU's maximum.
     #[arg(long)]
     cpu_model: Option<boxcraft_engine::CpuModel>,
+    /// true or false. Add available host x86 CPU security flaw mitigation flags (such as spec-ctrl, ssbd, md-clear).
+    #[arg(long)]
+    cpu_mitigations: Option<bool>,
     /// true or false. Expose or hide the host's virtualization extension in a QEMU guest on Linux.
     /// Unset, host passthrough exposes it when the host kernel allows nesting and baseline does not.
     #[arg(long)]
@@ -808,12 +979,17 @@ struct Options {
     /// the boot GPU's when the guest starts.
     #[arg(long)]
     render_node: Option<String>,
+    /// Per-VM VRAM or VirtIO GPU host-memory budget in MiB (powers of two: 16–256 for VGA, 16–4096 for VirtIO/3D),
+    /// or auto to keep QEMU's adapter default.
+    #[arg(long, value_name = "MIB")]
+    vram_mib: Option<VramArg>,
     /// 1 or 2 guest monitors for a QEMU disk boot on Linux. 2 needs a 64-bit guest on the virtio display adapter.
     #[arg(long)]
     monitors: Option<u8>,
     /// disconnected, nat, host-only (forwarded ports only, no outside access), internal (a segment shared with other
-    /// internal guests of this library, no host or outside access) or bridged (the LAN, through --bridge).
-    /// Host-only and internal are for Linux disk guests.
+    /// internal guests of this library, no host or outside access), bridged (the LAN, through --bridge) or named
+    /// (a library virtual network chosen with --virtual-network).
+    /// Host-only and internal are for QEMU disk guests.
     #[arg(long)]
     network: Option<Network>,
     /// What a bridged guest joins: a host bridge or a tap device this account owns on Linux, or an External
@@ -821,6 +997,10 @@ struct Options {
     /// Not available on a Mac.
     #[arg(long)]
     bridge: Option<String>,
+    /// Name of a library virtual network from `network list` when `--network named` is chosen.
+    /// Pass an empty string to clear it.
+    #[arg(long)]
+    virtual_network: Option<String>,
     /// Hold the adapter's packets and release them together every this many milliseconds, 0 (off) to 1000.
     /// Linux disk guests, from the next start. It adds a varying delay and slows transfers; it is not a bandwidth limit.
     #[arg(long)]
@@ -852,9 +1032,17 @@ struct Options {
     /// a machine with a disk, use edit with --replace-variables.
     #[arg(long)]
     secure_boot: Option<boxcraft_engine::SecureBoot>,
-    /// true or false. Give a Linux disk guest a playback-only sound card through PulseAudio or PipeWire. No microphone.
+    /// true or false. Give a QEMU disk guest on Linux or on an Apple silicon Mac a sound card
+    /// (PulseAudio or PipeWire on Linux, CoreAudio on macOS). Playback-only unless `--microphone true` is also set.
     #[arg(long)]
     sound: Option<bool>,
+    /// default or ac97. AC97 is a legacy card for an x86 or x86-64 QEMU disk guest when sound is on.
+    #[arg(long)]
+    sound_model: Option<boxcraft_engine::SoundModel>,
+    /// true or false. Share the host microphone with a QEMU disk guest (Linux and macOS, requires `--sound true`).
+    /// Off by default; turn off and restart the guest to revoke access.
+    #[arg(long)]
+    microphone: Option<bool>,
     /// true or false. Give a Linux disk guest a virtio memory balloon, so `memory` can lower its memory while it runs.
     /// A guest without the virtio balloon driver ignores it.
     #[arg(long)]
@@ -872,12 +1060,27 @@ struct Options {
     /// true or false. Closing the desktop window leaves this Linux disk guest running without asking.
     #[arg(long)]
     keep_running_on_close: Option<bool>,
+    /// What this machine does when `boxcraft-cli host-sleep prepare` runs: keep-running (default) or pause.
+    /// Never forces power off.
+    #[arg(long)]
+    on_host_sleep: Option<boxcraft_engine::HostSleep>,
+    /// Pause a running persistent guest in the desktop after this many idle minutes (1-1440), or 0 for off.
+    /// Wakes automatically on use; never forces power off.
+    #[arg(long)]
+    idle_pause_minutes: Option<u16>,
     /// On a QEMU disk guest reset: restart (default) or power-off. Does not change installer restarts.
     #[arg(long)]
     guest_reset: Option<boxcraft_engine::GuestReset>,
+    /// true or false. Add a hardware watchdog to ordinary x86 QEMU disk boots (default false).
+    /// Requires Restart on guest reset and a watchdog driver and service inside the guest.
+    #[arg(long)]
+    watchdog: Option<bool>,
     /// Firmware boot menu on QEMU PC disk boots: default, show or hide. The boot order stays the same.
     #[arg(long)]
     boot_menu: Option<boxcraft_engine::BootMenu>,
+    /// Boot order on x86 QEMU disk starts: default or optical (try the attached ISO first).
+    #[arg(long)]
+    boot_order: Option<boxcraft_engine::BootOrder>,
     /// Network card of a QEMU disk guest on Linux: e1000 (the default) or pcnet (AMD PCnet, for DOS and other
     /// systems with no e1000 driver).
     #[arg(long)]
@@ -888,6 +1091,14 @@ struct Options {
     /// Arm64 guests have VirtIO block, or NVMe for Windows, whatever is saved.
     #[arg(long)]
     disk_controller: Option<boxcraft_engine::DiskController>,
+    /// Chipset / machine type for an x86-64 QEMU disk guest: auto (default), q35, or pc (i440FX).
+    /// Q35 refuses IDE; i440FX refuses SATA and Secure Boot.
+    #[arg(long)]
+    machine_type: Option<boxcraft_engine::MachineType>,
+    /// The QEMU system disk serial, up to 20 ASCII letters, digits, dots, underscores or hyphens.
+    /// An empty value restores the controller default.
+    #[arg(long)]
+    disk_serial: Option<String>,
     /// true or false. Give a QEMU disk guest a VirtIO random number generator fed from the host's /dev/urandom,
     /// at PCI slot 4. On for a new machine; a machine saved before it existed has it off. A guest without the
     /// driver ignores it.
@@ -947,6 +1158,67 @@ fn preferences(
     Ok(json!({"file": store.file(), "preferences": store.get(), "notes": store.notes()}))
 }
 
+#[derive(Subcommand)]
+enum NetworkAction {
+    /// List all named virtual networks and the machines attached to each.
+    List,
+    /// Create a named virtual network with its own mode, subnet, DHCP start and DNS domain.
+    Create {
+        name: String,
+        #[arg(long, default_value = "nat")]
+        mode: boxcraft_engine::VirtualNetworkMode,
+        /// IPv4 CIDR subnet such as 192.168.100.0/24 (required for nat and isolated).
+        #[arg(long)]
+        ipv4: Option<String>,
+        /// First IPv4 DHCP address inside the subnet, such as 192.168.100.15.
+        #[arg(long)]
+        dhcp_start: Option<String>,
+        /// Optional IPv6 CIDR subnet such as fd00:100::/64.
+        #[arg(long)]
+        ipv6: Option<String>,
+        /// Optional DNS search and DHCP domain name such as lab.internal.
+        #[arg(long)]
+        dns_domain: Option<String>,
+        /// Save the network stopped until started explicitly.
+        #[arg(long)]
+        stopped: bool,
+    },
+    /// Edit or rename a named virtual network while no attached guest is running.
+    Edit {
+        name: String,
+        #[arg(long)]
+        rename: Option<String>,
+        #[arg(long)]
+        mode: Option<boxcraft_engine::VirtualNetworkMode>,
+        #[arg(long)]
+        ipv4: Option<String>,
+        #[arg(long)]
+        clear_ipv4: bool,
+        #[arg(long)]
+        dhcp_start: Option<String>,
+        #[arg(long)]
+        clear_dhcp_start: bool,
+        #[arg(long)]
+        ipv6: Option<String>,
+        #[arg(long)]
+        clear_ipv6: bool,
+        #[arg(long)]
+        dns_domain: Option<String>,
+        #[arg(long)]
+        clear_dns_domain: bool,
+    },
+    /// Start a stopped virtual network so attached machines can boot on it.
+    Start { name: String },
+    /// Stop a virtual network while no attached machine is running.
+    Stop { name: String },
+    /// Delete a virtual network that no machine references.
+    Delete {
+        name: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
 impl Options {
     fn apply(self, current: Definition, name: Option<String>) -> Definition {
         Definition {
@@ -962,17 +1234,35 @@ impl Options {
                 Some("auto") => None,
                 Some(node) => Some(node.to_owned()),
             },
+            vram_mib: match self.vram_mib {
+                Some(VramArg(vram)) => vram,
+                None => current.vram_mib,
+            },
             monitors: self.monitors.unwrap_or(current.monitors),
             architecture: self.architecture.unwrap_or(current.architecture),
             network: self.network.unwrap_or(current.network),
             bridge: self.bridge.unwrap_or(current.bridge),
+            virtual_network: self.virtual_network.unwrap_or(current.virtual_network),
             processor: boxcraft_engine::Processor {
                 sockets: self.sockets.unwrap_or(current.processor.sockets),
+                threads: self.threads.unwrap_or(current.processor.threads),
                 nested: self.nested.or(current.processor.nested),
                 model: self.cpu_model.unwrap_or(current.processor.model),
+                mitigations: self.cpu_mitigations.unwrap_or(current.processor.mitigations),
+            },
+            cpu_priority: self.cpu_priority.unwrap_or(current.cpu_priority),
+            cpu_affinity: match self.cpu_affinity {
+                Some(CpuAffinityArg(cpus)) => cpus,
+                None => current.cpu_affinity,
             },
             serial: self.serial.unwrap_or(current.serial),
             sound: self.sound.unwrap_or(current.sound),
+            sound_model: self.sound_model.unwrap_or(current.sound_model),
+            microphone: match self.microphone {
+                Some(value) => value,
+                None if !self.sound.unwrap_or(current.sound) => false,
+                None => current.microphone,
+            },
             balloon: self.balloon.unwrap_or(current.balloon),
             overcommit: self.overcommit.unwrap_or(current.overcommit),
             network_delay_ms: self.network_delay_ms.unwrap_or(current.network_delay_ms),
@@ -991,13 +1281,24 @@ impl Options {
             autostart: self.autostart.unwrap_or(current.autostart),
             clock: self.clock.unwrap_or(current.clock),
             keep_running_on_close: self.keep_running_on_close.unwrap_or(current.keep_running_on_close),
+            host_sleep: self.on_host_sleep.unwrap_or(current.host_sleep),
+            idle_pause_minutes: match self.idle_pause_minutes {
+                Some(0) => None,
+                Some(minutes) => Some(minutes),
+                None => current.idle_pause_minutes,
+            },
             guest_reset: self.guest_reset.unwrap_or(current.guest_reset),
+            watchdog: self.watchdog.unwrap_or(current.watchdog),
             boot_menu: self.boot_menu.unwrap_or(current.boot_menu),
+            boot_order: self.boot_order.unwrap_or(current.boot_order),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
+            machine_type: self.machine_type.unwrap_or(current.machine_type),
+            disk_serial: self.disk_serial.unwrap_or(current.disk_serial),
             guest_agent: self.guest_agent.or(current.guest_agent),
             rng: self.rng.unwrap_or(current.rng),
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
+            usb_devices: current.usb_devices,
         }
     }
 }
@@ -1057,8 +1358,22 @@ fn passphrases(count: usize) -> Result<Vec<Zeroizing<String>>, Box<dyn std::erro
 
 /// The result of an import: the machine, and what it did not get from its source.
 fn imported(manager: &Manager, id: MachineId, tpm_left_out: bool) -> Result<Value, Box<dyn std::error::Error>> {
+    imported_with_vars(manager, id, false, tpm_left_out)
+}
+
+fn imported_with_vars(
+    manager: &Manager,
+    id: MachineId,
+    uefi_variables_included: bool,
+    tpm_left_out: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let machine = manager.get(id)?;
-    let notes = boxcraft_engine::import_notes(machine.config.architecture, machine.config.firmware, tpm_left_out);
+    let notes = boxcraft_engine::import_notes_with_vars(
+        machine.config.architecture,
+        machine.config.firmware,
+        uefi_variables_included,
+        tpm_left_out,
+    );
     Ok(json!({ "id": id, "machine": machine, "not_carried": notes }))
 }
 
@@ -1077,28 +1392,12 @@ fn serial_socket_response(id: MachineId, socket: &Path, listening: bool, macos: 
     response
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {
-        let id = "6ca08a5b-259c-46ff-b9a6-5d1b95406f33".parse().unwrap();
-        let fits_dir = format!("/{}", "a".repeat(95));
-        let long_dir = format!("/{}é", "a".repeat(94));
-        let fits = Path::new(&fits_dir).join("serial");
-        let long = Path::new(&long_dir).join("serial");
-        assert!(serial_socket_response(id, &fits, true, true).get("socket_relative").is_none());
-        assert!(serial_socket_response(id, &long, true, false).get("socket_relative").is_none());
-
-        let answer = serial_socket_response(id, &long, true, true);
-        assert_eq!(answer["socket"], json!(long));
-        assert_eq!(answer["listening"], true);
-        let relative = &answer["socket_relative"];
-        let directory = Path::new(relative["directory"].as_str().unwrap());
-        let name = Path::new(relative["path"].as_str().unwrap());
-        assert!(name.is_relative());
-        assert_eq!(directory.join(name), long);
+fn start_boot_label(disposable: bool, resumed: bool, installer: bool) -> &'static str {
+    match (disposable, resumed, installer) {
+        (true, ..) => "disposable",
+        (false, true, _) => "saved state",
+        (false, false, true) => "installer",
+        (false, false, false) => "disk",
     }
 }
 
@@ -1156,9 +1455,27 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             check_vm_creation()?;
             json!({"empty_vm_created_and_released": true})
         }
-        Command::Plan { iso } => json!(plan_install_with(&iso, &preferred.new_machine())?),
+        Command::Plan { iso } => {
+            let plan = plan_install_with(&iso, &preferred.new_machine())?;
+            boxcraft_engine::installer_plan_report(&iso, plan)
+        }
+        Command::Inspect { path } if boxcraft_engine::is_archive_path(&path) => {
+            json!(boxcraft_engine::inspect_archive(&path)?)
+        }
         Command::Inspect { path } if boxcraft_engine::ExistingKind::of(&path).is_some() => {
             json!(boxcraft_engine::inspect_existing(&path)?)
+        }
+        Command::ImportArchive { path, name, trust_source: true } => {
+            let mut manager = open()?;
+            let (id, summary) = manager.import_archive(&path, name)?;
+            let mut result = imported_with_vars(&manager, id, summary.uefi_variables_included, summary.tpm_excluded)?;
+            result["snapshots"] = json!(summary.snapshots);
+            result["uefi_variables_included"] = json!(summary.uefi_variables_included);
+            result["exclusions"] = json!(summary.exclusions);
+            result
+        }
+        Command::ImportArchive { trust_source: false, .. } => {
+            return Err("An explicit --trust-source is required".into());
         }
         Command::Inspect { path } => {
             let appliance = inspect(&path)?;
@@ -1222,10 +1539,41 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             return Err("An explicit --trust-source is required".into());
         }
 
+        Command::ImportLibvirt { path, name, architecture, trust_source: true } => {
+            let mut manager = open()?;
+            let id = manager.import_libvirt(&path, name, architecture)?;
+            json!({ "id": id, "machine": manager.get(id)? })
+        }
+        Command::ImportLibvirt { trust_source: false, .. } => {
+            return Err("An explicit --trust-source is required".into());
+        }
+
         Command::Catalog { osinfo: true, .. } => {
             json!(boxcraft_engine::osinfo::bundled()?)
         }
-        Command::Catalog { osinfo_dir: None, .. } => json!(boxcraft_engine::catalog::IMAGES),
+        Command::Catalog { osinfo_dir: None, .. } => {
+            use boxcraft_engine::{
+                catalog::{IMAGES, ROLLING_INSTALLERS},
+                guided::RECIPES,
+            };
+            let pinned = IMAGES.iter().map(|image| {
+                let recipe = RECIPES.iter().find(|recipe| {
+                    recipe.media().is_some_and(|media| media.id == image.id) && recipe.arch == image.arch
+                });
+                let mut data = json!(image);
+                data["guided_recipe"] = json!(recipe.is_some());
+                data["guided_here"] = json!(recipe.is_some_and(|recipe| recipe.host_refusal().is_none()));
+                data
+            });
+            let rolling = ROLLING_INSTALLERS.iter().map(|image| {
+                let mut data = json!(image);
+                data["rolling"] = json!(true);
+                data["guided_recipe"] = json!(false);
+                data["guided_here"] = json!(false);
+                data
+            });
+            json!(pinned.chain(rolling).collect::<Vec<_>>())
+        }
         Command::Catalog { osinfo_dir: Some(dir), .. } => json!(boxcraft_engine::osinfo::browse(&dir)?),
         Command::MacosImage { ipsw } => {
             let image = boxcraft_engine::macos_image(ipsw.as_deref())?;
@@ -1263,7 +1611,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                         return Err("Supply one password line through a pipe with --password-stdin".into());
                     }
                     let mut text = Zeroizing::new(String::new());
-                    std::io::stdin().lock().take(131).read_to_string(&mut text)?;
+                    // 129 characters of up to four bytes and a line ending: enough to tell a line that is too long.
+                    std::io::stdin().lock().take(129 * 4 + 2).read_to_string(&mut text)?;
                     let line = Zeroizing::new(text.lines().next().unwrap_or_default().to_owned());
                     if text.lines().count() != 1 || line.contains('\r') || line.chars().count() > 128 {
                         return Err("Supply exactly one password line of at most 128 characters".into());
@@ -1320,7 +1669,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!({"id": id, "installed": true, "version": image.version, "build": image.build, "ipsw": ipsw, "started": started, "unattended": account.is_some()})
         }
         Command::Download { id, directory } => {
-            json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut |_,_,_|true).map_err(|e|e.to_string())?})
+            json!({"iso":boxcraft_engine::catalog::download(&id,&directory,&mut percent_lines()).map_err(|e|e.to_string())?})
         }
         Command::Disk { id, recover, encrypt_stdin, engine } => {
             let mut manager = open()?;
@@ -1365,6 +1714,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
             json!({"id":id,"optical":manager.optical(id)?})
         }
+        Command::BootKernel { id, kernel, clear } => {
+            let manager = open()?;
+            if clear || kernel.is_some() {
+                manager.set_boot_kernel(id, kernel.as_deref())?;
+            }
+            json!({"id":id,"boot_kernel":manager.boot_kernel(id)?})
+        }
         Command::Floppy { id, image, writable, clear } => {
             let manager = open()?;
             let changed = match (&image, clear) {
@@ -1373,16 +1729,24 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             };
             json!({"id":id,"floppy":manager.floppy(id)?,"changed_in_running_guest":changed})
         }
-        Command::Start { id, installer, usb, gpu, passphrase_stdin } => {
+        Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable, pxe } => {
             let manager = open()?;
-            let devices = boxcraft_engine::Passthrough { usb, gpu };
-            let resumed = manager.is_suspended(id);
-            let session = if passphrase_stdin {
+            let devices = boxcraft_engine::Passthrough { usb, gpu, ..Default::default() };
+            let resumed = !disposable && manager.is_suspended(id);
+            let session = if pxe {
+                manager.start_pxe(id, &devices)?
+            } else if disposable {
+                manager.start_foreground_disposable(id, &devices)?
+            } else if passphrase_stdin {
                 manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
             } else {
                 manager.start_foreground(id, installer.as_deref(), &devices)?
             };
             let notice = session.notice();
+            let warnings = session.warnings().to_vec();
+            for warning in &warnings {
+                eprintln!("{warning}");
+            }
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
@@ -1392,6 +1756,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     );
                 }
                 session.wait()?;
+                if disposable {
+                    manager.finish_disposable(id);
+                }
             }
             if cfg!(target_os = "macos") {
                 eprintln!(
@@ -1400,15 +1767,17 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            let boot = match (resumed, &installer) {
-                (true, _) => "saved state",
-                (false, Some(_)) => "installer",
-                (false, None) => "disk",
-            };
+            let boot = if pxe { "network" } else { start_boot_label(disposable, resumed, installer.is_some()) };
             let mut result = json!({"id":id,"state":manager.machine_state(id)?,"boot":boot});
+            if disposable {
+                result["disposable"] = json!(true);
+            }
             if let Some(notice) = notice {
                 eprintln!("{notice}");
                 result["notice"] = json!(notice);
+            }
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
             }
             result
         }
@@ -1458,9 +1827,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 .guided_install(id, &request, &mut |report| {
                     match report {
                         Report::Notice(notice) => eprintln!("{notice}"),
-                        Report::DriversLeftOut => eprintln!(
-                            "The VirtIO driver disc is left out, as asked. Windows will have no network until its VirtIO network driver is added: see `boxcraft-cli guest-tools {id}`."
-                        ),
+                        Report::DriversLeftOut(without) => {
+                            eprintln!("{without}: see `boxcraft-cli guest-tools {id}`.")
+                        }
                         Report::PreparingDrivers => eprintln!("Pass --no-virtio-drivers to install without the disc."),
                         Report::DriverPhase(phase) => eprintln!("VirtIO driver disc: {phase}"),
                         Report::Phase(phase) => eprintln!("{phase}"),
@@ -1473,7 +1842,6 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     }
                     Refusal::Online { notice } => format!("{notice} Pass --online to agree."),
                     Refusal::WindowsOnly => "--edition, --product-key-stdin, --accept-license, --unverified-media and --no-virtio-drivers apply to Windows media only".into(),
-                    Refusal::DriversNotNeeded => "--no-virtio-drivers applies to an Arm64 machine only. This machine's network adapter needs no added driver.".into(),
                     Refusal::Other(reason) => reason,
                 })?;
             let _session = started.session;
@@ -1518,8 +1886,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::SerialSocket { id } => {
             let manager = open()?;
             let socket = manager.serial_socket(id)?;
-            // QEMU leaves the socket file behind when it stops.
-            serial_socket_response(id, &socket, manager.is_running(id) && socket.exists(), cfg!(target_os = "macos"))
+            // QEMU leaves the socket file behind when it stops, and live ISO sessions attach no serial socket.
+            serial_socket_response(id, &socket, manager.serial_socket_listening(id), cfg!(target_os = "macos"))
         }
         Command::SerialSend { id, mut text, enter, wait_ms } => {
             if enter {
@@ -1536,6 +1904,16 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             })?;
             json!({"started":started,"failed":failed})
         }
+        Command::HostSleep { action } => match action {
+            HostSleepAction::Prepare => {
+                let machines = open()?.prepare_for_host_sleep()?;
+                json!({"action":"prepare","machines":machines})
+            }
+            HostSleepAction::Resume => {
+                let machines = open()?.resume_after_host_sleep()?;
+                json!({"action":"resume","machines":machines})
+            }
+        },
         Command::SyncTime { id } => {
             open()?.sync_time(id)?;
             json!({"id":id,"time_sync":"set"})
@@ -1544,7 +1922,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Memory { id, mib } => json!({"id":id,"target_mib":mib,"actual_mib":open()?.set_memory(id, mib)?}),
         Command::Status { id } => {
             let manager = open()?;
-            json!({"id":id,"state":manager.machine_state(id)?,"install":manager.install_state(id),"disk":manager.get(id)?.disk,"disk_bytes_on_host":manager.disk_usage(id).ok().map(|usage| usage.1)})
+            let state = manager.machine_state(id)?;
+            let mut status = json!({"id":id,"state":state,"install":manager.install_state(id),"disk":manager.get(id)?.disk,"disk_bytes_on_host":manager.disk_usage(id).ok().map(|usage| usage.1)});
+            if manager.is_disposable(id) {
+                status["disposable"] = json!(true);
+            }
+            status
         }
         Command::RemoteDisplay { id, port, address, expose_to_network, password_stdin, off } => {
             let mut manager = open()?;
@@ -1611,15 +1994,103 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             open()?.scroll(id, x, y, notches)?;
             json!({"id":id,"scrolled":[x, y],"dy":notches})
         }
-        Command::Device { id, action } => {
-            let control = match action {
-                DeviceAction::Connect => Control::Link(true),
-                DeviceAction::Disconnect => Control::Link(false),
-                DeviceAction::Eject => Control::Eject,
-            };
-            open()?.control(id, control.clone())?;
-            json!({"id":id,"requested":format!("{control:?}")})
-        }
+        Command::Device { id, action } => match action {
+            DeviceAction::Connect => {
+                open()?.control(id, Control::Link(true))?;
+                json!({"id":id,"requested":"Link(true)"})
+            }
+            DeviceAction::Disconnect => {
+                open()?.control(id, Control::Link(false))?;
+                json!({"id":id,"requested":"Link(false)"})
+            }
+            DeviceAction::Eject => {
+                open()?.control(id, Control::Eject)?;
+                json!({"id":id,"requested":"Eject"})
+            }
+            DeviceAction::UsbList => {
+                let manager = open()?;
+                let saved = manager.get(id)?.config.usb_devices.clone();
+                let attached = manager.attached_usb(id)?;
+                let available: Vec<_> = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                json!({"id": id, "saved": saved, "attached": attached, "available": available})
+            }
+            DeviceAction::UsbAdd { spec, label, pin_port } => {
+                let mut manager = open()?;
+                let mut rule: boxcraft_engine::UsbDevice = spec.parse()?;
+                let trimmed = spec.trim();
+                let exact_id_query = trimmed.split(':').count() == 4;
+                let detected: Vec<_> = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                let found = detected.iter().find(|d| d.id == trimmed).or_else(|| {
+                    (!exact_id_query).then(|| {
+                        detected.iter().find(|d| {
+                            d.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
+                                && d.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product))
+                        })
+                    })?
+                });
+                if pin_port && rule.bus.is_none() {
+                    let dev = found.ok_or_else(|| {
+                        format!(
+                            "Could not find connected USB device {spec} to pin its bus and port. Supply vendor:product@bus-port explicitly."
+                        )
+                    })?;
+                    let (Some(bus), Some(port)) = (dev.bus, dev.port.clone()) else {
+                        return Err(
+                            format!("USB device {} does not expose a bus/port path on this host.", dev.id).into()
+                        );
+                    };
+                    rule.bus = Some(bus);
+                    rule.port = Some(port);
+                }
+                if let Some(custom_label) = label {
+                    rule.label = custom_label;
+                } else if let Some(dev) = found
+                    && !dev.label.is_empty()
+                {
+                    rule.label = dev
+                        .label
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(boxcraft_engine::UsbDevice::MAX_LABEL_CHARS)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned();
+                }
+                let mut saved = manager.get(id)?.config.usb_devices.clone();
+                saved.push(rule.normalized());
+                manager.set_usb_devices(id, saved)?;
+                json!({"id": id, "saved": manager.get(id)?.config.usb_devices})
+            }
+            DeviceAction::UsbRemove { spec } => {
+                let mut manager = open()?;
+                let target: boxcraft_engine::UsbDevice = spec.parse()?;
+                let mut saved = manager.get(id)?.config.usb_devices.clone();
+                let before = saved.len();
+                saved.retain(|item| {
+                    !(item.vendor.eq_ignore_ascii_case(&target.vendor)
+                        && item.product.eq_ignore_ascii_case(&target.product)
+                        && (target.bus.is_none() || (item.bus == target.bus && item.port == target.port)))
+                });
+                if saved.len() == before {
+                    return Err(format!("Saved USB device {} was not found on this machine.", target.spec()).into());
+                }
+                manager.set_usb_devices(id, saved)?;
+                json!({"id": id, "saved": manager.get(id)?.config.usb_devices})
+            }
+            DeviceAction::UsbClear => {
+                let mut manager = open()?;
+                manager.set_usb_devices(id, Vec::new())?;
+                json!({"id": id, "saved": []})
+            }
+            DeviceAction::UsbAttach { device } => {
+                let attached = open()?.attach_usb(id, &device)?;
+                json!({"id": id, "attached": attached})
+            }
+            DeviceAction::UsbDetach { device } => {
+                let detached = open()?.detach_usb(id, &device)?;
+                json!({"id": id, "detached": detached})
+            }
+        },
         Command::NetworkDelay { id, ms } => {
             open()?.network_delay(id, ms)?;
             json!({"id":id,"network_delay_ms":ms})
@@ -1658,9 +2129,19 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             let export = open()?.export_appliance(id, &destination, mode, options)?;
             json!({"appliance": export.path, "format": export.format, "carried": export.carried, "not_carried": export.not_carried})
         }
-        Command::Clone { id, name } => {
+        Command::ExportArchive { id, destination, include_uefi_vars, without_tpm } => {
+            let options = boxcraft_engine::ArchiveExportOptions { without_tpm, include_uefi_vars };
+            let export = open()?.export_archive(id, &destination, options)?;
+            json!({"archive": export.path, "format": export.format, "carried": export.carried, "not_carried": export.not_carried})
+        }
+        Command::Clone { id, name, with_snapshots } => {
             let mut manager = open()?;
-            let copy = manager.clone_machine(id, name)?;
+            let mode = if with_snapshots {
+                boxcraft_engine::CloneMode::FullHistory
+            } else {
+                boxcraft_engine::CloneMode::CurrentState
+            };
+            let copy = manager.clone_machine_with_mode(id, name, mode)?;
             json!(manager.get(copy)?)
         }
         Command::Capture { id, file } => {
@@ -1699,8 +2180,16 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::SendFile { id, file, guest_path } => {
             json!({"bytes": open()?.send_file(id, &file, &guest_path)?, "guest_path": guest_path})
         }
+        Command::SendDir { id, directory, guest_path } => {
+            let sent = open()?.send_dir(id, &directory, &guest_path)?;
+            json!({"files": sent.files, "directories": sent.directories, "bytes": sent.bytes, "guest_path": guest_path})
+        }
         Command::FetchFile { id, guest_path, file } => {
             json!({"bytes": open()?.fetch_file(id, &guest_path, &file)?, "file": file})
+        }
+        Command::FetchDir { id, guest_path, directory } => {
+            let fetched = open()?.fetch_dir(id, &guest_path, &directory)?;
+            json!({"files": fetched.files, "directories": fetched.directories, "bytes": fetched.bytes, "directory": directory})
         }
         Command::GuestInfo { id } => json!(open()?.guest_info(id)?),
         Command::GuestExec { id, as_agent_user, command } => {
@@ -1714,8 +2203,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Snapshot { id, action, name, to, description, confirm } => {
             let mut manager = open()?;
-            if description.is_some() && !matches!(action, Snapshot::Describe) {
-                return Err("Only describe takes --description".into());
+            if description.is_some() && !matches!(action, Snapshot::Create | Snapshot::Describe) {
+                return Err("Only create and describe take --description".into());
             }
             if matches!(action, Snapshot::Describe) {
                 if to.is_some() {
@@ -1735,17 +2224,93 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     Snapshot::Delete if confirm => SnapshotAction::Delete,
                     _ => return Err("This operation discards data. Add --confirm to continue.".into()),
                 };
-                manager.snapshot(id, name.as_deref().ok_or("Enter a snapshot name")?, op)?;
+                let name = name.as_deref().ok_or("Enter a snapshot name")?;
+                if let Some(text) = description.as_deref() {
+                    manager.snapshot_with_description(id, name, text)?;
+                } else {
+                    manager.snapshot(id, name, op)?;
+                }
             } else if name.is_some() {
                 return Err("List does not take a snapshot name".into());
             }
             boxcraft_engine::snapshot_listing(&manager.snapshot_tree(id)?)
         }
+        Command::Network { action } => {
+            let mut manager = open()?;
+            match action {
+                NetworkAction::List => {
+                    let networks: Vec<_> = manager
+                        .networks()
+                        .iter()
+                        .map(|net| {
+                            let machines: Vec<_> = manager
+                                .network_machines(&net.name)
+                                .into_iter()
+                                .map(|m| json!({"id": m.id, "name": m.config.name}))
+                                .collect();
+                            json!({"network": net, "machines": machines})
+                        })
+                        .collect();
+                    json!({"networks": networks})
+                }
+                NetworkAction::Create { name, mode, ipv4, dhcp_start, ipv6, dns_domain, stopped } => {
+                    let net = manager.create_network(boxcraft_engine::VirtualNetwork {
+                        name,
+                        mode,
+                        ipv4_subnet: ipv4,
+                        dhcp_start,
+                        ipv6_subnet: ipv6,
+                        dns_domain,
+                        active: !stopped,
+                    })?;
+                    json!(net)
+                }
+                NetworkAction::Edit {
+                    name,
+                    rename,
+                    mode,
+                    ipv4,
+                    clear_ipv4,
+                    dhcp_start,
+                    clear_dhcp_start,
+                    ipv6,
+                    clear_ipv6,
+                    dns_domain,
+                    clear_dns_domain,
+                } => {
+                    let current = manager
+                        .network(&name)
+                        .cloned()
+                        .ok_or_else(|| format!("Virtual network {name} was not found"))?;
+                    let updated = boxcraft_engine::VirtualNetwork {
+                        name: rename.unwrap_or(current.name),
+                        mode: mode.unwrap_or(current.mode),
+                        ipv4_subnet: if clear_ipv4 { None } else { ipv4.or(current.ipv4_subnet) },
+                        dhcp_start: if clear_dhcp_start { None } else { dhcp_start.or(current.dhcp_start) },
+                        ipv6_subnet: if clear_ipv6 { None } else { ipv6.or(current.ipv6_subnet) },
+                        dns_domain: if clear_dns_domain { None } else { dns_domain.or(current.dns_domain) },
+                        active: current.active,
+                    };
+                    json!(manager.update_network(&name, updated)?)
+                }
+                NetworkAction::Start { name } => json!(manager.set_network_active(&name, true)?),
+                NetworkAction::Stop { name } => json!(manager.set_network_active(&name, false)?),
+                NetworkAction::Delete { name, confirm } => {
+                    if !confirm {
+                        return Err("Deleting a virtual network cannot be undone. Add --confirm to continue.".into());
+                    }
+                    manager.delete_network(&name)?;
+                    json!({"deleted": name})
+                }
+            }
+        }
         Command::Bridges => json!(boxcraft_engine::bridging()),
+        Command::CpuModels => json!(boxcraft_engine::cpu_models()),
         Command::Devices => json!(boxcraft_engine::devices()),
+        Command::PciDevices => json!(boxcraft_engine::pci_devices()?),
         Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
         Command::GpuReadiness { steps: true } => {
-            print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
+            emit(&passthrough_steps(&boxcraft_engine::gpu_readiness()))?;
             return Ok(None);
         }
         Command::Readiness3d => json!(boxcraft_engine::readiness_3d(true)),
@@ -1755,8 +2320,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Live { id, iso, usb, gpu, emulate_with } => {
             let manager = open()?;
-            let session =
-                manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
+            let session = manager.live(
+                id,
+                &iso,
+                &boxcraft_engine::Passthrough { usb, gpu, ..Default::default() },
+                emulate_with.as_deref(),
+            )?;
             if (session.emulated() || session.hypervisor_qemu()) && cfg!(target_os = "macos") {
                 let how = if session.emulated() { "under software emulation" } else { "in QEMU on Apple's hypervisor" };
                 eprintln!(
@@ -1791,11 +2360,33 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             });
             json!(machines.collect::<Vec<_>>())
         }
-        Command::GuestTools { id } => {
-            let manager = open()?;
+        Command::GuestTools { id, checkpoint, checkpoint_name, note } => {
+            if note.is_some() && !checkpoint && checkpoint_name.is_none() {
+                return Err("Pass --checkpoint or --checkpoint-name with --note.".into());
+            }
+            let mut manager = open()?;
+            let created = if checkpoint || checkpoint_name.is_some() {
+                Some(manager.create_driver_checkpoint(id, checkpoint_name.as_deref(), note.as_deref())?)
+            } else {
+                None
+            };
+            let rollback =
+                manager.driver_rollback_guidance_with_checkpoint(id, created.as_ref().map(|c| c.name.as_str()))?;
             let config = &manager.get(id)?.config;
             let guest = &config.guest;
-            json!({"id":id,"guest":guest,"packages":boxcraft_engine::GUEST_PACKAGES,"install":boxcraft_engine::guest_tools(guest),"network_driver":boxcraft_engine::network_driver(id, config),"scope":boxcraft_engine::GUEST_TOOLS_SCOPE})
+            let mut reply = json!({
+                "id": id,
+                "guest": guest,
+                "packages": boxcraft_engine::GUEST_PACKAGES,
+                "install": boxcraft_engine::guest_tools(guest),
+                "network_driver": boxcraft_engine::network_driver(id, config),
+                "rollback": rollback,
+                "scope": boxcraft_engine::GUEST_TOOLS_SCOPE,
+            });
+            if let Some(created) = created {
+                reply["checkpoint"] = json!(created);
+            }
+            reply
         }
         Command::Create { name, iso, macos, options } => {
             let mut manager = open()?;
@@ -1819,15 +2410,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Edit { id, name, replace_variables, options } => {
             let mut manager = open()?;
             let current = manager.get(id)?.clone();
-            // A disk's variables file belongs to its firmware build, so that change is its own step.
-            let secure_boot = options.secure_boot.filter(|_| current.disk.is_some());
-            let mut config = options.apply(current.config.clone(), name);
-            if secure_boot.is_some() {
-                config.secure_boot = current.config.secure_boot;
-            }
-            manager.update(id, config)?;
-            if let Some(mode) = secure_boot {
-                manager.set_secure_boot(id, mode, replace_variables)?;
+            let changing_secure_boot = options.secure_boot.is_some();
+            let config = options.apply(current.config.clone(), name);
+            if changing_secure_boot && current.disk.is_some() {
+                manager.update_with_secure_boot(id, config, replace_variables)?;
+            } else {
+                manager.update(id, config)?;
             }
             json!(manager.get(id)?)
         }
@@ -2108,6 +2696,7 @@ fn node_power(
 }
 
 fn main() -> std::process::ExitCode {
+    boxcraft_engine::init_sandbox_trampoline();
     // The command match in `run` is one large stack frame in a debug build. It overflows the
     // 1 MiB main-thread stack on Windows, so every command crashed there. Run on a roomier thread.
     match std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(execute) {
@@ -2134,6 +2723,19 @@ fn execute() -> std::process::ExitCode {
     }
 }
 
+/// Progress of a long transfer on stderr, a line for every 5%. Stdout keeps only the result.
+fn percent_lines() -> impl FnMut(&'static str, u64, u64) -> bool {
+    let mut last = None;
+    move |phase, done, total| {
+        let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+        if last != Some((phase, percent)) && percent.is_multiple_of(5) {
+            eprintln!("{phase}: {percent}%");
+            last = Some((phase, percent));
+        }
+        true
+    }
+}
+
 /// Download Apple's latest restore image for this Mac into `directory`, saying its size first. With a machine to
 /// install it on, the engine first checks that the whole install fits, and downloads nothing when it does not.
 fn macos_download(
@@ -2157,17 +2759,43 @@ fn macos_download(
         size.unwrap_or_default() as f64 / 1e9,
         directory.display()
     );
-    let mut last = u64::MAX;
-    let mut progress = |phase: &'static str, done: u64, total: u64| {
-        let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
-        if percent != last && percent.is_multiple_of(5) {
-            eprintln!("{phase}: {percent}%");
-            last = percent;
-        }
-        true
-    };
+    let mut progress = percent_lines();
     Ok(match install {
         Some((manager, id)) => manager.download_macos_install(id, &image, directory, &mut progress)?,
         None => boxcraft_engine::download_macos(&image, directory, &mut progress)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_boot_label_names_every_mode() {
+        assert_eq!(start_boot_label(true, false, false), "disposable");
+        assert_eq!(start_boot_label(true, true, true), "disposable");
+        assert_eq!(start_boot_label(false, true, false), "saved state");
+        assert_eq!(start_boot_label(false, false, true), "installer");
+        assert_eq!(start_boot_label(false, false, false), "disk");
+    }
+
+    #[test]
+    fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {
+        let id = "6ca08a5b-259c-46ff-b9a6-5d1b95406f33".parse().unwrap();
+        let fits_dir = format!("/{}", "a".repeat(95));
+        let long_dir = format!("/{}é", "a".repeat(94));
+        let fits = Path::new(&fits_dir).join("serial");
+        let long = Path::new(&long_dir).join("serial");
+        assert!(serial_socket_response(id, &fits, true, true).get("socket_relative").is_none());
+        assert!(serial_socket_response(id, &long, true, false).get("socket_relative").is_none());
+
+        let answer = serial_socket_response(id, &long, true, true);
+        assert_eq!(answer["socket"], json!(long));
+        assert_eq!(answer["listening"], true);
+        let relative = &answer["socket_relative"];
+        let directory = Path::new(relative["directory"].as_str().unwrap());
+        let name = Path::new(relative["path"].as_str().unwrap());
+        assert!(name.is_relative());
+        assert_eq!(directory.join(name), long);
+    }
 }

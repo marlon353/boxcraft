@@ -215,7 +215,7 @@ pub fn copy_disk(_: &Path, _: &Library, _: &Library, _: MachineId, _: &DiskLease
     unsupported()
 }
 
-pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction) -> Result<(), Error> {
+pub(super) fn snapshot(_: &DiskLease, name: &str, _: SnapshotAction, _: Option<&str>) -> Result<(), Error> {
     super::validate_name(name)?;
     unsupported()
 }
@@ -255,7 +255,7 @@ mod tests {
             created: None,
         };
         let before = Library::default();
-        let after = Library { machines: vec![machine.clone()] };
+        let after = Library { machines: vec![machine.clone()], ..Default::default() };
         allocate(&path, &before, &after, id).unwrap();
         assert_eq!(crate::load(&path).unwrap(), after);
         let locked = lease(&path, &machine).unwrap();
@@ -303,7 +303,7 @@ mod tests {
             data_disks: vec![],
             created: None,
         };
-        let after = Library { machines: vec![machine.clone()] };
+        let after = Library { machines: vec![machine.clone()], ..Default::default() };
         allocate(&path, &Library::default(), &after, id).unwrap();
         let leased = lease(&path, &machine).unwrap();
         let private = |name: &str| {

@@ -136,7 +136,8 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
     Project's VirtIO driver disc and checks it. `--no-virtio-drivers` declines, and Windows then
     has no network. It also installs Windows 11 from Microsoft's English (United States) x64 image, which
     BoxCraft cannot verify: the review shows the file's SHA-256 for you to compare with Microsoft's
-    value and asks you to confirm it. On a UEFI machine with Secure Boot firmware and a TPM,
+    value and asks you to confirm it. That install adds the VirtIO drivers and the QEMU guest agent the
+    same way; its network needs neither. On a UEFI machine with Secure Boot firmware and a TPM,
     Windows Setup runs its own checks. On a BIOS machine the install skips Setup's TPM and
     Secure Boot checks. Without a product key Windows is not activated. The MCP tool `install_machine` runs the same
     guided setup. See [guided setup](docs/GUIDED-SETUP.md).
@@ -162,17 +163,21 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
   full clones, can grow a disk, add data disks and encrypt the system disk with LUKS, and can take
   an opt-in automatic snapshot before each start. A UEFI snapshot keeps the firmware's variables
   from the same moment. A QEMU disk guest can be suspended to disk, which was run on a Mac and not
-  yet with KVM. On Windows a machine has one VHDX, and snapshots and clones are full
+  yet with KVM. On Linux and on a Mac it can also be started for a
+  [disposable run](docs/STORAGE.md#run-a-guest-without-keeping-its-changes), which drops what the
+  guest wrote to its disks, UEFI variables and TPM when it stops. On Windows a machine has one VHDX, and snapshots and clones are full
   copies of a powered-off disk. On Apple silicon a QEMU disk works as on Linux, except for
   snapshots with memory and encryption, and an Apple disk is a private sparse disk without
   snapshots or clones. Removing a machine can keep its disk folder, which can be restored as a
   machine later. See
   [storage and networking](docs/STORAGE.md).
-- **Networking.** A machine starts disconnected. On Linux a disk guest can use NAT with TCP and
+- **Networking.** New machines default to NAT. Choose **Disconnected** in the machine settings
+  or pass `--network disconnected` when creating one to keep its disk boots offline.
+  On Linux a disk guest can use NAT with TCP and
   UDP port forwards on the host's loopback address, Host-only, or an Internal segment shared with
   the library's other Internal guests. On Windows NAT uses Hyper-V's Default Switch, without port
-  forwarding. On Apple silicon NAT is optional, and a QEMU disk guest also gets loopback port
-  forwards as on Linux. Bridged puts a guest on the LAN through a bridge or tap device the host
+  forwarding. On Apple silicon a QEMU disk guest also gets loopback port
+  forwards and Host-only isolation as on Linux. Bridged puts a guest on the LAN through a bridge or tap device the host
   already has on Linux, or an External Hyper-V switch on Windows; BoxCraft never creates one. A
   Mac refuses it, as Apple reserves bridging for apps it grants an entitlement. On
   Linux a running disk guest's traffic can be recorded to a pcap file for Wireshark or tcpdump.
@@ -187,7 +192,7 @@ engines. See [Status](#status) for host-specific capabilities and the remaining 
   console can type the host clipboard's text into any guest as key presses. On Apple silicon a
   disk guest can mount the same folders, over virtiofs on an Apple disk and over 9p on a QEMU
   disk. On an Apple disk it can also follow the console's size and share the Mac's clipboard in
-  both directions at once. A QEMU disk guest there exchanges clipboard text and writes its serial port as on Linux, and an
+  both directions at once. A QEMU disk guest there exchanges clipboard text, plays sound through CoreAudio and writes its serial port as on Linux, and an
   Arm64 one can have a TPM 2.0 device.
 - **Bring machines in, take disks out.** Every desktop host can preview OVF and descriptor-first
   OVA metadata. On Linux x86-64, BoxCraft can also import a trusted appliance with one raw or
@@ -355,7 +360,7 @@ and provider-specific parity are still in progress.
 | Host | Available today | Main limits and validation still needed |
 | --- | --- | --- |
 | **Linux x86-64** | QEMU/KVM, embedded console, persistent QCOW2 disks, manual and guided installation, BIOS/UEFI, offline and BIOS live-memory snapshots, clones, suspend, data disks, disk encryption, networking, guest integration, import/export and headless automation. | UEFI live-memory snapshots and linked clones are not implemented. Suspend still needs native KVM testing; bridged networking, real GPUs, USB/VFIO and Secure Boot with enrolled keys need broader hardware qualification. |
-| **macOS, Apple silicon** | Apple Virtualization and QEMU/HVF for Arm64; QEMU software emulation for x86/x86-64. Embedded console, persistent QEMU disks, offline snapshots with EFI variables, suspend, clones, resize, imports/exports, data disks, NAT, port forwarding, shared folders, clipboard and background reconnect. Guided Arm64 Linux and Windows 11 installs; macOS guests with Metal acceleration and unattended provisioning on macOS 27. | Apple raw disks have fewer disk operations and cannot reconnect to a detached console. Live-memory snapshots, disk encryption, bridged networking, broader device support and guided x86 installation remain restricted or unavailable. Secure Boot for Windows on Arm requires compatible firmware; enforcing-mode testing remains. |
+| **macOS, Apple silicon** | Apple Virtualization and QEMU/HVF for Arm64; QEMU software emulation for x86/x86-64. Embedded console, persistent QEMU disks, offline snapshots with EFI variables, suspend, clones, resize, imports/exports, data disks, NAT, Host-only, port forwarding, sound, shared folders, clipboard and background reconnect. Guided Arm64 Linux and Windows 11 installs; macOS guests with Metal acceleration and unattended provisioning on macOS 27. | Apple raw disks have fewer disk operations and cannot reconnect to a detached console. Live-memory snapshots, disk encryption, Internal and bridged networking, broader device support and guided x86 installation remain restricted or unavailable. Secure Boot for Windows on Arm requires compatible firmware; enforcing-mode testing remains. |
 | **Windows x64** | Hyper-V desktop console with persistent VHDX disks, BIOS/UEFI, NAT, offline snapshots and full clones; QEMU/WHPX for live media. QEMU QCOW2 disk machines via CLI support persistent boots, offline snapshots, clones, resize, imports/exports and NAT or Host-only networking. | QEMU disk management in the desktop, guided setup on Windows hosts, port forwarding and broader device parity remain. Hyper-V background reconnect, UEFI Secure Boot/TPM and GPU partitioning are implemented but need real-host tests; Hyper-V TPM state does not survive power-off. |
 | **Linux Arm64** | KVM probing and library operations. | Guest boot and managed virtualization. |
 | **Windows Arm64** | Build support with unsupported QEMU paths excluded. | Native guest runtime and management qualification. |

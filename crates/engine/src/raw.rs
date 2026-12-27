@@ -45,15 +45,24 @@ pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
         Invalid::Notes => "config.notes",
         Invalid::Cpus => "config.cpus",
         Invalid::Topology => "config.processor.sockets",
+        Invalid::CpuModel(_) => "config.processor.model",
+        Invalid::MachineType(_) => "config.machine_type",
+        Invalid::CpuAffinity => "config.cpu_affinity",
         Invalid::Memory => "config.memory_mib",
         Invalid::Disk => "config.disk_gib",
+        Invalid::DiskSerial => "config.disk_serial",
         Invalid::AutoSnapshots => "config.auto_snapshots",
         Invalid::NetworkDelay => "config.network_delay_ms",
         Invalid::Bridge => "config.bridge",
+        Invalid::VirtualNetwork(_) => "config.virtual_network",
         Invalid::SecureBoot => "config.secure_boot",
+        Invalid::WatchdogArchitecture | Invalid::WatchdogReset => "config.watchdog",
+        Invalid::Microphone => "config.microphone",
+        Invalid::IdlePauseMinutes => "config.idle_pause_minutes",
         Invalid::Monitors(_) => "config.monitors",
         Invalid::Display(_) => "config.display",
         Invalid::RenderNode => "config.render_node",
+        Invalid::Vram(_) => "config.vram_mib",
         Invalid::Firmware(_) => "config.firmware",
         Invalid::RemotePort => "config.remote_display",
         Invalid::DiskProfile => "config.disk_gib",
@@ -61,19 +70,20 @@ pub fn rule_setting(invalid: &Invalid) -> Option<&'static str> {
             "forwards"
         }
         Invalid::Share(_) => "shares",
+        Invalid::UsbDevice(_) => "config.usb_devices",
         Invalid::DataDisk(_) => "data_disks",
         Invalid::DiskIdentity | Invalid::Identity | Invalid::Full => return None,
     })
 }
 
 /// The member that holds the given line and column of the text, such as `config.processor.sockets`.
-/// Lines and columns count from 1, as the JSON reader reports them.
+/// Lines and columns count from 1 and columns count bytes, as the JSON reader reports them.
 fn member_at(json: &str, line: usize, column: usize) -> Option<String> {
     // One entry per open object or list: the name of the member being read in it.
     let mut open: Vec<Option<String>> = Vec::new();
     let (mut text, mut quoted, mut escaped) = (String::new(), false, false);
     'lines: for (row, content) in json.lines().enumerate().take(line) {
-        for (at, c) in content.chars().enumerate() {
+        for (at, c) in content.char_indices() {
             if row + 1 == line && at >= column {
                 break 'lines;
             }
@@ -109,7 +119,8 @@ fn kind(reader: &str) -> &str {
     let first = reader.trim_start_matches("a ").split([' ', '`']).next().unwrap_or_default();
     match first {
         "u8" | "u16" | "u32" | "u64" => "a whole number",
-        "integer" | "floating" => "a number",
+        "integer" => "a number",
+        "floating" => "a number with a decimal point or an exponent",
         "string" => "text in quotes",
         "boolean" => "true or false",
         "null" | "unit" => "nothing",
@@ -251,8 +262,44 @@ impl Manager {
                 engine.label()
             ));
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.has_linked_disk(id)? {
+            let machine = self.get(id).map_err(|e| e.to_string())?;
+            let linked = boxcraft_io::storage::linked_start(&self.path, machine).map_err(|e| e.to_string())?;
+            if boxcraft_io::load(&self.path).map_err(|e| e.to_string())? != self.library {
+                return Err(boxcraft_io::Error::Conflict.to_string());
+            }
+            let virtual_network = (machine.config.network == crate::Network::Named)
+                .then(|| self.network(&machine.config.virtual_network))
+                .flatten();
+            return boxcraft_host::managed::preview_linked(
+                &boxcraft_host::managed::Boot {
+                    id,
+                    config: &machine.config,
+                    dir: &linked.dir,
+                    image: &linked.image,
+                    key: None,
+                    data: &[],
+                    forwards: &machine.forwards,
+                    shares: &machine.shares,
+                    efi: None,
+                    devices: &Default::default(),
+                    optical: None,
+                    installer: false,
+                    disc_prompt: false,
+                    floppy: None,
+                    kernel: None,
+                    setup: None,
+                    virtual_network,
+                },
+                linked.base.path(),
+            );
+        }
         let lease = self.lease(id)?;
         let machine = self.get(id).map_err(|e| e.to_string())?;
+        let virtual_network = (machine.config.network == crate::Network::Named)
+            .then(|| self.network(&machine.config.virtual_network))
+            .flatten();
         boxcraft_host::managed::preview(&boxcraft_host::managed::Boot {
             id,
             config: &machine.config,
@@ -269,7 +316,9 @@ impl Manager {
             installer: false,
             disc_prompt: false,
             floppy: None,
+            kernel: self.checked_boot_kernel(id)?.as_deref(),
             setup: None,
+            virtual_network,
         })
     }
 
@@ -364,6 +413,13 @@ mod tests {
             ),
             ("\"cpus\": 1", "\"cpus\": {}", Some("config.cpus"), vec!["a group in braces"]),
             (
+                "\"cpus\": 1",
+                "\"cpus\": 1.0",
+                Some("config.cpus"),
+                vec!["a whole number, not a number with a decimal point"],
+            ),
+            ("\"cpus\": 1", "\"cpus\": 1e0", Some("config.cpus"), vec!["a decimal point or an exponent"]),
+            (
                 "\"nat\"",
                 "\"wifi\"",
                 Some("config.network"),
@@ -448,5 +504,28 @@ mod tests {
         manager.allocate_disk_on(apple, EngineChoice::Native).unwrap();
         let error = manager.qemu_preview(apple).unwrap_err();
         assert!(error.contains("Apple Virtualization") && !error.contains("Linux"), "{error}");
+    }
+
+    #[test]
+    fn a_refusal_names_its_setting_after_text_that_is_not_ascii_on_the_same_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "é".repeat(60), ..Default::default() }).unwrap();
+        // The whole definition on one line, as a tool that does not indent writes it.
+        let raw: String = manager.raw_config(id).unwrap().lines().map(str::trim).collect();
+        let edited = raw.replacen("\"cpus\": 1", "\"cpus\": \"four\"", 1);
+        let refusal = manager.check_raw_config(id, &edited).unwrap_err();
+        assert_eq!(refusal.setting.as_deref(), Some("config.cpus"), "{}", refusal.message);
+    }
+
+    #[test]
+    fn raw_config_maps_invalid_idle_pause_minutes_to_its_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
+        let id = manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(&manager.raw_config(id).unwrap()).unwrap();
+        raw["config"]["idle_pause_minutes"] = 0.into();
+        let refusal = manager.check_raw_config(id, &raw.to_string()).unwrap_err();
+        assert_eq!(refusal.setting.as_deref(), Some("config.idle_pause_minutes"));
     }
 }

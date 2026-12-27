@@ -207,7 +207,7 @@ pub fn power(v2: &dyn Cim, vm: &Vm, control: Control) -> Result<Done, String> {
 
 /// The parts of a console that outlive a single request.
 pub(crate) struct Link {
-    pub frame: Arc<Mutex<Option<Frame>>>,
+    pub frame: Arc<Mutex<crate::console::FrameSlot>>,
     pub notices: Sender<Notice>,
 }
 
@@ -317,7 +317,7 @@ pub(crate) fn serve(v2: &dyn Cim, vm: &Vm, controls: &Receiver<Control>, link: &
             && let Ok(Some(frame)) = thumbnail(v2, &settings, &manager, (seen.width, seen.height))
             && let Ok(mut slot) = link.frame.lock()
         {
-            *slot = Some(frame);
+            slot.publish_full(frame);
         }
         tick += 1;
         wait();

@@ -69,7 +69,7 @@ pub fn attach(disk: &Path, ended: Arc<AtomicBool>) -> Result<Console, String> {
         on_thread(move || super::owned(&connect(V2)?, &path))?.filter(|vm| vm.state.holds_disk()).ok_or(NOT_RUNNING)?;
     let (tx, rx) = mpsc::sync_channel::<Control>(256);
     let (notices, events) = mpsc::channel();
-    let frame = Arc::new(Mutex::new(None));
+    let frame = Arc::new(Mutex::new(crate::console::FrameSlot::default()));
     let link = Link { frame: Arc::clone(&frame), notices };
     let disk = disk.to_owned();
     std::thread::spawn(move || {

@@ -61,7 +61,7 @@ swtpm, virtiofsd and xorriso are separate projects and are not bundled. The Virt
 
 ## The VirtIO drivers for Windows
 
-Every package carries the Windows 10 and 11 drivers for x64 and Arm64 from the Fedora Project's [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) disc 0.1.302, which [the catalog pins](CATALOG.md#the-virtio-driver-disc-for-windows), so guided Windows setup on an Arm64 machine has its network driver without a download. They are in `lib/boxcraft/virtio-win` on Linux, `Contents/Resources/virtio-win` on macOS and a `virtio-win` folder beside `boxcraft.exe` on Windows.
+Every package carries the Windows 10 and 11 drivers for x64 and Arm64 from the Fedora Project's [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) disc 0.1.302, which [the catalog pins](CATALOG.md#the-virtio-driver-disc-for-windows), so guided Windows setup has its drivers and guest agent without a download, on an x86-64 machine as on an Arm64 one. They are in `lib/boxcraft/virtio-win` on Linux, `Contents/Resources/virtio-win` on macOS and a `virtio-win` folder beside `boxcraft.exe` on Windows.
 
 | What | From the disc | Size |
 | --- | --- | --- |

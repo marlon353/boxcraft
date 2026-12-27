@@ -1,5 +1,5 @@
 //! Disk encryption page. Passphrases live in this form until a request takes them, and nowhere else.
-use super::{Divider, Passthrough, PathBuf, Ui, Variant, action, caption, heading, section};
+use super::{Divider, Passthrough, PathBuf, Ui, Variant, action, caption, heading, section, space};
 use crate::drives::{Request, Response};
 use crate::install::entry;
 use boxcraft_engine::Machine;
@@ -65,7 +65,7 @@ impl Form {
     pub fn show(&mut self, ui: &mut Ui, machine: &Machine, message: &mut String) -> Response {
         heading(ui, &format!("Disk encryption   ·   {}", machine.config.name));
         caption(ui, LIMITS);
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         let mut result = Response::None;
         if action(ui, "Back", "arrow_left_fixed", Variant::GHOST) {
             result = Response::Back;
@@ -73,7 +73,7 @@ impl Form {
         Divider::horizontal().show(ui);
         let mut choice = None;
         // The page's first field takes the keyboard once, and Enter in a field runs the action under it.
-        let focus = !std::mem::replace(&mut self.focused, true);
+        let focus = !ui.is_sizing_pass() && !std::mem::replace(&mut self.focused, true);
         let new_fields = |ui: &mut Ui, form: &mut Self, focus| {
             let new = entry(ui, "New passphrase", &mut form.new, "One line, up to 512 bytes", true, focus);
             entry(ui, "Confirm", &mut form.repeat, "Repeat the new passphrase", true, false) || new
@@ -99,7 +99,7 @@ impl Form {
                 choice = Some(Choice::Decrypt);
             }
             caption(ui, "Removing encryption writes the disk contents to this computer unencrypted.");
-            ui.add_space(12.);
+            ui.add_space(space(ui).pad.regular);
             section(ui, "Change passphrase");
             let enter = new_fields(ui, self, false);
             if action(ui, "Change passphrase", "refresh", Variant::SECONDARY) || enter {

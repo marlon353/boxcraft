@@ -89,7 +89,7 @@ impl Preview {
             caption(ui, "Large disks can take a few minutes. The source files will not be changed.");
             return false;
         }
-        ui.add_space(14.);
+        ui.add_space(space(ui).inset.page_gap);
         section(ui, "Declared resources");
         Text::new(format!(
             "Systems  {}    ·    Disks  {}    ·    Networks  {}",
@@ -122,7 +122,7 @@ impl Preview {
                 Text::new(value).show(ui);
             });
         }
-        ui.add_space(12.);
+        ui.add_space(space(ui).pad.regular);
         section(ui, "Virtual systems");
         for name in self.appliance.systems.iter().take(128) {
             Text::new(name.chars().take(160).collect::<String>()).show(ui);
@@ -130,7 +130,7 @@ impl Preview {
         if self.appliance.systems.len() > 128 {
             caption(ui, "Showing the first 128 systems. Use the CLI to list all systems.");
         }
-        ui.add_space(16.);
+        ui.add_space(gaps(ui).section);
         let single_disk = self.appliance.systems.len() == 1 && self.appliance.disks == 1;
         // An import makes a QEMU disk. The Windows desktop does not manage those yet.
         let imports = PERSISTENT_HOST || APPLE_MANAGED_HOST;
@@ -144,7 +144,7 @@ impl Preview {
         } else {
             caption(ui, "Import requires one virtual machine and one disk.");
         }
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         !self.importing() && action(ui, "Close preview", "x_circle", Variant::SECONDARY)
     }
 
@@ -196,12 +196,12 @@ impl Preview {
         });
         if let (Some(architecture), Some(firmware)) = (self.form.architecture, self.form.firmware) {
             let left_out = self.appliance.machine.as_ref().is_some_and(|machine| machine.tpm_left_out);
-            ui.add_space(6.);
+            ui.add_space(gaps(ui).inline);
             section(ui, "Not carried over");
             for line in import_notes(architecture, firmware, left_out) {
                 Text::new(line).show(ui);
             }
-            ui.add_space(6.);
+            ui.add_space(gaps(ui).inline);
         }
         Checkbox::new(Bind::bound(&mut self.form.trusted)).label("I trust this appliance’s source").show(ui);
         if !idle {

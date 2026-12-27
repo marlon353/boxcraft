@@ -1,18 +1,15 @@
 //! Browse installer references from the bundled or a user-selected osinfo-db.
 use boxcraft_model::Architecture;
-use craft_xml::{Doctype, Limits, Options};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Read;
 use std::path::Path;
 
 mod bundled;
 pub use bundled::bundled;
 
-const MAX_FILE: usize = 256 * 1024;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ENTRIES: usize = 12_000;
+const MAX_FILE: usize = craft_osinfo::MAX_FILE_BYTES;
+const MAX_BYTES: usize = craft_osinfo::MAX_TOTAL_BYTES;
+const MAX_ENTRIES: usize = craft_osinfo::MAX_ENTRIES;
 const EXCESS: &str = "The osinfo catalog exceeds the browse limit.";
 
 #[derive(Debug, Serialize)]
@@ -32,6 +29,38 @@ impl Reference {
     /// Distribution key from upstream metadata, for matching a catalog row to its OS family.
     pub fn distro(&self) -> &str {
         &self.distro
+    }
+}
+
+fn map_arch(arch: craft_osinfo::Architecture) -> Architecture {
+    match arch {
+        craft_osinfo::Architecture::X86 => Architecture::X86,
+        craft_osinfo::Architecture::X86_64 => Architecture::X86_64,
+        craft_osinfo::Architecture::Aarch64 => Architecture::Aarch64,
+        _ => Architecture::X86_64,
+    }
+}
+
+fn from_media(media: craft_osinfo::MediaReference) -> Reference {
+    Reference {
+        name: media.name,
+        arch: map_arch(media.arch),
+        url: media.url,
+        distro: media.distro,
+        flavor: media.flavor,
+        release_date: media.release_date,
+    }
+}
+
+fn map_error(error: craft_osinfo::Error) -> String {
+    match error {
+        craft_osinfo::Error::MissingOsDirectory => {
+            "Choose the extracted osinfo-db folder containing the os directory.".into()
+        }
+        craft_osinfo::Error::LimitExceeded => EXCESS.into(),
+        craft_osinfo::Error::Xml(msg) => msg,
+        craft_osinfo::Error::Io(err) => err.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -58,181 +87,47 @@ pub fn sort_for_browse(references: &mut [Reference]) {
 /// Read only the standard os/<vendor>/*.xml layout. This performs no network I/O
 /// and does not interpret device metadata or installation scripts.
 pub fn browse(directory: &Path) -> Result<Vec<Reference>, String> {
-    let os = directory.join("os");
-    if !os.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Err("Choose the extracted osinfo-db folder containing the os directory.".into());
-    }
-    let mut entries = 0;
-    let mut bytes = 0;
-    let mut result = BTreeMap::new();
-    for vendor in fs::read_dir(os).map_err(|e| e.to_string())? {
-        let vendor = vendor.map_err(|e| e.to_string())?;
-        count(&mut entries)?;
-        if !vendor.file_type().map_err(|e| e.to_string())?.is_dir() {
-            continue;
-        }
-        for source in fs::read_dir(vendor.path()).map_err(|e| e.to_string())? {
-            let source = source.map_err(|e| e.to_string())?;
-            count(&mut entries)?;
-            if !source.file_type().map_err(|e| e.to_string())?.is_file()
-                || source.path().extension().is_none_or(|ext| ext != "xml")
-            {
-                continue;
-            }
-            let mut input = Vec::new();
-            File::open(source.path())
-                .and_then(|f| f.take((MAX_FILE + 1) as u64).read_to_end(&mut input))
-                .map_err(|e| e.to_string())?;
-            bytes += input.len();
-            if input.len() > MAX_FILE || bytes > MAX_BYTES {
-                return Err(EXCESS.into());
-            }
-            extend(&mut result, parse(&input)?)?;
-        }
-    }
-    Ok(result.into_values().collect())
+    Ok(craft_osinfo::browse_directory(directory).map_err(map_error)?.into_iter().map(from_media).collect())
 }
 
 type References = BTreeMap<(String, &'static str, String), Reference>;
 
 fn extend(result: &mut References, rows: Vec<Reference>) -> Result<(), String> {
     for media in rows {
-        if result.len() >= MAX_ENTRIES {
-            return Err(EXCESS.into());
+        let key = (media.name.clone(), media.arch.label(), media.url.clone());
+        if !result.contains_key(&key) {
+            if result.len() >= MAX_ENTRIES {
+                return Err(EXCESS.into());
+            }
+            result.insert(key, media);
         }
-        result.entry((media.name.clone(), media.arch.label(), media.url.clone())).or_insert(media);
     }
     Ok(())
 }
 
-fn count(entries: &mut usize) -> Result<(), String> {
-    *entries += 1;
-    if *entries > MAX_ENTRIES { Err(EXCESS.into()) } else { Ok(()) }
-}
-
 fn parse(input: &[u8]) -> Result<Vec<Reference>, String> {
-    let mut options = Options::default().strict().with_limits(Limits {
-        max_input: MAX_FILE,
-        max_depth: 24,
-        max_nodes: 16_000,
-        max_elements: 8_000,
-        max_attrs: 32,
-        max_attrs_total: 8_000,
-    });
-    options.doctype = Doctype::Reject;
-    let database = options.parse(input).map_err(|e| e.to_string())?;
-    let mut result = Vec::new();
-    for os in database.children("os") {
-        let Some(name) = os.child_text("name").filter(|s| !s.is_empty() && s.len() <= 256) else { continue };
-        let distro = os.child_text("distro").unwrap_or_else(|| name.clone());
-        let version = os.child_text("version").unwrap_or_default();
-        let release_date = os
-            .child_text("release-date")
-            .filter(|s| {
-                s.len() == 10
-                    && s.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
-            })
-            .unwrap_or_default();
-        for media in os.children("media") {
-            let arch = match media.attr("arch") {
-                Some("x86_64" | "amd64") => Architecture::X86_64,
-                Some("i386" | "i486" | "i586" | "i686") => Architecture::X86,
-                Some("aarch64" | "arm64") => Architecture::Aarch64,
-                _ => continue,
-            };
-            let Some(url) = media.child_text("url").filter(|s| is_https_link(s.trim())) else { continue };
-            let flavor = media.children("variant").find_map(|v| v.attr("id")).unwrap_or_default();
-            let label = os
-                .children("variant")
-                .find(|v| v.attr("id") == Some(flavor))
-                .and_then(|v| v.child_text("name"))
-                .filter(|v| !v.is_empty() && v.len() <= 120);
-            let name = installer_title(&name, &distro, &version, flavor, label.as_deref());
-            result.push(Reference {
-                name,
-                arch,
-                url: url.trim().to_owned(),
-                distro: distro.to_string(),
-                flavor: flavor.to_owned(),
-                release_date: release_date.to_string(),
-            });
-        }
-    }
-    Ok(result)
-}
-
-/// Match osinfo's spelling variants, such as “Alpinelinux” and “Alpine Linux”,
-/// without treating a longer version number as the same prefix.
-fn after_name_prefix<'a>(name: &str, label: &'a str) -> Option<&'a str> {
-    let mut chars = label.char_indices().filter(|(_, c)| c.is_alphanumeric());
-    let mut end = 0;
-    for wanted in name.chars().filter(|c| c.is_alphanumeric()) {
-        let (i, got) = chars.next()?;
-        if !got.eq_ignore_ascii_case(&wanted) {
-            return None;
-        }
-        end = i + got.len_utf8();
-    }
-    let remaining = &label[end..];
-    (end > 0 && !remaining.starts_with(char::is_alphanumeric)).then_some(remaining)
-}
-
-fn installer_title(name: &str, distro: &str, version: &str, flavor: &str, label: Option<&str>) -> String {
-    let mut title = match label.map(str::trim).filter(|label| !label.is_empty()) {
-        None => name.to_owned(),
-        Some(label) if name.contains(label) => name.to_owned(),
-        Some(label) if let Some(detail) = after_name_prefix(name, label) => {
-            if detail.trim().is_empty() {
-                name.to_owned()
-            } else {
-                format!("{name} {}", detail.trim_start())
-            }
-        }
-        // Some editions already have a complete title, e.g. “Fedora Server 44”.
-        Some(label)
-            if after_name_prefix(distro, label).is_some()
-                && !version.is_empty()
-                && label
-                    .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-'))
-                    .any(|word| word == version) =>
-        {
-            label.to_owned()
-        }
-        Some(label) => format!("{name} · {label}"),
-    };
-    // Some publishers use the exact same title for the DVD and the network ISO.
-    if flavor.ends_with("-netinst")
-        && !title.to_ascii_lowercase().contains("netinst")
-        && !title.to_ascii_lowercase().contains("network install")
-    {
-        title.push_str(" (network installer)");
-    }
-    title
-}
-
-fn is_https_link(url: &str) -> bool {
-    if url.len() > 2048
-        || !url.is_ascii()
-        || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
-    {
-        return false;
-    }
-    let Ok(uri) = url.parse::<ureq::http::Uri>() else { return false };
-    uri.scheme_str() == Some("https") && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+    Ok(craft_osinfo::parse_xml(input).map_err(map_error)?.into_iter().map(from_media).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn installer_titles_keep_editions_without_repeating_the_os_name() {
         assert_eq!(
-            installer_title("Alpine Linux 3.24", "alpinelinux", "3.24", "standard", Some("Alpinelinux 3.24 Standard")),
+            craft_osinfo::installer_title(
+                "Alpine Linux 3.24",
+                "alpinelinux",
+                "3.24",
+                "standard",
+                Some("Alpinelinux 3.24 Standard")
+            ),
             "Alpine Linux 3.24 Standard",
         );
         assert_eq!(
-            installer_title(
+            craft_osinfo::installer_title(
                 "NixOS 26.05",
                 "nixos",
                 "26.05",
@@ -242,15 +137,20 @@ mod tests {
             "NixOS 26.05 (graphical installation CD)",
         );
         assert_eq!(
-            installer_title("Fedora Linux 44", "fedora", "44", "server-netinst", Some("Fedora Server 44")),
+            craft_osinfo::installer_title(
+                "Fedora Linux 44",
+                "fedora",
+                "44",
+                "server-netinst",
+                Some("Fedora Server 44")
+            ),
             "Fedora Server 44 (network installer)",
         );
         assert_eq!(
-            installer_title("Fedora Linux 44", "fedora", "44", "server", Some("Fedora Server 44")),
+            craft_osinfo::installer_title("Fedora Linux 44", "fedora", "44", "server", Some("Fedora Server 44")),
             "Fedora Server 44",
         );
-        assert_eq!(installer_title("OpenBSD 7.9", "openbsd", "7.9", "", None), "OpenBSD 7.9");
-        assert!(after_name_prefix("Alpine Linux 3.2", "Alpinelinux 3.24 Standard").is_none());
+        assert_eq!(craft_osinfo::installer_title("OpenBSD 7.9", "openbsd", "7.9", "", None), "OpenBSD 7.9");
     }
 
     #[test]

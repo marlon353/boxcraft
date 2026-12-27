@@ -4,10 +4,12 @@ mod network;
 mod remote;
 mod share;
 pub mod tools;
-pub use network::{Forward, Transport};
+mod usb;
+pub use network::{Forward, Transport, VirtualNetwork, VirtualNetworkMode};
 pub use remote::RemoteDisplay;
 pub use share::Share;
 use std::collections::HashSet;
+pub use usb::UsbDevice;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,10 +25,13 @@ pub enum Network {
     HostOnly,
     Internal,
     Bridged,
+    /// A library-defined virtual network with its own subnet, DHCP range or isolated segment.
+    Named,
 }
 
 impl Network {
-    pub const ALL: [Self; 5] = [Self::Disconnected, Self::Nat, Self::HostOnly, Self::Internal, Self::Bridged];
+    pub const ALL: [Self; 6] =
+        [Self::Disconnected, Self::Nat, Self::HostOnly, Self::Internal, Self::Bridged, Self::Named];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +40,7 @@ impl Network {
             Self::HostOnly => "Host-only",
             Self::Internal => "Internal",
             Self::Bridged => "Bridged",
+            Self::Named => "Named network",
         }
     }
 }
@@ -43,10 +49,13 @@ impl std::str::FromStr for Network {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("named") {
+            return Ok(Self::Named);
+        }
         Self::ALL
             .into_iter()
             .find(|mode| mode.label().eq_ignore_ascii_case(value))
-            .ok_or("choose disconnected, nat, host-only, internal or bridged")
+            .ok_or("choose disconnected, nat, host-only, internal, bridged or named")
     }
 }
 
@@ -84,10 +93,65 @@ pub const FLOPPY_BYTES: [u64; 11] =
 choices!(Firmware, Auto, Auto => "Auto", Bios => "BIOS", Uefi => "UEFI");
 // Virgl gives the guest OpenGL through the host's GPU, and Venus adds Vulkan. Both are QEMU guests on Linux only.
 choices!(DisplayAdapter, Auto, Auto => "Automatic", Vga => "Standard VGA", Virtio => "VirtIO", Virgl => "VirtIO 3D (OpenGL)", Venus => "VirtIO 3D (OpenGL and Vulkan)");
-choices!(CpuModel, Host, Host => "Host passthrough", Baseline => "Baseline (Nehalem)");
+// The chipset / machine type of an x86-64 QEMU disk guest. Automatic chooses Q35 unless IDE is picked,
+// or i440FX (`pc`) for 32-bit x86. Arm64 always uses `virt`.
+choices!(MachineType, Auto, Auto => "Automatic", Q35 => "Q35" | "pc-q35", Pc => "i440FX" | "i440fx" | "pc-i440fx");
+
+/// CPU model passed to QEMU (`-cpu`).
+/// Serializes as `"host"`, `"host-model"`, `"baseline"`, or a named QEMU CPU model such as `"Skylake-Client-v4"`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum CpuModel {
+    /// Pass through this computer's host CPU directly (`-cpu host`), or `max` under x86-64 software emulation.
+    #[default]
+    Host,
+    /// Copy the host CPU's configuration as a migratable named QEMU CPU model (`host-model`).
+    HostModel,
+    /// Fixed older Intel baseline (`Nehalem`, or `Nehalem-v1,+nx` under x86-64 software emulation).
+    Baseline,
+    /// A specific named QEMU CPU model reported by `query-cpu-definitions`.
+    Named(String),
+}
+
+impl Serialize for CpuModel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CpuModel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for CpuModel {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("host") {
+            Ok(Self::Host)
+        } else if value.eq_ignore_ascii_case("host-model") || value.eq_ignore_ascii_case("host_model") {
+            Ok(Self::HostModel)
+        } else if value.eq_ignore_ascii_case("baseline") {
+            Ok(Self::Baseline)
+        } else if Self::is_valid_name(value) {
+            Ok(Self::Named(value.to_owned()))
+        } else {
+            Err(
+                "Choose host, host-model, baseline, or a named QEMU CPU model (1–64 ASCII letters, digits, '.', '_' or '-')"
+                    .into(),
+            )
+        }
+    }
+}
+choices!(CpuPriority, Normal, Normal => "Normal", Low => "Low", Idle => "Idle");
 choices!(GuestReset, Restart, Restart => "Restart", Shutdown => "Power off" | "power-off");
+choices!(HostSleep, KeepRunning, KeepRunning => "Keep running" | "keep-running" | "keep_running", Pause => "Pause");
 choices!(BootMenu, Default, Default => "Default", Show => "Show", Hide => "Hide");
+choices!(BootOrder, Default, Default => "Default", Optical => "Optical first");
 choices!(Serial, Off, Off => "Off", Log => "Log file", Socket => "Socket");
+choices!(SoundModel, Default, Default => "Default", Ac97 => "AC97");
 // Capable: a Secure Boot firmware build with no keys enrolled, which checks no signatures.
 // Enforcing: the same with the keys the host's variables template has enrolled.
 choices!(SecureBoot, Off, Off => "Off", Capable => "Supported, not enforcing", Enforcing => "Enforcing");
@@ -130,40 +194,92 @@ impl DisplayAdapter {
 }
 
 /// Processor settings beyond the count. Each one is left out while unset, so an untouched machine starts as before.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Processor {
     /// Sockets the virtual CPUs are split across evenly. One socket is what QEMU gives a plain count.
     #[serde(skip_serializing_if = "is_one")]
     pub sockets: u16,
+    /// Hardware threads per virtual core (1 or 2). Left out while 1.
+    #[serde(skip_serializing_if = "is_one")]
+    pub threads: u16,
     /// Expose or hide the host's virtualization extension. Unset keeps what the CPU model gives.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nested: Option<bool>,
     #[serde(skip_serializing_if = "CpuModel::is_host")]
     pub model: CpuModel,
+    /// Add available host CPU security flaw mitigation flags (`spec-ctrl`, `ssbd`, `md-clear`, etc.). Left out while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mitigations: bool,
 }
 
 fn is_one(value: &u16) -> bool {
     *value == 1
 }
 
-impl CpuModel {
-    /// What the same saved choice means to an x86-64 software emulator.
-    pub fn emulated_label(self) -> &'static str {
+impl CpuPriority {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+
+    /// Unprivileged POSIX nice increment applied before launching QEMU on Linux and macOS.
+    pub fn nice_increment(self) -> Option<i32> {
         match self {
-            Self::Host => "Emulator maximum",
-            Self::Baseline => "Baseline (Nehalem, with NX)",
+            Self::Normal => None,
+            Self::Low => Some(10),
+            Self::Idle => Some(19),
+        }
+    }
+}
+
+impl CpuModel {
+    /// Built-in CPU model choices shown before QEMU's named models.
+    pub const PRESETS: [Self; 3] = [Self::Host, Self::HostModel, Self::Baseline];
+
+    /// Whether `name` is syntactically safe as a QEMU `-cpu` model name (no commas, spaces, or control chars).
+    pub fn is_valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 64
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Host => "host",
+            Self::HostModel => "host-model",
+            Self::Baseline => "baseline",
+            Self::Named(name) => name.as_str(),
         }
     }
 
-    fn is_host(&self) -> bool {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Host => "Host passthrough",
+            Self::HostModel => "Copy host CPU (host-model)",
+            Self::Baseline => "Baseline (Nehalem)",
+            Self::Named(name) => name.as_str(),
+        }
+    }
+
+    /// What the same saved choice means to an x86-64 software emulator.
+    pub fn emulated_label(&self) -> &str {
+        match self {
+            Self::Host => "Emulator maximum",
+            Self::HostModel => "Copy host CPU (host-model)",
+            Self::Baseline => "Baseline (Nehalem, with NX)",
+            Self::Named(name) => name.as_str(),
+        }
+    }
+
+    pub fn is_host(&self) -> bool {
         *self == Self::Host
     }
 }
 
 impl Default for Processor {
     fn default() -> Self {
-        Self { sockets: 1, nested: None, model: CpuModel::Host }
+        Self { sockets: 1, threads: 1, nested: None, model: CpuModel::Host, mitigations: false }
     }
 }
 
@@ -173,8 +289,8 @@ impl Processor {
     }
 
     /// Whether the guest sees the virtualization extension, given whether the host lets guests use it.
-    /// Host passthrough carries it along unless it is hidden. A baseline model has it only when asked.
-    pub fn exposes_virtualization(self, host_allows: bool) -> bool {
+    /// Host passthrough carries it along unless it is hidden. Named and baseline models have it only when asked.
+    pub fn exposes_virtualization(&self, host_allows: bool) -> bool {
         host_allows && self.nested.unwrap_or(self.model == CpuModel::Host)
     }
 }
@@ -203,7 +319,19 @@ impl NetworkCard {
 /// ReactOS and Windows before 10 have no agent for it and open a hardware wizard for its unknown device.
 pub fn agent_by_default(guest: &str) -> bool {
     let guest = guest.to_lowercase();
-    let old_windows = guest.contains("windows") && !["10", "11", "server"].iter().any(|new| guest.contains(new));
+    let old_windows = guest.split_once("windows").is_some_and(|(_, release)| {
+        // The whole number each word starts with, so 3.11 is a 3, 2012R2 a 2012 and 23H2 no 2. The first that
+        // names a release decides: a service pack, an update such as 24H2 or a build number may follow it.
+        let old_release = release
+            .split(|c: char| !c.is_alphanumeric() && c != '.')
+            .filter_map(|word| word.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+            .find_map(|number| match number {
+                10..=12 | 2016..=2099 => Some(false),
+                0..=9 | 2000..=2015 => Some(true),
+                _ => None,
+            });
+        old_release.unwrap_or(!release.contains("server"))
+    });
     !(old_windows || ["dos", "os/2", "reactos"].iter().any(|system| guest.contains(system)))
 }
 
@@ -382,6 +510,9 @@ pub struct Definition {
     /// switch on Windows. Kept while another mode is chosen, and left out while empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bridge: String,
+    /// Name of the library-defined virtual network when `network` is `Named`. Left out while empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub virtual_network: String,
     #[serde(default)]
     pub architecture: Architecture,
     #[serde(default)]
@@ -393,6 +524,10 @@ pub struct Definition {
     /// BoxCraft pick one when the guest starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_node: Option<String>,
+    /// Per-VM video memory / GPU host-memory budget in MiB (powers of two: 16–256 for Standard VGA, 16–4096
+    /// for VirtIO 2D/3D). Left out to keep QEMU's adapter default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_mib: Option<u32>,
     /// Guest monitors on a QEMU disk boot on Linux: 1 or 2. Left out while 1.
     #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
     pub monitors: u8,
@@ -412,9 +547,20 @@ pub struct Definition {
     pub auto_snapshots: u8,
     #[serde(default, skip_serializing_if = "Processor::is_default")]
     pub processor: Processor,
-    /// A playback-only sound card on a Linux disk boot. The guest never gets a microphone.
+    /// Unprivileged host CPU scheduling priority for QEMU (Linux and macOS). Host-local, omitted while Normal.
+    #[serde(default, skip_serializing_if = "CpuPriority::is_normal")]
+    pub cpu_priority: CpuPriority,
+    /// Logical host CPU indices to pin QEMU and its vCPU threads to on Linux. Host-local, omitted while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_affinity: Vec<u16>,
+    /// A sound card on a QEMU disk boot (Linux and macOS). Playback-only unless `microphone` is also true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sound: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sound_model: SoundModel,
+    /// Opt-in host microphone input on a QEMU disk boot (Linux and macOS). Requires `sound`. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub microphone: bool,
     /// A virtio memory balloon on a Linux disk boot, so the guest's memory can be lowered while it runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub balloon: bool,
@@ -444,18 +590,38 @@ pub struct Definition {
     /// Closing the desktop window leaves this guest running without asking. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_running_on_close: bool,
+    /// What this machine does when host-sleep preparation runs (`boxcraft-cli host-sleep prepare`).
+    /// Never forces power-off or discards guest state. Left out while `KeepRunning`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub host_sleep: HostSleep,
+    /// Optional idle console timeout in minutes (1–1440) after which a running persistent guest
+    /// is paused automatically and resumed on use. Off by default and never forces power-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_pause_minutes: Option<u16>,
     /// What a QEMU disk guest does when it requests a reboot. Omitted for the default restart.
     #[serde(default, skip_serializing_if = "is_default")]
     pub guest_reset: GuestReset,
+    /// Give an x86 QEMU disk guest a hardware watchdog. Absent while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watchdog: bool,
     /// Firmware menu on QEMU PC disk boots. Default leaves the current start behavior alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub boot_menu: BootMenu,
+    /// Prefer an attached ISO at the next ordinary x86 QEMU disk start.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub boot_order: BootOrder,
     /// The network card of a QEMU guest. Left out while e1000.
     #[serde(default, skip_serializing_if = "is_default")]
     pub network_card: NetworkCard,
     /// IDE puts a 64-bit QEMU guest on the legacy PC a 32-bit guest always has. Left out while SATA.
     #[serde(default, skip_serializing_if = "is_default")]
     pub disk_controller: DiskController,
+    /// Chipset / machine type for an x86-64 QEMU disk guest (Automatic, Q35 or i440FX). Left out while Automatic.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub machine_type: MachineType,
+    /// The QEMU system disk serial. Empty keeps the controller default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk_serial: String,
     /// Whether a QEMU disk guest has the guest agent channel. Left out to follow the guest label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
@@ -466,6 +632,77 @@ pub struct Definition {
     /// A partition of this computer's GPU for a Windows guest on a Windows host's Hyper-V. Left out while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpu_partition: bool,
+    /// Saved host USB passthrough rules attached when this QEMU disk guest starts on Linux x86-64.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usb_devices: Vec<UsbDevice>,
+}
+
+/// Parse a Linux-style host CPU list such as `0-3,6` into sorted, deduplicated logical CPU indices.
+/// Empty text, `auto`, or `none` clears CPU affinity.
+pub fn parse_cpu_affinity(spec: &str) -> Result<Vec<u16>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut cpus = std::collections::BTreeSet::new();
+    for item in trimmed.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err("CPU affinity has an empty entry. Use indices or ranges such as 0-3,6.".into());
+        }
+        if let Some((start, end)) = item.split_once('-') {
+            let start: u16 = start.trim().parse().map_err(|_| {
+                format!("Invalid host CPU index in range '{item}'. Use 0–{}.", Definition::MAX_HOST_CPU)
+            })?;
+            let end: u16 = end.trim().parse().map_err(|_| {
+                format!("Invalid host CPU index in range '{item}'. Use 0–{}.", Definition::MAX_HOST_CPU)
+            })?;
+            if start > end || end > Definition::MAX_HOST_CPU {
+                return Err(format!(
+                    "Invalid host CPU range '{item}'. Start must be at most end, within 0–{}.",
+                    Definition::MAX_HOST_CPU
+                ));
+            }
+            for cpu in start..=end {
+                if cpus.insert(cpu) && cpus.len() > Definition::MAX_CPU_AFFINITY {
+                    return Err(format!("Choose at most {} host CPUs for affinity.", Definition::MAX_CPU_AFFINITY));
+                }
+            }
+        } else {
+            let cpu: u16 = item
+                .parse()
+                .map_err(|_| format!("Invalid host CPU index '{item}'. Use 0–{}.", Definition::MAX_HOST_CPU))?;
+            if cpu > Definition::MAX_HOST_CPU {
+                return Err(format!("Host CPU index {cpu} exceeds the maximum of {}.", Definition::MAX_HOST_CPU));
+            }
+            if !cpus.contains(&cpu) && cpus.len() >= Definition::MAX_CPU_AFFINITY {
+                return Err(format!("Choose at most {} host CPUs for affinity.", Definition::MAX_CPU_AFFINITY));
+            }
+            cpus.insert(cpu);
+        }
+    }
+    Ok(cpus.into_iter().collect())
+}
+
+/// Format sorted host CPU indices concisely as comma-separated ranges, e.g. `0-3,6`.
+pub fn format_cpu_affinity(cpus: &[u16]) -> String {
+    if cpus.is_empty() {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    let mut start = cpus[0];
+    let mut prev = cpus[0];
+    for &cpu in &cpus[1..] {
+        if cpu == prev.saturating_add(1) {
+            prev = cpu;
+        } else {
+            out.push(if start == prev { start.to_string() } else { format!("{start}-{prev}") });
+            start = cpu;
+            prev = cpu;
+        }
+    }
+    out.push(if start == prev { start.to_string() } else { format!("{start}-{prev}") });
+    out.join(",")
 }
 
 /// A render node path as the kernel names them: /dev/dri/renderD and a number.
@@ -505,18 +742,24 @@ impl Default for Definition {
             disk_gib: 30,
             network: Network::default(),
             bridge: String::new(),
+            virtual_network: String::new(),
             architecture: Architecture::default(),
             firmware: Firmware::default(),
             display: DisplayAdapter::default(),
             render_node: None,
+            vram_mib: None,
             monitors: 1,
             clipboard: Clipboard::default(),
             auto_snapshots: 0,
             tpm: false,
             secure_boot: SecureBoot::Off,
             processor: Processor::default(),
+            cpu_priority: CpuPriority::Normal,
+            cpu_affinity: Vec::new(),
             serial: Serial::default(),
             sound: false,
+            sound_model: SoundModel::default(),
+            microphone: false,
             balloon: false,
             overcommit: false,
             network_delay_ms: 0,
@@ -527,24 +770,40 @@ impl Default for Definition {
             autostart: false,
             clock: Clock::default(),
             keep_running_on_close: false,
+            host_sleep: HostSleep::KeepRunning,
+            idle_pause_minutes: None,
             guest_reset: GuestReset::Restart,
+            watchdog: false,
             boot_menu: BootMenu::Default,
+            boot_order: BootOrder::Default,
             network_card: NetworkCard::default(),
             disk_controller: DiskController::default(),
+            machine_type: MachineType::default(),
+            disk_serial: String::new(),
             guest_agent: None,
             rng: true,
             gpu_partition: false,
+            usb_devices: Vec::new(),
         }
     }
 }
 
 impl Definition {
-    /// A QEMU guest on the legacy PC, with its disks and CD on IDE ports: every 32-bit guest, and a 64-bit
-    /// one set to IDE.
+    /// Whether the next disk start requests AC97 rather than the engine default.
+    pub fn wants_ac97(&self) -> bool {
+        self.sound && self.sound_model == SoundModel::Ac97
+    }
+
+    /// A QEMU guest on the legacy PC (`pc` / i440FX): every 32-bit guest, an x86-64 guest explicitly
+    /// set to i440FX, or an x86-64 guest on Automatic with the IDE disk controller.
     pub fn legacy_pc(&self) -> bool {
         match self.architecture.resolved() {
             Architecture::X86 => true,
-            Architecture::X86_64 => self.disk_controller == DiskController::Ide,
+            Architecture::X86_64 => match self.machine_type {
+                MachineType::Pc => true,
+                MachineType::Q35 => false,
+                MachineType::Auto => self.disk_controller == DiskController::Ide,
+            },
             _ => false,
         }
     }
@@ -563,28 +822,48 @@ pub enum Invalid {
     Notes,
     #[error("Choose 1–1024 virtual CPUs")]
     Cpus,
-    #[error("Choose a socket count that divides the virtual CPUs evenly")]
+    #[error("Choose sockets and threads per core (1 or 2) whose product divides the virtual CPUs evenly")]
     Topology,
+    #[error("{0}")]
+    CpuModel(&'static str),
+    #[error("{0}")]
+    MachineType(&'static str),
+    #[error("Choose up to 256 host CPUs in ascending order (0–4095), such as 0-3,6")]
+    CpuAffinity,
     #[error("Choose 4–16777216 MiB of memory")]
     Memory,
     #[error("Choose 1–1048576 GiB of disk space")]
     Disk,
+    #[error("Disk serial can have up to 20 ASCII letters, digits, dots, underscores or hyphens")]
+    DiskSerial,
     #[error("Keep at most 32 automatic snapshots")]
     AutoSnapshots,
     #[error("Choose a network delay of 0–1000 ms")]
     NetworkDelay,
     #[error("Name a bridge of at most 100 characters, without line breaks or control characters")]
     Bridge,
+    #[error("{0}")]
+    VirtualNetwork(String),
     #[error(
-        "Secure Boot needs UEFI firmware and a 64-bit machine on a disk controller other than IDE. Choose UEFI, or turn Secure Boot off."
+        "Secure Boot needs UEFI firmware and a 64-bit Q35 machine on a disk controller other than IDE. Choose UEFI and Q35 (or Automatic), or turn Secure Boot off."
     )]
     SecureBoot,
+    #[error("The guest watchdog needs an x86 QEMU disk guest. Turn off the watchdog for an Arm64 guest.")]
+    WatchdogArchitecture,
+    #[error("The guest watchdog needs On guest reset set to Restart. Choose Restart or turn off the watchdog.")]
+    WatchdogReset,
+    #[error("Microphone input requires Sound to be turned on. Turn Sound on, or turn Microphone off.")]
+    Microphone,
+    #[error("Choose 1–1440 minutes (24 hours) for idle pause, or turn it off")]
+    IdlePauseMinutes,
     #[error("{0}")]
     Monitors(&'static str),
     #[error("{0}")]
     Display(&'static str),
     #[error("Choose a render node such as /dev/dri/renderD128, or none to pick one at start")]
     RenderNode,
+    #[error("{0}")]
+    Vram(&'static str),
     #[error("{0}")]
     Firmware(&'static str),
     #[error("A machine with this name already exists")]
@@ -607,6 +886,8 @@ pub enum Invalid {
     ForwardConflict(Transport, u16),
     #[error("{0}")]
     Share(&'static str),
+    #[error("{0}")]
+    UsbDevice(String),
     #[error("Missing or duplicate machine ID")]
     Identity,
     #[error("The library already contains 1024 machines")]
@@ -619,8 +900,28 @@ impl Definition {
     pub const MAX_NETWORK_DELAY_MS: u16 = 1000;
     /// Hyper-V switch names are free text. Linux interface names are at most 15 bytes.
     pub const MAX_BRIDGE_CHARS: usize = 100;
+    /// Power-of-two VRAM / GPU host-memory budget choices in MiB.
+    pub const VRAM_CHOICES_MIB: [u32; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+    /// Largest VRAM setting accepted by QEMU's Standard VGA adapter (`vgamem_mb`).
+    pub const MAX_VGA_VRAM_MIB: u32 = 256;
+    /// Maximum distinct host CPUs in one affinity list.
+    pub const MAX_CPU_AFFINITY: usize = 256;
+    /// Largest accepted logical host CPU index.
+    pub const MAX_HOST_CPU: u16 = 4095;
+    /// Largest opt-in idle-pause timeout in minutes (24 hours).
+    pub const MAX_IDLE_PAUSE_MINUTES: u16 = 1440;
+
+    /// Use the same conservative serial format for ATA, VirtIO and NVMe.
+    pub fn checked_disk_serial(&self) -> Result<Option<&str>, Invalid> {
+        let serial = &self.disk_serial;
+        if serial.len() > 20 || !serial.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            return Err(Invalid::DiskSerial);
+        }
+        Ok((!serial.is_empty()).then_some(serial.as_str()))
+    }
 
     pub fn validate(&self) -> Result<(), Invalid> {
+        self.checked_disk_serial()?;
         for (label, value) in [("Name", &self.name), ("Guest OS", &self.guest), ("Group", &self.group)] {
             if (value.is_empty() && label != "Group")
                 || value.trim() != value
@@ -633,11 +934,27 @@ impl Definition {
         if self.notes.chars().count() > 2000 || self.notes.chars().any(|c| c.is_control() && c != '\n') {
             return Err(Invalid::Notes);
         }
+        if self.idle_pause_minutes.is_some_and(|m| !(1..=Self::MAX_IDLE_PAUSE_MINUTES).contains(&m)) {
+            return Err(Invalid::IdlePauseMinutes);
+        }
         if !(1..=1024).contains(&self.cpus) {
             return Err(Invalid::Cpus);
         }
-        if self.processor.sockets == 0 || !self.cpus.is_multiple_of(self.processor.sockets) {
+        if self.processor.sockets == 0
+            || !matches!(self.processor.threads, 1 | 2)
+            || self
+                .processor
+                .sockets
+                .checked_mul(self.processor.threads)
+                .is_none_or(|per| !self.cpus.is_multiple_of(per))
+        {
             return Err(Invalid::Topology);
+        }
+        if self.cpu_affinity.len() > Self::MAX_CPU_AFFINITY
+            || self.cpu_affinity.iter().any(|&cpu| cpu > Self::MAX_HOST_CPU)
+            || self.cpu_affinity.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Invalid::CpuAffinity);
         }
         if !(4..=16_777_216).contains(&self.memory_mib) {
             return Err(Invalid::Memory);
@@ -654,17 +971,66 @@ impl Definition {
         if self.bridge.chars().count() > Self::MAX_BRIDGE_CHARS || self.bridge.chars().any(char::is_control) {
             return Err(Invalid::Bridge);
         }
+        if !self.virtual_network.is_empty() {
+            VirtualNetwork::validate_name(&self.virtual_network)?;
+        }
+        if self.network == Network::Named && self.virtual_network.is_empty() {
+            return Err(Invalid::VirtualNetwork(
+                "Choose a named virtual network, or choose another network mode".into(),
+            ));
+        }
         if let Some(remote) = &self.remote_display {
             remote.validate()?;
         }
+        if let CpuModel::Named(ref name) = self.processor.model
+            && !CpuModel::is_valid_name(name)
+        {
+            return Err(Invalid::CpuModel(
+                "Choose host, host-model, baseline, or a named QEMU CPU model (1–64 ASCII letters, digits, '.', '_' or '-')",
+            ));
+        }
+        if self.machine_type != MachineType::Auto && self.architecture == Architecture::Aarch64 {
+            return Err(Invalid::MachineType(
+                "Machine type i440FX or Q35 is for x86-64 QEMU disk guests. Leave Machine type on Automatic for an Arm64 machine.",
+            ));
+        }
+        if self.machine_type == MachineType::Q35 && self.architecture == Architecture::X86 {
+            return Err(Invalid::MachineType(
+                "Q35 needs a 64-bit x86-64 guest. Choose Automatic or i440FX for a 32-bit x86 machine.",
+            ));
+        }
+        if self.machine_type == MachineType::Q35 && self.disk_controller == DiskController::Ide {
+            return Err(Invalid::MachineType(
+                "Q35 has no legacy IDE controller. Choose SATA, VirtIO block or NVMe under Disk controller, or choose i440FX.",
+            ));
+        }
+        if self.machine_type == MachineType::Pc
+            && self.architecture != Architecture::X86
+            && self.disk_controller == DiskController::Sata
+        {
+            return Err(Invalid::MachineType(
+                "i440FX has IDE ports and no built-in SATA controller. Choose IDE, VirtIO block or NVMe under Disk controller, or choose Q35.",
+            ));
+        }
+        UsbDevice::validate_all(&self.usb_devices)?;
         // The saved values, not the resolved ones: a library must validate the same on every host.
-        // Secure Boot firmware needs Q35, which a 64-bit machine set to IDE leaves for the legacy PC.
+        // Secure Boot firmware needs Q35, which i440FX or a 64-bit machine set to IDE leaves for the legacy PC.
         if !self.secure_boot.is_off()
             && (self.firmware != Firmware::Uefi
                 || self.architecture == Architecture::X86
-                || self.disk_controller == DiskController::Ide)
+                || self.disk_controller == DiskController::Ide
+                || self.machine_type == MachineType::Pc)
         {
             return Err(Invalid::SecureBoot);
+        }
+        if self.watchdog && self.architecture == Architecture::Aarch64 {
+            return Err(Invalid::WatchdogArchitecture);
+        }
+        if self.watchdog && self.guest_reset != GuestReset::Restart {
+            return Err(Invalid::WatchdogReset);
+        }
+        if self.microphone && !self.sound {
+            return Err(Invalid::Microphone);
         }
         if self.display.is_3d() && self.guest.to_lowercase().contains("windows") {
             return Err(Invalid::Display(
@@ -675,6 +1041,21 @@ impl Definition {
             && !render_node_path(node)
         {
             return Err(Invalid::RenderNode);
+        }
+        if let Some(mib) = self.vram_mib {
+            if !Self::VRAM_CHOICES_MIB.contains(&mib) {
+                return Err(Invalid::Vram(
+                    "Choose VRAM as a power of two from 16 to 4096 MiB (16, 32, 64, 128, 256, 512, 1024, 2048 or 4096).",
+                ));
+            }
+            if (self.display == DisplayAdapter::Vga
+                || (self.display == DisplayAdapter::Auto && self.architecture == Architecture::X86))
+                && mib > Self::MAX_VGA_VRAM_MIB
+            {
+                return Err(Invalid::Vram(
+                    "Standard VGA supports 16–256 MiB of VRAM. Choose VirtIO in Settings → Display for a larger GPU memory budget.",
+                ));
+            }
         }
         match self.monitors {
             1 => {}
@@ -713,6 +1094,8 @@ pub struct SnapshotHardware {
     pub network: Network,
     #[serde(default, skip_serializing_if = "DisplayAdapter::is_auto")]
     pub display: DisplayAdapter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_mib: Option<u32>,
     #[serde(default = "one_monitor", skip_serializing_if = "is_one_monitor")]
     pub monitors: u8,
     #[serde(default, skip_serializing_if = "Serial::is_off")]
@@ -721,6 +1104,8 @@ pub struct SnapshotHardware {
     pub processor: Processor,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sound: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sound_model: SoundModel,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub balloon: bool,
     #[serde(default, skip_serializing_if = "no_delay")]
@@ -729,16 +1114,51 @@ pub struct SnapshotHardware {
     pub clock: Clock,
     #[serde(default, skip_serializing_if = "is_default")]
     pub guest_reset: GuestReset,
+    /// Give an x86 QEMU disk guest a hardware watchdog. Absent while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watchdog: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub boot_menu: BootMenu,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub boot_order: BootOrder,
     #[serde(default, skip_serializing_if = "is_default")]
     pub network_card: NetworkCard,
     #[serde(default, skip_serializing_if = "is_default")]
     pub disk_controller: DiskController,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub machine_type: MachineType,
+    /// The QEMU system disk serial. Empty keeps the controller default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub disk_serial: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_agent: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rng: bool,
+}
+
+#[test]
+fn a_checkpoint_restores_the_configured_system_disk_serial() {
+    let definition = Definition { disk_serial: "LAB-A.42".into(), ..Definition::default() };
+    let saved = serde_json::to_string(&SnapshotHardware::from_definition(&definition)).unwrap();
+    let hardware: SnapshotHardware = serde_json::from_str(&saved).unwrap();
+    let mut restored = Definition::default();
+    hardware.apply_to(&mut restored);
+    assert_eq!(restored.checked_disk_serial().unwrap(), Some("LAB-A.42"));
+}
+
+#[test]
+fn offline_snapshot_restores_the_guest_watchdog_without_changing_older_records() {
+    let default = Definition::default();
+    let old = serde_json::to_value(SnapshotHardware::from_definition(&default)).unwrap();
+    assert!(old.get("watchdog").is_none());
+    let on = Definition { watchdog: true, ..default.clone() };
+    let saved = SnapshotHardware::from_definition(&on);
+    let mut restored = default;
+    saved.apply_to(&mut restored);
+    assert!(restored.watchdog);
+    let old: SnapshotHardware = serde_json::from_value(old).unwrap();
+    old.apply_to(&mut restored);
+    assert!(!restored.watchdog);
 }
 
 impl SnapshotHardware {
@@ -749,17 +1169,23 @@ impl SnapshotHardware {
             memory_mib: config.memory_mib,
             network: config.network,
             display: config.display,
+            vram_mib: config.vram_mib,
             monitors: config.monitors,
             serial: config.serial,
-            processor: config.processor,
+            processor: config.processor.clone(),
             sound: config.sound,
+            sound_model: config.sound_model,
             balloon: config.balloon,
             network_delay_ms: config.network_delay_ms,
             clock: config.clock,
             guest_reset: config.guest_reset,
+            watchdog: config.watchdog,
             boot_menu: config.boot_menu,
+            boot_order: config.boot_order,
             network_card: config.network_card,
             disk_controller: config.disk_controller,
+            machine_type: config.machine_type,
+            disk_serial: config.disk_serial.clone(),
             guest_agent: config.guest_agent,
             rng: config.rng,
         }
@@ -769,19 +1195,32 @@ impl SnapshotHardware {
         config.guest = self.guest.clone();
         config.cpus = self.cpus;
         config.memory_mib = self.memory_mib;
-        config.network = self.network;
+        config.network = if self.network == Network::Named && config.virtual_network.is_empty() {
+            Network::Disconnected
+        } else {
+            self.network
+        };
         config.display = self.display;
+        config.vram_mib = self.vram_mib;
         config.monitors = self.monitors;
         config.serial = self.serial;
-        config.processor = self.processor;
+        config.processor = self.processor.clone();
         config.sound = self.sound;
+        config.sound_model = self.sound_model;
+        if !self.sound {
+            config.microphone = false;
+        }
         config.balloon = self.balloon;
         config.network_delay_ms = self.network_delay_ms;
         config.clock = self.clock;
         config.guest_reset = self.guest_reset;
+        config.watchdog = self.watchdog;
         config.boot_menu = self.boot_menu;
+        config.boot_order = self.boot_order;
         config.network_card = self.network_card;
         config.disk_controller = self.disk_controller;
+        config.machine_type = self.machine_type;
+        config.disk_serial.clone_from(&self.disk_serial);
         config.guest_agent = self.guest_agent;
         config.rng = self.rng;
     }
@@ -866,9 +1305,38 @@ impl Machine {
     }
 
     /// Data disks use the drive slots the system disk and the two optical drives leave free:
-    /// three on SATA and one on the IDE ports of a 32-bit machine or a 64-bit one set to IDE.
+    /// three on SATA, VirtIO block or NVMe (and always three on Arm64, which ignores `disk_controller`),
+    /// and one on the IDE ports of a 32-bit machine or a 64-bit x86 machine set to IDE.
     pub fn data_disk_limit(&self) -> usize {
-        if self.config.legacy_pc() { 1 } else { 3 }
+        match self.config.architecture.resolved() {
+            Architecture::X86 => 1,
+            Architecture::X86_64 if self.config.disk_controller == DiskController::Ide => 1,
+            _ => 3,
+        }
+    }
+
+    /// Validate this machine's own definition, disk, forwards, shares, data disks and IDs
+    /// without requiring the full library's network registry.
+    pub fn validate_standalone(&self) -> Result<(), Invalid> {
+        self.config.validate()?;
+        self.validate_disk()?;
+        self.validate_forwards()?;
+        self.validate_shares()?;
+        self.validate_data_disks()?;
+        let mut disks = HashSet::new();
+        if self
+            .disk
+            .iter()
+            .map(|d| d.id)
+            .chain(self.data_disks.iter().map(|d| d.id))
+            .any(|id| id.is_nil() || !disks.insert(id))
+        {
+            return Err(Invalid::DiskIdentity);
+        }
+        if self.id.is_nil() {
+            return Err(Invalid::Identity);
+        }
+        Ok(())
     }
 
     fn validate_data_disks(&self) -> Result<(), Invalid> {
@@ -894,18 +1362,33 @@ impl Machine {
 #[serde(deny_unknown_fields)]
 pub struct Library {
     pub machines: Vec<Machine>,
+    /// Named virtual networks shared by machines in this library. Omitted while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<VirtualNetwork>,
 }
 
 impl Library {
+    /// Look up a named virtual network case-insensitively.
+    pub fn network(&self, name: &str) -> Option<&VirtualNetwork> {
+        self.networks.iter().find(|net| net.name.eq_ignore_ascii_case(name))
+    }
+
     pub fn validate(&self) -> Result<(), Invalid> {
         if self.machines.len() > 1024 {
             return Err(Invalid::Full);
         }
+        VirtualNetwork::validate_all(&self.networks)?;
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         let mut disks = HashSet::new();
         for machine in &self.machines {
             machine.config.validate()?;
+            if machine.config.network == Network::Named && self.network(&machine.config.virtual_network).is_none() {
+                return Err(Invalid::VirtualNetwork(format!(
+                    "Virtual network {} does not exist in this library",
+                    machine.config.virtual_network
+                )));
+            }
             machine.validate_disk()?;
             machine.validate_forwards()?;
             machine.validate_shares()?;
@@ -965,7 +1448,7 @@ mod tests {
             created: None,
         };
         let long = "x".repeat(80);
-        let mut library = Library { machines: vec![named("RT"), named(&long)] };
+        let mut library = Library { machines: vec![named("RT"), named(&long)], ..Default::default() };
         assert_eq!(library.free_name("Lab"), "Lab", "a free name is kept");
         for wanted in ["RT", "rt", " RT ", long.as_str()] {
             for _ in 0..3 {
@@ -1028,6 +1511,68 @@ mod tests {
     }
 
     #[test]
+    fn vram_budget_is_absent_when_default_bounded_by_adapter_and_preserved_in_snapshots() {
+        let mut config = Definition { name: "Lab".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("vram_mib"), "{untouched}");
+        config.vram_mib = Some(512);
+        assert!(config.validate().is_ok());
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"vram_mib\":512"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+
+        let snap = SnapshotHardware::from_definition(&config);
+        let mut restored = Definition::default();
+        snap.apply_to(&mut restored);
+        assert_eq!(restored.vram_mib, Some(512));
+
+        // Non-powers of two and out-of-range budgets fail validation.
+        for bad in [0, 8, 48, 300, 8192] {
+            let invalid = Definition { vram_mib: Some(bad), ..config.clone() };
+            assert!(matches!(invalid.validate(), Err(Invalid::Vram(_))), "{bad}");
+        }
+        // Standard VGA and 32-bit Auto cap VRAM at 256 MiB.
+        assert!(Definition { display: DisplayAdapter::Vga, vram_mib: Some(256), ..config.clone() }.validate().is_ok());
+        assert!(matches!(
+            Definition { display: DisplayAdapter::Vga, vram_mib: Some(512), ..config.clone() }.validate(),
+            Err(Invalid::Vram(_))
+        ));
+        assert!(matches!(
+            Definition { architecture: Architecture::X86, vram_mib: Some(512), ..config }.validate(),
+            Err(Invalid::Vram(_))
+        ));
+    }
+
+    #[test]
+    fn microphone_is_opt_in_requires_sound_and_never_re_enables_from_snapshots() {
+        let mut config = Definition { name: "Lab".into(), ..Default::default() };
+        let untouched = serde_json::to_string(&config).unwrap();
+        assert!(!untouched.contains("microphone"), "{untouched}");
+
+        let bad = Definition { microphone: true, ..config.clone() };
+        assert!(matches!(bad.validate(), Err(Invalid::Microphone)));
+
+        config.sound = true;
+        config.microphone = true;
+        config.validate().unwrap();
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("\"microphone\":true"), "{saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+
+        // Restoring a snapshot with sound on never re-enables a revoked microphone.
+        let with_sound = SnapshotHardware::from_definition(&config);
+        let mut revoked = Definition { name: "Lab".into(), sound: true, microphone: false, ..Default::default() };
+        with_sound.apply_to(&mut revoked);
+        assert!(revoked.sound && !revoked.microphone);
+
+        // Restoring a snapshot with sound off clears microphone so the definition stays valid.
+        let no_sound = SnapshotHardware::from_definition(&Definition { sound: false, ..Default::default() });
+        no_sound.apply_to(&mut config);
+        assert!(!config.sound && !config.microphone);
+        config.validate().unwrap();
+    }
+
+    #[test]
     fn automatic_snapshots_are_absent_while_off_and_bounded() {
         let mut config = Definition { name: "Lab".into(), ..Default::default() };
         let untouched = serde_json::to_string(&config).unwrap();
@@ -1081,32 +1626,124 @@ mod tests {
         let mut config = Definition { cpus: 4, ..Default::default() };
         let untouched = serde_json::to_string(&config).unwrap();
         assert!(!untouched.contains("processor"), "{untouched}");
+        assert!(!untouched.contains("cpu_priority") && !untouched.contains("cpu_affinity"), "{untouched}");
         assert_eq!(serde_json::from_str::<Definition>(&untouched).unwrap(), config);
-        config.processor = Processor { sockets: 2, nested: Some(false), model: CpuModel::Baseline };
+        config.processor =
+            Processor { sockets: 2, threads: 2, nested: Some(false), model: CpuModel::Baseline, mitigations: false };
+        config.cpu_priority = CpuPriority::Low;
+        config.cpu_affinity = vec![0, 1, 2, 3, 6];
         let saved = serde_json::to_string(&config).unwrap();
-        assert!(saved.contains(r#""processor":{"sockets":2,"nested":false,"model":"baseline"}"#), "{saved}");
+        assert!(
+            saved.contains(r#""processor":{"sockets":2,"threads":2,"nested":false,"model":"baseline"}"#),
+            "{saved}"
+        );
+        assert!(
+            saved.contains(r#""cpu_priority":"low""#) && saved.contains(r#""cpu_affinity":[0,1,2,3,6]"#),
+            "{saved}"
+        );
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
+        config.processor =
+            Processor { sockets: 1, threads: 1, nested: None, model: CpuModel::HostModel, mitigations: true };
+        let host_model_saved = serde_json::to_string(&config).unwrap();
+        assert!(host_model_saved.contains(r#""model":"host-model","mitigations":true"#), "{host_model_saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&host_model_saved).unwrap(), config);
+        config.processor = Processor { model: CpuModel::Named("Skylake-Client-v4".into()), ..Default::default() };
+        let named_saved = serde_json::to_string(&config).unwrap();
+        assert!(named_saved.contains(r#""model":"Skylake-Client-v4""#), "{named_saved}");
+        assert_eq!(serde_json::from_str::<Definition>(&named_saved).unwrap(), config);
+        assert!("host,+vmx".parse::<CpuModel>().is_err());
+        assert!("bad name".parse::<CpuModel>().is_err());
+        assert!("host-model".parse::<CpuModel>().unwrap() == CpuModel::HostModel);
+        assert!("Skylake-Client-v4".parse::<CpuModel>().unwrap() == CpuModel::Named("Skylake-Client-v4".into()));
         config.processor = Processor { nested: Some(true), ..Default::default() };
         assert!(serde_json::to_string(&config).unwrap().contains(r#""processor":{"nested":true}"#));
-        let unknown = untouched.replacen('{', "{\"processor\":{\"threads\":2},", 1);
+        let unknown = untouched.replacen('{', "{\"processor\":{\"bogus\":2},", 1);
         assert!(serde_json::from_str::<Definition>(&unknown).is_err());
+
+        // Machine type validation and device compatibility.
+        let mut mt = Definition { name: "Lab".into(), architecture: Architecture::X86_64, ..Default::default() };
+        assert!(!serde_json::to_string(&mt).unwrap().contains("machine_type"));
+        mt.machine_type = MachineType::Q35;
+        assert!(mt.validate().is_ok() && !mt.legacy_pc());
+        assert!(serde_json::to_string(&mt).unwrap().contains(r#""machine_type":"q35""#));
+        mt.disk_controller = DiskController::Ide;
+        assert!(matches!(mt.validate(), Err(Invalid::MachineType(_))));
+        mt.machine_type = MachineType::Pc;
+        assert!(mt.validate().is_ok() && mt.legacy_pc());
+        mt.disk_controller = DiskController::Virtio;
+        assert!(mt.validate().is_ok() && mt.legacy_pc());
+        mt.disk_controller = DiskController::Sata;
+        assert!(matches!(mt.validate(), Err(Invalid::MachineType(_))));
+        mt.disk_controller = DiskController::Virtio;
+        mt.firmware = Firmware::Uefi;
+        mt.secure_boot = SecureBoot::Capable;
+        assert!(matches!(mt.validate(), Err(Invalid::SecureBoot)));
+        mt.machine_type = MachineType::Q35;
+        assert!(mt.validate().is_ok());
+        assert!(matches!(
+            Definition {
+                name: "Old".into(),
+                architecture: Architecture::X86,
+                machine_type: MachineType::Q35,
+                ..Default::default()
+            }
+            .validate(),
+            Err(Invalid::MachineType(_))
+        ));
+        assert!(matches!(
+            Definition {
+                name: "Arm".into(),
+                architecture: Architecture::Aarch64,
+                machine_type: MachineType::Pc,
+                ..Default::default()
+            }
+            .validate(),
+            Err(Invalid::MachineType(_))
+        ));
     }
 
     #[test]
     fn sockets_must_divide_the_cpu_count() {
-        let with = |cpus, sockets| {
+        let with = |cpus, sockets, threads| {
             Definition {
                 name: "a".into(),
                 cpus,
-                processor: Processor { sockets, ..Default::default() },
+                processor: Processor { sockets, threads, ..Default::default() },
                 ..Default::default()
             }
             .validate()
         };
-        assert!(with(4, 2).is_ok() && with(4, 4).is_ok() && with(1, 1).is_ok());
-        for (cpus, sockets) in [(4, 3), (2, 4), (4, 0)] {
-            assert!(matches!(with(cpus, sockets), Err(Invalid::Topology)), "{cpus} {sockets}");
+        assert!(with(4, 2, 1).is_ok() && with(4, 2, 2).is_ok() && with(4, 1, 2).is_ok() && with(1, 1, 1).is_ok());
+        for (cpus, sockets, threads) in [(4, 3, 1), (2, 4, 1), (4, 0, 1), (4, 1, 0), (4, 1, 3), (3, 1, 2)] {
+            assert!(matches!(with(cpus, sockets, threads), Err(Invalid::Topology)), "{cpus} {sockets} {threads}");
         }
+    }
+
+    #[test]
+    fn cpu_affinity_parsing_formatting_and_validation() {
+        assert_eq!(parse_cpu_affinity("").unwrap(), Vec::<u16>::new());
+        assert_eq!(parse_cpu_affinity("auto").unwrap(), Vec::<u16>::new());
+        assert_eq!(parse_cpu_affinity("NONE").unwrap(), Vec::<u16>::new());
+        assert_eq!(parse_cpu_affinity("6, 0-3, 2").unwrap(), vec![0, 1, 2, 3, 6]);
+        assert_eq!(format_cpu_affinity(&[0, 1, 2, 3, 6]), "0-3,6");
+        assert_eq!(format_cpu_affinity(&[2]), "2");
+        assert_eq!(format_cpu_affinity(&[]), "");
+        for bad in ["3-1", "0,,2", "abc", "0-5000", "4096", "0-300"] {
+            assert!(parse_cpu_affinity(bad).is_err(), "{bad}");
+        }
+        assert!(Definition { name: "a".into(), cpu_affinity: vec![0, 2, 3], ..Default::default() }.validate().is_ok());
+        for bad in [vec![2, 1], vec![1, 1], vec![4096], (0..=256).collect()] {
+            assert!(
+                matches!(
+                    Definition { name: "a".into(), cpu_affinity: bad.clone(), ..Default::default() }.validate(),
+                    Err(Invalid::CpuAffinity)
+                ),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(CpuPriority::Normal.nice_increment(), None);
+        assert_eq!(CpuPriority::Low.nice_increment(), Some(10));
+        assert_eq!(CpuPriority::Idle.nice_increment(), Some(19));
     }
 
     #[test]
@@ -1138,7 +1775,7 @@ mod tests {
             data_disks: vec![],
             created: None,
         };
-        let check = |machine: &Machine| Library { machines: vec![machine.clone()] }.validate();
+        let check = |machine: &Machine| Library { machines: vec![machine.clone()], ..Default::default() }.validate();
         let untouched = serde_json::to_string(&machine).unwrap();
         assert!(!untouched.contains("data_disks"), "{untouched}");
         assert_eq!(serde_json::from_str::<Machine>(&untouched).unwrap(), machine);
@@ -1233,6 +1870,28 @@ mod tests {
     }
 
     #[test]
+    fn ac97_is_opt_in_and_restored_from_snapshot_hardware() {
+        let mut config = Definition { sound_model: SoundModel::Ac97, ..Default::default() };
+        assert!(!config.wants_ac97());
+        config.sound = true;
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["sound"], true);
+        assert_eq!(value["sound_model"], "ac97");
+        assert_eq!(serde_json::from_value::<Definition>(value).unwrap(), config);
+        let saved = serde_json::to_value(SnapshotHardware::from_definition(&config)).unwrap();
+        assert_eq!(saved["sound_model"], "ac97");
+        let hardware: SnapshotHardware = serde_json::from_value(saved.clone()).unwrap();
+        let mut restored = Definition::default();
+        hardware.apply_to(&mut restored);
+        assert!(restored.wants_ac97());
+        let mut old = saved;
+        old.as_object_mut().unwrap().remove("sound_model");
+        let hardware: SnapshotHardware = serde_json::from_value(old).unwrap();
+        hardware.apply_to(&mut restored);
+        assert!(restored.sound && !restored.wants_ac97());
+    }
+
+    #[test]
     fn memory_options_are_off_and_absent_until_chosen() {
         let mut config = Definition::default();
         let untouched = serde_json::to_string(&config).unwrap();
@@ -1270,9 +1929,25 @@ mod tests {
             ("FreeBSD", true),
             ("Windows 11", true),
             ("Windows 10", true),
+            ("Windows 10 1809", true),
+            ("Windows 11 24H2", true),
             ("Windows Server", true),
+            ("Windows Server 2016", true),
+            ("Windows Server 2022", true),
+            // An update is not a release, also when its number is split by a letter.
+            ("Windows Server, version 23H2", true),
+            ("Windows Server 20H2", true),
             ("Windows XP", false),
+            ("Windows XP 64-bit", false),
+            ("Windows 7 SP1 build 7601", false),
             ("Windows 98", false),
+            // A release number that only contains 10 or 11, and server editions older than Windows 10.
+            ("Windows 3.11", false),
+            ("Windows for Workgroups 3.11", false),
+            ("Windows NT 4.0 Server", false),
+            ("Windows 2000 Server", false),
+            ("Windows Server 2003", false),
+            ("Windows Server 2012R2", false),
             ("ReactOS", false),
             ("FreeDOS", false),
             ("MS-DOS", false),
@@ -1321,16 +1996,33 @@ mod tests {
     fn power_settings_are_absent_until_chosen_and_unknown_clocks_fail_closed() {
         let mut config = Definition::default();
         let untouched = serde_json::to_string(&config).unwrap();
-        for field in ["autostart", "clock", "keep_running_on_close"] {
+        for field in ["autostart", "clock", "keep_running_on_close", "host_sleep", "idle_pause_minutes"] {
             assert!(!untouched.contains(field), "{untouched}");
         }
+        config.name = "Lab".into();
         config.autostart = true;
         config.clock = Clock::Local;
         config.keep_running_on_close = true;
+        config.host_sleep = HostSleep::Pause;
+        config.idle_pause_minutes = Some(30);
+        config.validate().unwrap();
         let saved = serde_json::to_string(&config).unwrap();
-        assert!(saved.contains(r#""autostart":true,"clock":"local","keep_running_on_close":true"#), "{saved}");
+        assert!(
+            saved.contains(
+                r#""autostart":true,"clock":"local","keep_running_on_close":true,"host_sleep":"pause","idle_pause_minutes":30"#
+            ),
+            "{saved}"
+        );
+        assert_eq!("keep-running".parse::<HostSleep>(), Ok(HostSleep::KeepRunning));
+        assert_eq!("keep_running".parse::<HostSleep>(), Ok(HostSleep::KeepRunning));
+        assert_eq!("pause".parse::<HostSleep>(), Ok(HostSleep::Pause));
+        assert!("power-off".parse::<HostSleep>().is_err());
         assert_eq!(serde_json::from_str::<Definition>(&saved).unwrap(), config);
         assert!(serde_json::from_str::<Definition>(&untouched.replacen('{', "{\"clock\":\"guest\",", 1)).is_err());
+        for bad in [0, Definition::MAX_IDLE_PAUSE_MINUTES + 1] {
+            let bad_cfg = Definition { name: "Lab".into(), idle_pause_minutes: Some(bad), ..Definition::default() };
+            assert!(matches!(bad_cfg.validate(), Err(Invalid::IdlePauseMinutes)), "{bad}");
+        }
         assert_eq!("local".parse(), Ok(Clock::Local));
     }
 
@@ -1386,5 +2078,45 @@ mod tests {
         assert_eq!(Auto.resolved(X86_64), Virtio);
         assert_eq!(Vga.resolved(X86_64), Vga);
         assert_eq!(Virtio.resolved(X86), Virtio);
+    }
+
+    #[test]
+    fn cpu_affinity_limit_counts_distinct_cpus_after_deduplication() {
+        let with_leading_dup = parse_cpu_affinity("0,0-255").unwrap();
+        let with_trailing_dup = parse_cpu_affinity("0-255,0").unwrap();
+        assert_eq!(with_leading_dup.len(), Definition::MAX_CPU_AFFINITY);
+        assert_eq!(with_leading_dup, with_trailing_dup);
+        assert!(parse_cpu_affinity("0-256").is_err());
+        assert!(parse_cpu_affinity("0-255,256").is_err());
+    }
+
+    #[test]
+    fn arm64_keeps_three_data_disks_even_when_ide_controller_is_saved() {
+        let arm_ide = Machine {
+            id: MachineId::new_v4(),
+            config: Definition {
+                name: "ArmLab".into(),
+                architecture: Architecture::Aarch64,
+                firmware: Firmware::Uefi,
+                disk_controller: DiskController::Ide,
+                ..Default::default()
+            },
+            disk: Some(Disk {
+                id: MachineId::new_v4(),
+                gib: 30,
+                architecture: Architecture::Aarch64,
+                firmware: Firmware::Uefi,
+            }),
+            forwards: vec![],
+            shares: vec![],
+            data_disks: vec![
+                DataDisk { id: MachineId::new_v4(), gib: 1 },
+                DataDisk { id: MachineId::new_v4(), gib: 2 },
+                DataDisk { id: MachineId::new_v4(), gib: 3 },
+            ],
+            created: None,
+        };
+        assert_eq!(arm_ide.data_disk_limit(), 3);
+        Library { machines: vec![arm_ide], networks: vec![] }.validate().unwrap();
     }
 }

@@ -8,6 +8,7 @@ use craft_jsonrpc::{LineError, read_line};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -118,7 +119,8 @@ pub fn request(destination: &Destination, ssh_config: Option<&Path>, operation: 
 /// probed to find out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// SSH did not reach the host or was not let in. Nothing ran there.
+    /// SSH could not connect or the SSH connection ended unexpectedly (exit status 255).
+    /// Specific variants identify pre-connect failures; `Connect::Unknown` also covers a dropped session.
     Connect(Connect),
     /// SSH connected, but the host refused the BoxCraft provider subsystem.
     NoSubsystem,
@@ -191,7 +193,9 @@ impl RemoteError {
                     "{destination} did not accept the SSH login (permission denied). Check the account and key in your SSH configuration."
                 ),
                 Connect::TimedOut => format!("The SSH connection to {destination} timed out."),
-                Connect::Unknown => format!("SSH could not connect to {destination}."),
+                Connect::Unknown => format!(
+                    "The SSH connection to {destination} failed or ended unexpectedly. The request outcome is unknown; check status before retrying a control."
+                ),
             },
             Failure::NoProvider => format!(
                 "{destination} has no BoxCraft provider. Register the boxcraft-provider subsystem on it: see Set up the host in docs/REMOTE.md."
@@ -433,7 +437,7 @@ fn exchange(
         execute(
             req.command,
             library,
-            Permissions { power: allow_power, preview: false, input: false },
+            Permissions { power: allow_power, preview: false, input: false, machines: None },
             Lifetime::SingleRequest,
         )
     })();
@@ -455,11 +459,37 @@ pub enum Lifetime {
 }
 
 /// Independently scoped server grants for remote operations. All grants default to off.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Permissions {
     pub power: bool,
     pub preview: bool,
     pub input: bool,
+    /// When `Some`, restrict inventory listing and every machine-targeted operation to only the
+    /// listed machine UUIDs. `None` allows all machines in the library.
+    pub machines: Option<BTreeSet<MachineId>>,
+}
+
+impl Permissions {
+    /// Whether this credential may inspect or control `id`.
+    pub fn allows_machine(&self, id: MachineId) -> bool {
+        self.machines.as_ref().is_none_or(|allowed| allowed.contains(&id))
+    }
+}
+
+fn operation_machine(operation: &Operation) -> Option<MachineId> {
+    match operation {
+        Operation::Host {} | Operation::List {} => None,
+        Operation::Status { id }
+        | Operation::Preview { id, .. }
+        | Operation::Key { id, .. }
+        | Operation::TypeText { id, .. }
+        | Operation::Click { id, .. }
+        | Operation::Drag { id, .. }
+        | Operation::Scroll { id, .. }
+        | Operation::ReleaseKeys { id }
+        | Operation::Start { id }
+        | Operation::Power { id, .. } => Some(*id),
+    }
 }
 
 fn managed_provider(os: &str, arch: &str) -> bool {
@@ -476,6 +506,11 @@ pub fn execute(
     permissions: Permissions,
     lifetime: Lifetime,
 ) -> Result<Value, Error> {
+    if let Some(id) = operation_machine(&operation)
+        && !permissions.allows_machine(id)
+    {
+        return Err("This credential is not authorized for that machine.".into());
+    }
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let managed_state = managed_provider(os, arch);
     let power_enabled = provider_power(os, arch, lifetime, permissions.power);
@@ -487,7 +522,7 @@ pub fn execute(
             let host = Host::probe();
             let start_from_disk =
                 power_enabled && matches!(host.status, Status::Available { .. } | Status::NativeReady);
-            Ok(json!({
+            let mut report = json!({
                 "host": host,
                 "operations": {
                     "list": true,
@@ -500,9 +535,18 @@ pub fn execute(
                     "input": input_enabled,
                     "interactive_console": interactive_console,
                 },
-            }))
+            });
+            if let Some(allowed) = &permissions.machines {
+                report["scoped_machines"] = json!(allowed.len());
+            }
+            Ok(report)
         }
-        Operation::List {} => Ok(json!(Manager::open(library)?.machines())),
+        Operation::List {} => {
+            let manager = Manager::open(library)?;
+            let machines: Vec<_> =
+                manager.machines().iter().filter(|machine| permissions.allows_machine(machine.id)).collect();
+            Ok(json!(machines))
+        }
         Operation::Status { id } => {
             let manager = Manager::open(library)?;
             let machine = manager.get(id)?;
@@ -521,6 +565,7 @@ pub fn execute(
         Operation::Key { .. }
         | Operation::TypeText { .. }
         | Operation::Click { .. }
+        | Operation::Drag { .. }
         | Operation::Scroll { .. }
         | Operation::ReleaseKeys { .. }
             if !input_enabled =>
@@ -553,6 +598,13 @@ pub fn execute(
             manager.get(id)?;
             manager.click(id, x, y, button, count)?;
             Ok(json!({"id": id, "x": x, "y": y, "count": count}))
+        }
+        Operation::Drag { id, from_x, from_y, to_x, to_y } => {
+            boxcraft_remote::validate_remote_drag(from_x, from_y, to_x, to_y)?;
+            let manager = Manager::open(library)?;
+            manager.get(id)?;
+            manager.drag(id, (from_x, from_y), (to_x, to_y))?;
+            Ok(json!({"id": id, "from_x": from_x, "from_y": from_y, "to_x": to_x, "to_y": to_y}))
         }
         Operation::Scroll { id, x, y, notches } => {
             boxcraft_remote::validate_remote_scroll(notches)?;
@@ -639,7 +691,7 @@ mod tests {
         let persistent = execute(
             Operation::Host {},
             use_library(),
-            Permissions { power: true, preview: false, input: false },
+            Permissions { power: true, ..Default::default() },
             Lifetime::Persistent,
         )
         .unwrap();
@@ -651,7 +703,7 @@ mod tests {
         let preview = execute(
             Operation::Host {},
             use_library(),
-            Permissions { power: false, preview: true, input: false },
+            Permissions { preview: true, ..Default::default() },
             Lifetime::Persistent,
         )
         .unwrap();
@@ -664,7 +716,7 @@ mod tests {
             execute(
                 Operation::Preview { id, if_none_match: None },
                 use_library(),
-                Permissions { power: true, preview: false, input: true },
+                Permissions { power: true, preview: false, input: true, machines: None },
                 Lifetime::Persistent,
             )
             .is_err()
@@ -673,7 +725,7 @@ mod tests {
         let input_only = execute(
             Operation::Host {},
             use_library(),
-            Permissions { power: false, preview: false, input: true },
+            Permissions { input: true, ..Default::default() },
             Lifetime::Persistent,
         )
         .unwrap();
@@ -683,7 +735,7 @@ mod tests {
         let console = execute(
             Operation::Host {},
             use_library(),
-            Permissions { power: false, preview: true, input: true },
+            Permissions { preview: true, input: true, ..Default::default() },
             Lifetime::Persistent,
         )
         .unwrap();
@@ -693,6 +745,7 @@ mod tests {
             Operation::Key { id, key: "enter".into(), confirm: false },
             Operation::TypeText { id, text: "hi".into() },
             Operation::Click { id, x: 1, y: 1, button: RemotePointerButton::Left, count: 1 },
+            Operation::Drag { id, from_x: 1, from_y: 1, to_x: 10, to_y: 10 },
             Operation::Scroll { id, x: 1, y: 1, notches: 1 },
             Operation::ReleaseKeys { id },
         ] {
@@ -700,7 +753,7 @@ mod tests {
                 execute(
                     op,
                     use_library(),
-                    Permissions { power: true, preview: true, input: false },
+                    Permissions { power: true, preview: true, input: false, machines: None },
                     Lifetime::Persistent,
                 )
                 .unwrap_err()
@@ -710,12 +763,12 @@ mod tests {
         }
         // Invalid input bounds and unconfirmed Ctrl+Alt+Delete fail before touching a running guest.
         if supported {
-            let input_perms = Permissions { power: false, preview: false, input: true };
+            let input_perms = Permissions { input: true, ..Default::default() };
             assert!(
                 execute(
                     Operation::Key { id, key: "ctrl+alt+delete".into(), confirm: false },
                     use_library(),
-                    input_perms,
+                    input_perms.clone(),
                     Lifetime::Persistent,
                 )
                 .unwrap_err()
@@ -726,7 +779,7 @@ mod tests {
                 execute(
                     Operation::TypeText { id, text: "a".repeat(300) },
                     use_library(),
-                    input_perms,
+                    input_perms.clone(),
                     Lifetime::Persistent,
                 )
                 .is_err()
@@ -735,7 +788,16 @@ mod tests {
                 execute(
                     Operation::Click { id, x: 0, y: 0, button: RemotePointerButton::Left, count: 0 },
                     use_library(),
-                    input_perms,
+                    input_perms.clone(),
+                    Lifetime::Persistent,
+                )
+                .is_err()
+            );
+            assert!(
+                execute(
+                    Operation::Drag { id, from_x: 5, from_y: 5, to_x: 5, to_y: 5 },
+                    use_library(),
+                    input_perms.clone(),
                     Lifetime::Persistent,
                 )
                 .is_err()
@@ -759,6 +821,52 @@ mod tests {
                 .unwrap_err()
                 .contains("not enabled")
         );
+    }
+
+    #[test]
+    fn machine_scoped_permissions_filter_inventory_and_deny_other_machines() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("library.json");
+        let mut manager = Manager::open(Some(path.clone())).unwrap();
+        let id_a =
+            manager.create(boxcraft_engine::Definition { name: "Allowed".into(), ..Default::default() }).unwrap();
+        let id_b = manager.create(boxcraft_engine::Definition { name: "Hidden".into(), ..Default::default() }).unwrap();
+        let unknown = MachineId::new_v4();
+
+        let scoped = Permissions { power: true, preview: true, input: true, machines: Some(BTreeSet::from([id_a])) };
+
+        let host = execute(Operation::Host {}, Some(path.clone()), scoped.clone(), Lifetime::Persistent).unwrap();
+        assert_eq!(host["scoped_machines"], 1);
+
+        let list = execute(Operation::List {}, Some(path.clone()), scoped.clone(), Lifetime::Persistent).unwrap();
+        let machines = list.as_array().unwrap();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0]["id"], json!(id_a));
+
+        // Allowed machine status succeeds.
+        let status =
+            execute(Operation::Status { id: id_a }, Some(path.clone()), scoped.clone(), Lifetime::Persistent).unwrap();
+        assert_eq!(status["id"], json!(id_a));
+
+        // Every machine-targeted operation on id_b or an unknown UUID is refused with the same scope error.
+        for target in [id_b, unknown] {
+            for op in [
+                Operation::Status { id: target },
+                Operation::Preview { id: target, if_none_match: None },
+                Operation::Key { id: target, key: "enter".into(), confirm: false },
+                Operation::TypeText { id: target, text: "hi".into() },
+                Operation::Click { id: target, x: 1, y: 1, button: RemotePointerButton::Left, count: 1 },
+                Operation::Drag { id: target, from_x: 1, from_y: 1, to_x: 10, to_y: 10 },
+                Operation::Scroll { id: target, x: 1, y: 1, notches: 1 },
+                Operation::ReleaseKeys { id: target },
+                Operation::Start { id: target },
+                Operation::Power { id: target, action: Power::Shutdown, confirm: false },
+            ] {
+                let err =
+                    execute(op, Some(path.clone()), scoped.clone(), Lifetime::Persistent).unwrap_err().to_string();
+                assert!(err.contains("not authorized for that machine"), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -831,6 +939,26 @@ mod tests {
         let (kind, message, kept) = fake("subsystem request failed on channel 0", 255);
         assert_eq!(kind, Some(Failure::NoSubsystem));
         assert!(!message.contains("channel") && kept.contains("channel"), "{message}");
+        // A dropped session after a mutation must not claim SSH could not connect.
+        let mut drop_cmd = Command::new("sh");
+        drop_cmd
+            .args(["-c", "cat >/dev/null; printf 'Connection to 192.0.2.4 closed by remote host.\\n' >&2; exit 255"]);
+        let dropped = transact_client(
+            &mut drop_cmd,
+            "lab",
+            Operation::Start { id: MachineId::new_v4() },
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        let drop_msg = dropped.to_string();
+        assert_eq!(failure(&*dropped), Some(Failure::Connect(Connect::Unknown)));
+        assert!(!drop_msg.to_ascii_lowercase().contains("could not connect"), "{drop_msg}");
+        assert!(drop_msg.contains("outcome is unknown") && drop_msg.contains("check status"), "{drop_msg}");
+        assert!(diagnostics(&*dropped).contains("closed by remote host"));
+        // Pre-connect refusals still name the connection refusal directly.
+        let (kind, message, _) = fake("ssh: connect to host lab port 22: Connection refused", 255);
+        assert_eq!(kind, Some(Failure::Connect(Connect::Refused)));
+        assert!(message.contains("refused the SSH connection"), "{message}");
     }
 
     #[test]

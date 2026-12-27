@@ -2,7 +2,10 @@
 //! their limits and the file belong to the engine, so `boxcraft-cli preferences` shows and changes the
 //! same ones. A change is saved as it is made.
 use super::{Desktop, Pick, action, caption, gaps, heading, section};
-use boxcraft_engine::{Control, Definition, Manager, Network, OnClose, PreferenceStore, Preferences};
+use boxcraft_engine::{
+    ConsoleReleaseShortcut, ConsoleScaling, Control, Definition, Manager, Network, OnClose, PreferenceStore,
+    Preferences,
+};
 use craft_dialogs::FileDialog;
 use craft_theme::Variant;
 use craft_theme::variant::Tone;
@@ -265,11 +268,14 @@ impl Desktop {
         let preferences = self.preferences.get();
         let rules = crate::console::Rules {
             click_captures: preferences.console.capture_on_click,
+            release_shortcut: preferences.console.release_shortcut,
             ask_before_reset: preferences.asks_before(&Control::Reset),
             ask_before_power_off: preferences.asks_before(&Control::PowerOff),
         };
         for running in self.session.iter_mut().chain(&mut self.parked) {
             running.rules = rules;
+            running.idle_pause_minutes =
+                self.manager.get(running.id).ok().and_then(|machine| machine.config.idle_pause_minutes);
         }
     }
 
@@ -362,6 +368,11 @@ impl Desktop {
                         "Off by default: BoxCraft contacts no service unless you ask. With this on, every start asks GitHub for the newest release and says nothing unless there is one. Help → Check for Updates… works either way.",
                     );
                 }
+                ui.add_space(gaps(ui).section);
+                section(ui, "Machine settings");
+                Checkbox::new(Bind::bound(&mut draft.machine_settings.show_raw))
+                    .label("Show the Raw tab in machine settings")
+                    .show(ui);
                 ui.add_space(gaps(ui).section);
                 section(ui, "Library");
                 let open_now = self.manager.path().to_owned();
@@ -494,16 +505,45 @@ impl Desktop {
                     );
                 }
                 ui.add_space(gaps(ui).section);
+                section(ui, "Activity overview");
+                if cfg!(target_os = "linux") {
+                    Checkbox::new(Bind::bound(&mut draft.activity.show_list_cpu))
+                        .label("Show CPU graphs in the machine list")
+                        .show(ui);
+                }
+                let choices = boxcraft_engine::ActivityInterval::ALL.map(|choice| Entry::new(choice, choice.label()));
+                Field::new("Sample activity every")
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text("Applies to the activity overview and any CPU graphs in the machine list. Three seconds is the default; a longer interval takes fewer samples.".into()))
+                    .show(ui, |ui, _| {
+                        Segmented::new("Sample activity every", Bind::bound(&mut draft.activity.interval), &choices).show(ui)
+                    });
+                ui.add_space(gaps(ui).section);
                 section(ui, "Console");
+                let choices = ConsoleScaling::ALL.map(|choice| Entry::new(choice, choice.label()));
+                Field::new("Fit guest display to the window")
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text("Always is the default. When the display is not fitted, it shows at actual size. The console's View menu can override the preference for that machine until BoxCraft closes or you change the preference.".into()))
+                    .show(ui, |ui, _| {
+                        Segmented::new("Fit guest display to the window", Bind::bound(&mut draft.console.scaling), &choices).show(ui)
+                    });
                 Checkbox::new(Bind::bound(&mut draft.console.capture_on_click))
                     .label("Click the guest display to send it input")
                     .show(ui);
                 caption(
                     ui,
                     &crate::commands::host_keys(
-                        "On by default. Off: a click on the display does nothing until you press Ctrl+G, so a stray click cannot hand the keyboard and pointer to the guest. Ctrl+Alt releases them either way.",
+                        "On by default. Off: a click on the display does nothing until you press Ctrl+G, so a stray click cannot hand the keyboard and pointer to the guest.",
                     ),
                 );
+                let choices = ConsoleReleaseShortcut::ALL
+                    .map(|choice| Entry::new(choice, crate::commands::host_keys(choice.label())));
+                Field::new("Release input shortcut")
+                    .layout(FieldLayout::Above)
+                    .help(Help::Text("Hold these keys together to take the keyboard and pointer back from the guest, or to return from the serial terminal.".into()))
+                    .show(ui, |ui, _| {
+                        Segmented::new("Release input shortcut", Bind::bound(&mut draft.console.release_shortcut), &choices).show(ui)
+                    });
                 ui.add_space(gaps(ui).section);
                 section(ui, "Questions");
                 Checkbox::new(Bind::bound(&mut draft.confirmations.reset))
@@ -542,8 +582,16 @@ impl Desktop {
             (next, field) = (Ok(Preferences::default()), None);
         }
         let before = self.preferences.problem.clone();
-        if self.preferences.apply(next) && restore {
-            self.message = "Every preference is back at its default.".into();
+        if self.preferences.apply(next) {
+            let show_raw = self.preferences.get().machine_settings.show_raw;
+            if show_raw != current.machine_settings.show_raw
+                && let Some(editor) = &mut self.editor
+            {
+                editor.sync_raw_preference(&self.manager, show_raw);
+            }
+            if restore {
+                self.message = "Every preference is back at its default.".into();
+            }
         }
         self.preferences.field = if self.preferences.problem.is_empty() { None } else { field };
         // The general notice at the top announces itself. One under a field is read out here, once.
@@ -593,7 +641,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let library = folder.path().join("library.json");
         let mut manager = Manager::open(Some(library.clone())).unwrap();
-        manager.create(Definition { name: "Lab".into(), ..Default::default() }).unwrap();
+        manager.create(Definition { name: "Lab".into(), memory_mib: 512, ..Default::default() }).unwrap();
         let preferences = folder.path().join("preferences");
         std::fs::create_dir_all(&preferences).unwrap();
         if !config.is_empty() {
@@ -620,6 +668,169 @@ mod tests {
             .filter(|key| tree.is_disabled_key(*key))
             .filter_map(|key| tree.name_of(key).map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn raw_is_an_opt_in_settings_category_and_does_not_change_the_definition_on_open() {
+        for enabled in [false, true] {
+            let config = if enabled { "[machine_settings]\nshow_raw = true\n" } else { "" };
+            let (folder, app, mut fixture) = desktop(config);
+            let path = folder.path().join("library.json");
+            let before = std::fs::read(&path).unwrap();
+            {
+                let mut app = app.borrow_mut();
+                let desktop = app.0.as_mut().unwrap();
+                desktop.select(Some(desktop.manager.machines()[0].id));
+            }
+            fixture.settle();
+            click(&mut fixture, "Settings");
+            assert_eq!(fixture.by_label("Raw").is_some(), enabled);
+            if enabled {
+                click(&mut fixture, "Raw");
+                assert!(fixture.by_label("Machine definition (JSON)").is_some());
+                assert!(disabled(&fixture).iter().any(|name| name == "Save JSON"));
+            }
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
+    }
+
+    fn open_machine_settings(app: &Rc<RefCell<Late>>, fixture: &mut craft_ui::testing::Fixture) {
+        {
+            let mut app = app.borrow_mut();
+            let desktop = app.0.as_mut().unwrap();
+            desktop.select(Some(desktop.manager.machines()[0].id));
+        }
+        fixture.settle();
+        click(fixture, "Settings");
+    }
+
+    fn replace_raw_text(fixture: &mut craft_ui::testing::Fixture, text: &str) {
+        click(fixture, "Machine definition (JSON)");
+        fixture.chord(Chord::new(Mods::CMD, Key::A));
+        fixture.type_text(text);
+        fixture.settle();
+    }
+
+    #[test]
+    fn settings_review_raw_toggle_refreshes_an_open_editor_without_losing_its_draft() {
+        let (_folder, app, mut fixture) = desktop("[new_machines]\nmemory_mib = 512\n");
+        fixture.window(egui::vec2(1050., 1000.));
+        open_machine_settings(&app, &mut fixture);
+        assert!(fixture.by_label("Raw").is_none());
+        let toggle = |fixture: &mut craft_ui::testing::Fixture, show: bool| {
+            // Open Preferences over this Editor, without driving unrelated shortcut routing.
+            app.borrow_mut().0.as_mut().unwrap().open_preferences();
+            fixture.settle();
+            click(fixture, "Show the Raw tab in machine settings");
+            assert_eq!(app.borrow().0.as_ref().unwrap().preferences.get().machine_settings.show_raw, show);
+            click(fixture, "Back");
+            assert!(!app.borrow().0.as_ref().unwrap().preferences.open);
+        };
+        toggle(&mut fixture, true);
+        click(&mut fixture, "Raw");
+        let draft = {
+            let app = app.borrow();
+            let desktop = app.0.as_ref().unwrap();
+            desktop.manager.raw_config(desktop.selection.unwrap()).unwrap().replace("Lab", "JSON draft")
+        };
+        replace_raw_text(&mut fixture, &draft);
+        assert!(!disabled(&fixture).iter().any(|name| name == "Discard JSON changes"));
+        toggle(&mut fixture, false);
+        assert!(fixture.by_label("Raw").is_none());
+        assert!(fixture.by_label("Machine definition (JSON)").is_none());
+        toggle(&mut fixture, true);
+        click(&mut fixture, "Raw");
+        assert!(
+            !disabled(&fixture).iter().any(|name| name == "Discard JSON changes"),
+            "the draft survived hiding the tab"
+        );
+    }
+
+    #[test]
+    fn settings_review_saving_the_form_cannot_discard_unrelated_json_edits() {
+        let (_folder, app, mut fixture) = desktop("[machine_settings]\nshow_raw = true\n");
+        fixture.window(egui::vec2(1050., 1000.));
+        open_machine_settings(&app, &mut fixture);
+        click(&mut fixture, "Name");
+        fixture.chord(Chord::new(Mods::CMD, Key::A));
+        fixture.type_text("Form draft");
+        fixture.settle();
+        click(&mut fixture, "Raw");
+        let draft = {
+            let app = app.borrow();
+            let desktop = app.0.as_ref().unwrap();
+            desktop.manager.raw_config(desktop.selection.unwrap()).unwrap().replace("Lab", "JSON draft")
+        };
+        replace_raw_text(&mut fixture, &draft);
+        assert!(disabled(&fixture).iter().any(|name| name == "Save JSON"));
+        assert!(!disabled(&fixture).iter().any(|name| name == "Discard JSON changes"));
+        click(&mut fixture, "General");
+        assert!(disabled(&fixture).iter().any(|name| name == "Save changes"));
+        click(&mut fixture, "Save changes");
+        {
+            let app = app.borrow();
+            let desktop = app.0.as_ref().unwrap();
+            assert!(desktop.editor.is_some(), "the ordinary save cannot close Settings and lose the JSON draft");
+            assert_eq!(desktop.manager.machines()[0].config.name, "Lab");
+        }
+        click(&mut fixture, "Raw");
+        assert!(!disabled(&fixture).iter().any(|name| name == "Discard JSON changes"));
+        click(&mut fixture, "Discard JSON changes");
+        click(&mut fixture, "General");
+        click(&mut fixture, "Save changes");
+        let app = app.borrow();
+        assert_eq!(app.0.as_ref().unwrap().manager.machines()[0].config.name, "Form draft");
+    }
+
+    #[test]
+    fn settings_review_explicit_default_guest_agent_does_not_block_json_save() {
+        let (_folder, app, mut fixture) = desktop("[machine_settings]\nshow_raw = true\n");
+        let draft = {
+            let mut app = app.borrow_mut();
+            let desktop = app.0.as_mut().unwrap();
+            let machine = &desktop.manager.machines()[0];
+            let id = machine.id;
+            let mut config = machine.config.clone();
+            config.guest_agent = Some(boxcraft_engine::agent_by_default(&config.guest));
+            config.notes = "Notes with trailing newline\n".into();
+            desktop.manager.update(id, config).unwrap();
+            assert!(desktop.manager.get(id).unwrap().config.guest_agent.is_some());
+            desktop.manager.raw_config(id).unwrap().replace("Lab", "JSON draft")
+        };
+        open_machine_settings(&app, &mut fixture);
+        click(&mut fixture, "Raw");
+        replace_raw_text(&mut fixture, &draft);
+        assert!(fixture.by_label("Save JSON").is_some());
+        assert!(!disabled(&fixture).iter().any(|name| name == "Discard JSON changes"));
+        assert!(
+            !disabled(&fixture).iter().any(|name| name == "Save JSON"),
+            "the untouched form does not block JSON save"
+        );
+    }
+
+    #[test]
+    fn settings_review_external_guest_start_refuses_to_discard_pending_non_live_edits() {
+        let (_folder, app, mut fixture) = desktop("");
+        fixture.window(egui::vec2(1050., 1000.));
+        open_machine_settings(&app, &mut fixture);
+        click(&mut fixture, "Name");
+        fixture.chord(Chord::new(Mods::CMD, Key::A));
+        fixture.type_text("Renamed while stopped");
+        fixture.settle();
+        {
+            let mut app = app.borrow_mut();
+            let desktop = app.0.as_mut().unwrap();
+            let id = desktop.selection.unwrap();
+            desktop.background.insert(id);
+            desktop.next_probe = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        }
+        fixture.settle();
+        click(&mut fixture, "Save changes");
+        let app = app.borrow();
+        let desktop = app.0.as_ref().unwrap();
+        assert!(desktop.editor.is_some(), "Settings stays open instead of dropping pending non-live edits");
+        assert_eq!(desktop.manager.machines()[0].config.name, "Lab");
+        assert!(desktop.message.contains("started while Settings was open"), "{}", desktop.message);
     }
 
     #[test]
@@ -655,6 +866,8 @@ mod tests {
     #[test]
     fn a_change_on_the_page_is_saved_at_once_refused_when_out_of_range_and_undone_by_restore_defaults() {
         let (folder, app, mut fixture) = desktop("");
+        // This test covers saving, not scrolling. Leave room for the reset question below the other controls.
+        fixture.window(egui::vec2(1000., 1000.));
         let file = folder.path().join("preferences").join("config.toml");
         let with = |app: &Rc<RefCell<Late>>, read: &dyn Fn(&mut Desktop)| read(app.borrow_mut().0.as_mut().unwrap());
         // The preferences key opens the page, and looking at it writes nothing.
