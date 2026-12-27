@@ -822,6 +822,7 @@ mod tests {
             let desktop = app.0.as_mut().unwrap();
             let id = desktop.selection.unwrap();
             desktop.background.insert(id);
+            desktop.next_probe = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
         }
         fixture.settle();
         click(&mut fixture, "Save changes");
