@@ -3982,24 +3982,24 @@ mod platform {
                 return;
             }
             let temp = tempfile::tempdir().unwrap();
-            // Build a deep valid path whose canonical length pushes spec.json past 4096 bytes.
+            // Build a valid path below Linux's 4096-byte PATH_MAX (~3850 bytes) whose serialized
+            // `Spec` JSON exceeds MAX_SPEC_BYTES (4096).
             let mut deep = temp.path().to_path_buf();
             let seg = "a".repeat(200);
-            for _ in 0..21 {
+            while deep.as_os_str().len() + 220 < 3950 {
                 deep.push(&seg);
             }
-            if fs::create_dir_all(&deep).is_ok() {
-                let raw = deep.join("oversized.raw");
-                fs::write(&raw, [0; 512]).unwrap();
-                let library = temp.path().join("oversized.json");
-                let (before, after, id) = super::super::tests::fixture(&library);
-                let err = import_linked_disk(&library, &before, &after, id, LinkedBase::open(&raw).unwrap())
-                    .unwrap_err()
-                    .to_string();
-                assert!(err.contains("4096-byte limit"), "{err}");
-                assert!(!directory(&library, id).unwrap().exists(), "no directory published on oversized spec");
-                assert_eq!(crate::load(&library).unwrap(), before, "inventory left unchanged");
-            }
+            fs::create_dir_all(&deep).unwrap();
+            let raw = deep.join("oversized.raw");
+            fs::write(&raw, [0; 512]).unwrap();
+            let library = temp.path().join("oversized.json");
+            let (before, after, id) = super::super::tests::fixture(&library);
+            let err = import_linked_disk(&library, &before, &after, id, LinkedBase::open(&raw).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("4096-byte limit"), "{err}");
+            assert!(!directory(&library, id).unwrap().exists(), "no directory published on oversized spec");
+            assert_eq!(crate::load(&library).unwrap(), before, "inventory left unchanged");
             // Make the library's parent directory read-only while `.machines` stays writable so
             // publication succeeds and the inventory write fails afterward; verify the recovery hint.
             use std::os::unix::fs::PermissionsExt;

@@ -624,6 +624,14 @@ impl Manager {
             });
         }
         items.extend(outside);
+        if let Some(problem) = unreadable_uses.first() {
+            for item in items
+                .iter_mut()
+                .filter(|item| item.place == MediaPlace::Library && !item.kind.is_disk() && item.kept_because.is_none())
+            {
+                item.kept_because = Some(format!("Cannot confirm whether this file is in use: {problem}"));
+            }
+        }
 
         // Folders are read in no particular order. Disks first, then discs, each by name.
         items.sort_by_key(|item| (item.kind as u8, item.name.to_lowercase(), item.path.clone()));

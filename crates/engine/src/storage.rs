@@ -1400,7 +1400,11 @@ impl Manager {
         if self.get(id)?.disk.is_none() {
             return Ok(None);
         }
-        storage::hold_for_removal(&self.path, id).map(Some).map_err(|e| Error::ManagedDisk(e.to_string()))
+        let held = storage::hold_for_removal(&self.path, id).map_err(|e| Error::ManagedDisk(e.to_string()))?;
+        if self.is_running(id) {
+            return Err(Error::ManagedDisk("This machine is running. Power it off first.".into()));
+        }
+        Ok(Some(held))
     }
 
     pub(super) fn edit_guard(&self, id: MachineId) -> Result<Option<EditGuard>, Error> {
@@ -1421,6 +1425,9 @@ impl Manager {
             let machine = self.get(id)?;
             let hold =
                 storage::hold_linked_for_edit(&self.path, machine).map_err(|e| Error::ManagedDisk(e.to_string()))?;
+            if self.is_running(id) {
+                return Err(refused());
+            }
             if boxcraft_io::load(&self.path)? != self.library {
                 return Err(boxcraft_io::Error::Conflict.into());
             }
