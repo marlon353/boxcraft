@@ -539,7 +539,7 @@ pub use platform::free_space;
 #[cfg(all(qcow_store, target_os = "linux"))]
 pub use platform::{
     LinkedBase, LinkedHold, LinkedStart, hold_linked_for_edit, import_linked_disk, linked_disk, linked_source,
-    linked_start,
+    linked_source_required, linked_start,
 };
 #[cfg(qcow_store)]
 pub use platform::{
@@ -861,6 +861,13 @@ mod platform {
             Err(Error::File(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             file => file?,
         };
+        Ok(read_spec(&spec, id)?.linked.map(|source| source.path))
+    }
+
+    /// Canonical source path for a registered Linux x86-64 disk machine, failing if `spec.json` is missing.
+    #[cfg(target_os = "linux")]
+    pub fn linked_source_required(path: &Path, id: MachineId) -> Result<Option<PathBuf>, Error> {
+        let spec = private_file(&directory(path, id)?.join(SPEC))?;
         Ok(read_spec(&spec, id)?.linked.map(|source| source.path))
     }
 
@@ -4013,10 +4020,12 @@ mod platform {
             let raw = temp.path().join("conflict.raw");
             fs::write(&raw, [0; 512]).unwrap();
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+            let enforced = fs::OpenOptions::new().write(true).create_new(true).open(parent.join(".probe")).is_err();
+            let _ = fs::remove_file(parent.join(".probe"));
             let result = import_linked_disk(&library, &before, &after, id, LinkedBase::open(&raw).unwrap());
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-            if let Err(err) = result {
-                let err = err.to_string();
+            if enforced {
+                let err = result.expect_err("read-only library parent must fail inventory write").to_string();
                 assert!(err.contains(&format!("kept-disks --restore {id} --name")), "{err}");
                 assert!(!err.contains("--recover"), "{err}");
             }

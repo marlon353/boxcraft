@@ -1401,6 +1401,9 @@ impl Manager {
             return Ok(None);
         }
         let held = storage::hold_for_removal(&self.path, id).map_err(|e| Error::ManagedDisk(e.to_string()))?;
+        // On Linux x86-64, linked-disk overlays are not probed by qemu-img, so re-check QEMU runtime state
+        // under the spec lock. On macOS, `is_running` probes the Apple disk lock that `held` itself holds.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
             return Err(Error::ManagedDisk("This machine is running. Power it off first.".into()));
         }

@@ -444,7 +444,7 @@ impl Manager {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         for machine in self.machines().iter().filter(|machine| machine.disk.is_some()) {
-            match storage::linked_source(&self.path, machine.id) {
+            match storage::linked_source_required(&self.path, machine.id) {
                 Ok(Some(path)) => add(machine.id, path, "linked raw disk", state(machine.id)),
                 Ok(None) => {}
                 Err(error) => {
@@ -625,10 +625,12 @@ impl Manager {
         }
         items.extend(outside);
         if let Some(problem) = unreadable_uses.first() {
-            for item in items
-                .iter_mut()
-                .filter(|item| item.place == MediaPlace::Library && !item.kind.is_disk() && item.kept_because.is_none())
-            {
+            for item in items.iter_mut().filter(|item| {
+                item.place == MediaPlace::Library
+                    && !item.kind.is_disk()
+                    && item.trashed.is_none()
+                    && item.kept_because.is_none()
+            }) {
                 item.kept_because = Some(format!("Cannot confirm whether this file is in use: {problem}"));
             }
         }
