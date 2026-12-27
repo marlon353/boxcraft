@@ -37,10 +37,6 @@ impl SessionCleanup {
     fn new(library: Option<PathBuf>) -> Self {
         Self { library, downloads: Default::default(), lives: Default::default() }
     }
-
-    fn take_lives(&self) -> Vec<(MachineId, LiveSession)> {
-        std::mem::take(&mut *self.lives.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
-    }
 }
 
 #[cfg(unix)]
@@ -197,7 +193,15 @@ impl LibraryTools {
         }
     }
 
-    fn run(self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    fn run(self, input: impl BufRead, output: impl Write) -> io::Result<()> {
+        let cleanup = self.cleanup.clone();
+        let result = self.answer(input, output);
+        // A client that went away ends the session with an error. What the session started ends all the same.
+        cleanup.finish();
+        result
+    }
+
+    fn answer(self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         let mut server =
             Server::new(INFO, self).with_options(Options { strict_request_ids: true, ..Default::default() });
         while let Some(message) = read_message(&mut input, INFO.max_line)? {
@@ -215,7 +219,6 @@ impl LibraryTools {
                 output.flush()?;
             }
         }
-        server.tools().cleanup.finish();
         Ok(())
     }
 }
@@ -224,7 +227,9 @@ impl SessionCleanup {
     /// End what lives only as long as the session: downloads, which leave no partial file, and live guests.
     fn finish(&self) {
         self.downloads.cancel();
-        for (id, mut session) in self.take_lives() {
+        // Held until every guest has ended: a signal that arrives meanwhile waits here, and only then ends the process.
+        let mut lives = self.lives.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (id, mut session) in lives.drain(..) {
             if matches!(session.try_wait(), Ok(None)) {
                 let _ = session.force_stop();
                 for _ in 0..100 {
@@ -305,6 +310,7 @@ impl LibraryTools {
                     .collect();
                 json!({"networks": networks})
             }
+            "list_cpu_models" => json!(boxcraft_engine::cpu_models()),
             "plan_installer" => {
                 let iso = file("iso", Access::Read)?;
                 let plan = plan_install(&iso)?;
@@ -332,12 +338,14 @@ impl LibraryTools {
                 let id = id()?;
                 let manager = open()?;
                 let rollback = manager.driver_rollback_guidance(id)?;
-                let guest = &manager.get(id)?.config.guest;
+                let config = &manager.get(id)?.config;
+                let guest = &config.guest;
                 json!({
                     "id": id,
                     "guest": guest,
                     "packages": boxcraft_engine::GUEST_PACKAGES,
                     "install": boxcraft_engine::guest_tools(guest),
+                    "network_driver": boxcraft_engine::network_driver(id, config),
                     "rollback": rollback,
                     "scope": boxcraft_engine::GUEST_TOOLS_SCOPE,
                 })
@@ -592,7 +600,7 @@ impl LibraryTools {
                 };
                 for (key, value) in args.as_object().ok_or("Expected machine settings")? {
                     if key != "iso" {
-                        config[key] = value.clone();
+                        apply_setting(&mut config, key, value);
                     }
                 }
                 let mut manager = open()?;
@@ -612,11 +620,15 @@ impl LibraryTools {
                 for (key, value) in args.as_object().ok_or("Expected machine settings")? {
                     match key.as_str() {
                         "id" => {}
-                        key if schema::EDITABLE.contains(&key) => config[key] = value.clone(),
+                        key if schema::EDITABLE.contains(&key) => apply_setting(&mut config, key, value),
                         _ => return Err(format!("{key} cannot be changed with edit_machine").into()),
                     }
                 }
-                manager.update(id, serde_json::from_value(config)?)?;
+                let mut updated: Definition = serde_json::from_value(config)?;
+                if !updated.sound {
+                    updated.microphone = false;
+                }
+                manager.update(id, updated)?;
                 json!(manager.get(id)?)
             }
             "clone_machine" => {
@@ -992,6 +1004,29 @@ fn install(
     Ok(done)
 }
 
+/// Apply one flat MCP setting onto the serialized `Definition` JSON object.
+fn apply_setting(config: &mut Value, key: &str, value: &Value) {
+    match key {
+        "cpu_model" => {
+            let proc = config
+                .as_object_mut()
+                .and_then(|obj| obj.entry("processor").or_insert_with(|| json!({})).as_object_mut());
+            if let Some(proc) = proc {
+                proc.insert("model".into(), value.clone());
+            }
+        }
+        "cpu_mitigations" => {
+            let proc = config
+                .as_object_mut()
+                .and_then(|obj| obj.entry("processor").or_insert_with(|| json!({})).as_object_mut());
+            if let Some(proc) = proc {
+                proc.insert("mitigations".into(), value.clone());
+            }
+        }
+        _ => config[key] = value.clone(),
+    }
+}
+
 fn windows_qemu_session_notice(is_windows: bool, engine: Option<boxcraft_engine::DiskEngine>) -> Option<&'static str> {
     (is_windows && engine == Some(boxcraft_engine::DiskEngine::Qemu)).then_some(
         "On Windows, QEMU guests stop when the MCP or REST server ends. Shut the guest down before stopping the server.",
@@ -1044,7 +1079,7 @@ fn start_machine_reports_windows_qemu_session_lifetime_and_merges_notices() {
 }
 
 fn installers() -> Value {
-    json!({"installers":catalog::IMAGES})
+    json!({"installers": catalog::IMAGES, "rolling_installers": catalog::ROLLING_INSTALLERS})
 }
 
 fn image(frame: Frame) -> Result<Value, Box<dyn std::error::Error>> {

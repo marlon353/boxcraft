@@ -506,10 +506,15 @@ impl Desktop {
                 }
                 ui.add_space(gaps(ui).section);
                 section(ui, "Activity overview");
+                if cfg!(target_os = "linux") {
+                    Checkbox::new(Bind::bound(&mut draft.activity.show_list_cpu))
+                        .label("Show CPU graphs in the machine list")
+                        .show(ui);
+                }
                 let choices = boxcraft_engine::ActivityInterval::ALL.map(|choice| Entry::new(choice, choice.label()));
                 Field::new("Sample activity every")
                     .layout(FieldLayout::Above)
-                    .help(Help::Text("Applies to the selected running machine's overview. Three seconds is the default; a longer interval asks the guest less often.".into()))
+                    .help(Help::Text("Applies to the activity overview and any CPU graphs in the machine list. Three seconds is the default; a longer interval takes fewer samples.".into()))
                     .show(ui, |ui, _| {
                         Segmented::new("Sample activity every", Bind::bound(&mut draft.activity.interval), &choices).show(ui)
                     });
@@ -735,7 +740,10 @@ mod tests {
         assert!(fixture.by_label("Machine definition (JSON)").is_none());
         toggle(&mut fixture, true);
         click(&mut fixture, "Raw");
-        assert!(!disabled(&fixture).iter().any(|name| name == "Discard JSON changes"), "the draft survived hiding the tab");
+        assert!(
+            !disabled(&fixture).iter().any(|name| name == "Discard JSON changes"),
+            "the draft survived hiding the tab"
+        );
     }
 
     #[test]
@@ -784,6 +792,7 @@ mod tests {
             let id = machine.id;
             let mut config = machine.config.clone();
             config.guest_agent = Some(boxcraft_engine::agent_by_default(&config.guest));
+            config.notes = "Notes with trailing newline\n".into();
             desktop.manager.update(id, config).unwrap();
             assert!(desktop.manager.get(id).unwrap().config.guest_agent.is_some());
             desktop.manager.raw_config(id).unwrap().replace("Lab", "JSON draft")
@@ -793,7 +802,34 @@ mod tests {
         replace_raw_text(&mut fixture, &draft);
         assert!(fixture.by_label("Save JSON").is_some());
         assert!(!disabled(&fixture).iter().any(|name| name == "Discard JSON changes"));
-        assert!(!disabled(&fixture).iter().any(|name| name == "Save JSON"), "the untouched form does not block JSON save");
+        assert!(
+            !disabled(&fixture).iter().any(|name| name == "Save JSON"),
+            "the untouched form does not block JSON save"
+        );
+    }
+
+    #[test]
+    fn settings_review_external_guest_start_refuses_to_discard_pending_non_live_edits() {
+        let (_folder, app, mut fixture) = desktop("");
+        fixture.window(egui::vec2(1050., 1000.));
+        open_machine_settings(&app, &mut fixture);
+        click(&mut fixture, "Name");
+        fixture.chord(Chord::new(Mods::CMD, Key::A));
+        fixture.type_text("Renamed while stopped");
+        fixture.settle();
+        {
+            let mut app = app.borrow_mut();
+            let desktop = app.0.as_mut().unwrap();
+            let id = desktop.selection.unwrap();
+            desktop.background.insert(id);
+        }
+        fixture.settle();
+        click(&mut fixture, "Save changes");
+        let app = app.borrow();
+        let desktop = app.0.as_ref().unwrap();
+        assert!(desktop.editor.is_some(), "Settings stays open instead of dropping pending non-live edits");
+        assert_eq!(desktop.manager.machines()[0].config.name, "Lab");
+        assert!(desktop.message.contains("started while Settings was open"), "{}", desktop.message);
     }
 
     #[test]

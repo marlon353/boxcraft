@@ -16,6 +16,8 @@ pub struct LiveSession {
     pub(crate) hypervisor: bool,
     /// Something about this start the guest cannot report itself, such as NAT that will not answer DNS.
     pub(crate) notice: Option<&'static str>,
+    /// Non-fatal warnings from start (for example a saved USB device that was disconnected or held by another guest).
+    pub(crate) warnings: Vec<String>,
     /// The exclusive lease on a managed Hyper-V disk, held for as long as this session.
     #[cfg(target_os = "windows")]
     pub(crate) _disk_lock: Option<std::fs::File>,
@@ -144,6 +146,7 @@ impl LiveSession {
             emulated: false,
             hypervisor: false,
             notice: None,
+            warnings: Vec::new(),
             #[cfg(target_os = "windows")]
             _disk_lock: None,
             #[cfg(target_os = "windows")]
@@ -153,6 +156,10 @@ impl LiveSession {
     /// Something about this start that the user should act on while the guest runs.
     pub fn notice(&self) -> Option<&'static str> {
         self.notice
+    }
+    /// Non-fatal warnings recorded while starting this session (for example skipped saved USB devices).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
     /// Changes outlive the session on a virtual disk.
     pub fn has_disk(&self) -> bool {
@@ -621,6 +628,7 @@ pub fn boot_hyperv_disk(
             emulated: false,
             hypervisor: false,
             notice: None,
+            warnings: Vec::new(),
             _disk_lock: Some(lock),
             hyperv_disk: Some(disk),
         });
@@ -643,6 +651,7 @@ pub fn boot_hyperv_disk(
         emulated: false,
         hypervisor: false,
         notice: None,
+        warnings: Vec::new(),
         _disk_lock: Some(lock),
         hyperv_disk: None,
     })
@@ -660,6 +669,7 @@ pub fn reconnect_hyperv(image: &Path, nat: bool) -> Result<LiveSession, String> 
         emulated: false,
         hypervisor: false,
         notice: None,
+        warnings: Vec::new(),
         _disk_lock: None,
         hyperv_disk: None,
     })
@@ -938,6 +948,7 @@ fn prepare(
         _ => return Err("KVM is unavailable".into()),
     }
     nested_allowed(config)?;
+    crate::cpu::check_cpu_model(config, false, true)?;
     let gl = crate::gl::launch_args(config)?;
     let mut cmd = command_with(
         boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64),
@@ -945,7 +956,7 @@ fn prepare(
         config,
         iso.to_str().ok_or("Expected a UTF-8 image path")?,
         gl.as_ref(),
-    );
+    )?;
     if firmware == Firmware::Uefi {
         // Immutable code plus a temporary QEMU overlay over the variables template.
         let pair = boxcraft_model::firmware::pick(boxcraft_model::SecureBoot::Off)?;
@@ -981,6 +992,7 @@ fn prepare(
     if config.processor.nested == Some(true) {
         return Err("The Windows Hypervisor Platform gives QEMU guests no nested virtualization. Turn it off in Settings → System.".into());
     }
+    crate::cpu::check_cpu_model(config, false, true)?;
     let qemu = super::windows::ready()?;
     let path = iso.to_str().ok_or("Expected a Unicode image path")?;
     let mut cmd = command_with(
@@ -989,7 +1001,7 @@ fn prepare(
         config,
         path.strip_prefix(r"\\?\").unwrap_or(path),
         None,
-    );
+    )?;
     if firmware == Firmware::Uefi {
         cmd.arg("-drive").arg(crate::pflash(0, &super::windows::uefi_code(&qemu)?, "readonly=on")?);
     }
@@ -1000,6 +1012,7 @@ fn prepare(
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 fn command(config: &Definition, path: &str) -> std::process::Command {
     command_with(boxcraft_model::tools::command(boxcraft_model::tools::Tool::QemuX86_64), "kvm", config, path, None)
+        .unwrap()
 }
 
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "windows", qemu_host)))]
@@ -1009,13 +1022,13 @@ fn command_with(
     config: &Definition,
     path: &str,
     gl: Option<&crate::gl::GlArgs>,
-) -> std::process::Command {
+) -> Result<std::process::Command, String> {
     use std::process::Stdio;
     // QEMU parses commas in -drive even when the OS passes one argument.
     // Explicit raw + an absolute local path prevent format and URI probing.
     let media =
         format!("media=cdrom,readonly=on,format=raw,file={}{}", path.replace(',', ",,"), crate::portal_lock(path));
-    let (cpu, smp) = processor_args(config, crate::nested_virtualization().ok());
+    let (cpu, smp) = processor_args(config, crate::nested_virtualization().ok())?;
     let mut machine = String::from(if config.legacy_pc() { "pc" } else { "q35" });
     if let Some(memory) = gl.and_then(|gl| gl.memory.as_deref()) {
         machine.push_str(&format!(",memory-backend={}", crate::gl::MEMORY_ID));
@@ -1051,7 +1064,7 @@ fn command_with(
     .arg(format!("{}M", config.memory_mib))
     .stdin(Stdio::null())
     .stdout(Stdio::null());
-    cmd
+    Ok(cmd)
 }
 
 /// A start that asks for nested virtualization is refused with the host's reason when the kernel forbids it.
@@ -1065,15 +1078,54 @@ pub(crate) fn nested_allowed(config: &Definition) -> Result<(), String> {
 
 /// QEMU's -cpu and -smp values. `extension` is the host's vmx or svm flag when guests may use it.
 /// Untouched processor settings give the arguments used before the settings existed.
-#[cfg(qemu_host)]
-pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (String, String) {
-    let processor = config.processor;
-    let mut cpu = String::from(match processor.model {
-        boxcraft_model::CpuModel::Host => "host",
-        boxcraft_model::CpuModel::Baseline => "Nehalem",
-    });
+#[cfg(all(qemu_host, not(target_os = "macos")))]
+pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> Result<(String, String), String> {
+    let needs_probe =
+        matches!(config.processor.model, boxcraft_model::CpuModel::HostModel | boxcraft_model::CpuModel::Named(_))
+            || config.processor.mitigations;
+    let report = if needs_probe { Some(crate::cpu::probe()) } else { None };
+    processor_args_with_report(config, extension, report.as_ref())
+}
+
+#[cfg(all(qemu_host, not(target_os = "macos")))]
+pub(crate) fn processor_args_with_report(
+    config: &Definition,
+    extension: Option<&str>,
+    report: Option<&crate::cpu::HostCpuReport>,
+) -> Result<(String, String), String> {
+    let processor = &config.processor;
+    let mut cpu = match &processor.model {
+        boxcraft_model::CpuModel::Host => "host".to_owned(),
+        boxcraft_model::CpuModel::Baseline => "Nehalem".to_owned(),
+        boxcraft_model::CpuModel::HostModel => {
+            let report =
+                report.ok_or_else(|| "Could not probe QEMU CPU models on this host for host-model.".to_owned())?;
+            crate::cpu::resolve_cpu_model(config, report, false)?
+        }
+        boxcraft_model::CpuModel::Named(name) => match report {
+            Some(report) => crate::cpu::resolve_cpu_model(config, report, false)?,
+            None => name.clone(),
+        },
+    };
     if config.architecture.resolved() == Architecture::X86 {
         cpu.push_str(",-lm");
+    }
+    if processor.mitigations {
+        let Some(report) = report else {
+            return Err(
+                "Could not verify host CPU security flaw mitigation flags from QEMU; turn off CPU mitigations or check the QEMU installation."
+                    .into(),
+            );
+        };
+        if !report.supported || !report.mitigations_probed {
+            return Err(report.note.clone().unwrap_or_else(|| {
+                "Could not verify host CPU security flaw mitigation flags from QEMU; turn off CPU mitigations or check the QEMU installation."
+                    .into()
+            }));
+        }
+        for flag in crate::cpu::resolve_mitigations(config, report, false) {
+            cpu.push_str(&format!(",+{flag}"));
+        }
     }
     if let (Some(on), Some(flag)) = (processor.nested, extension) {
         cpu.push_str(&format!(",{flag}={}", if on { "on" } else { "off" }));
@@ -1084,7 +1136,7 @@ pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (S
             format!("{},sockets={sockets},cores={},threads={threads}", config.cpus, config.cpus / (sockets * threads))
         }
     };
-    (cpu, smp)
+    Ok((cpu, smp))
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -1092,24 +1144,68 @@ pub(crate) fn processor_args(config: &Definition, extension: Option<&str>) -> (S
 fn processor_settings_pick_the_qemu_cpu_and_topology() {
     use boxcraft_model::{CpuModel, Processor};
     let args = |architecture, processor, extension| {
-        processor_args(&Definition { cpus: 4, architecture, processor, ..Default::default() }, extension)
+        processor_args(&Definition { cpus: 4, architecture, processor, ..Default::default() }, extension).unwrap()
     };
     let (x64, x86) = (Architecture::X86_64, Architecture::X86);
     let untouched = Processor::default();
     for extension in [None, Some("vmx")] {
-        assert_eq!(args(x64, untouched, extension), ("host".into(), "4".into()));
-        assert_eq!(args(x86, untouched, extension), ("host,-lm".into(), "4".into()));
+        assert_eq!(args(x64, untouched.clone(), extension), ("host".into(), "4".into()));
+        assert_eq!(args(x86, untouched.clone(), extension), ("host,-lm".into(), "4".into()));
     }
-    let split = Processor { sockets: 2, threads: 1, nested: Some(true), model: CpuModel::Baseline };
+    let split = Processor { sockets: 2, threads: 1, nested: Some(true), model: CpuModel::Baseline, mitigations: false };
     assert_eq!(args(x64, split, Some("svm")), ("Nehalem,svm=on".into(), "4,sockets=2,cores=2,threads=1".into()));
-    let smt = Processor { sockets: 1, threads: 2, ..untouched };
+    let smt = Processor { sockets: 1, threads: 2, ..untouched.clone() };
     assert_eq!(args(x64, smt, None).1, "4,sockets=1,cores=2,threads=2");
-    let both = Processor { sockets: 2, threads: 2, ..untouched };
+    let both = Processor { sockets: 2, threads: 2, ..untouched.clone() };
     assert_eq!(args(x64, both, None).1, "4,sockets=2,cores=1,threads=2");
-    let hidden = Processor { nested: Some(false), ..untouched };
-    assert_eq!(args(x86, hidden, Some("vmx")).0, "host,-lm,vmx=off");
+    let hidden = Processor { nested: Some(false), ..untouched.clone() };
+    assert_eq!(args(x86, hidden.clone(), Some("vmx")).0, "host,-lm,vmx=off");
     // Without a usable extension there is nothing to hide, and asking for it is refused before launch.
     assert_eq!(args(x64, hidden, None).0, "host");
+
+    let report = crate::cpu::HostCpuReport {
+        supported: true,
+        accel: Some("kvm".into()),
+        host_model: Some("Skylake-Client-v4".into()),
+        host_mitigations: vec!["spec-ctrl".into(), "ssbd".into(), "md-clear".into()],
+        mitigations_probed: true,
+        models: vec![crate::cpu::CpuDefinition {
+            name: "Nehalem-v2".into(),
+            runnable: true,
+            unavailable_features: vec![],
+            migration_safe: true,
+            deprecated: false,
+            alias_of: None,
+        }],
+        note: None,
+    };
+    let host_model_cfg = Definition {
+        cpus: 2,
+        architecture: x64,
+        processor: Processor { model: CpuModel::HostModel, mitigations: true, ..Default::default() },
+        ..Default::default()
+    };
+    assert_eq!(
+        processor_args_with_report(&host_model_cfg, Some("vmx"), Some(&report)).unwrap(),
+        ("Skylake-Client-v4,+spec-ctrl,+ssbd,+md-clear".into(), "2".into())
+    );
+    // An unavailable host-model report refuses instead of falling back to host passthrough.
+    assert!(processor_args_with_report(&host_model_cfg, Some("vmx"), None).is_err());
+    let named_cfg = Definition {
+        cpus: 2,
+        architecture: x64,
+        processor: Processor {
+            model: CpuModel::Named("Nehalem-v2".into()),
+            mitigations: true,
+            nested: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        processor_args_with_report(&named_cfg, Some("vmx"), Some(&report)).unwrap(),
+        ("Nehalem-v2,+spec-ctrl,+ssbd,+md-clear,vmx=on".into(), "2".into())
+    );
 }
 
 /// QEMU's device for the machine's display setting. Only virtio-vga takes a display size from the console.
@@ -1273,7 +1369,7 @@ fn live_fs_policy_scopes_iso_session_dir_and_skips_3d_or_passthrough() {
         &Passthrough::default(),
     )
     .unwrap();
-    let with_usb = Passthrough { usb: Some("1:2:0001:0002".into()), gpu: None };
+    let with_usb = Passthrough { usb: Some("1:2:0001:0002".into()), ..Default::default() };
     assert!(
         live_fs_policy(OsStr::new("/usr/bin/qemu-system-x86_64"), None, &iso, &base, Firmware::Bios, &with_usb)
             .is_none()

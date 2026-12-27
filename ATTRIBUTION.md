@@ -51,6 +51,12 @@ The installer catalog also uses these unmodified upstream images, distributed un
   under [CC BY 4.0 International](https://creativecommons.org/licenses/by/4.0/), as recorded in the
   [upstream brand repository](https://github.com/NixOS/branding/tree/5680445945a2b7dc2dbdc1e183f5b59af0f3233e#logo-attribution).
   Source SHA-256: `85521ddf7d1c1f229d3e955c186efcdd9fae0b958c08da74dca213f61b45bae2`.
+- `assets/guest-icons/android.svg`: [Android robot icon](https://github.com/google/material-design-icons/blob/6d7ca43bd6e6668531a00fcaca06d921b63dd716/symbols/web/android/materialsymbolsrounded/android_48px.svg)
+  from Google Material Symbols (`google/material-design-icons`, commit `6d7ca43bd6e6668531a00fcaca06d921b63dd716`),
+  by Google LLC, under the [Apache License, Version 2.0](LICENSE-APACHE) (`Apache-2.0`).
+  Modified from upstream by adding `fill="#34a853"` so the icon renders in Android green on light and dark themes;
+  the path geometry is unchanged. Upstream source SHA-256: `e885ad586c1d7c8af5416922491d77a2b96eec9691e7363db1b56290f7668a29`.
+  Android is a trademark of Google LLC; the mark is used only to identify Android media and guests, and no affiliation or endorsement is implied.
 
 Other guest badges use Craft's glyphs or initials. No third-party endorsement or guest support is implied.
 [GNOME Boxes' logo permissions](https://mail.gnome.org/archives/commits-list/2018-February/msg09865.html)

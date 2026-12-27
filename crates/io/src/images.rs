@@ -169,17 +169,6 @@ pub static IMAGES: &[Image] = &[
         iso_size: 1196779520,
         iso_sha256: "e17805c6e5a1323d4a31919053b7b2b25876344f2fada3762a4d8009770f1d7f",
     },
-    Image {
-        id: "kde-nightly",
-        name: "KDE Linux Nightly (2026-12-19)",
-        arch: Architecture::X86_64,
-        url: "https://kde-linux-images.s3.kde.org/testing/kde-linux_202612191159.iso",
-        download_size: 8101500928,
-        sha256: "e1df1f09cfe0cdcad1dd0ea4e0747b3ea62f2705b27a22559740f1bef6e3643d",
-        filename: "kde-linux_202612191159.iso",
-        iso_size: 8101500928,
-        iso_sha256: "e1df1f09cfe0cdcad1dd0ea4e0747b3ea62f2705b27a22559740f1bef6e3643d",
-    },
     // More current installers
     Image {
         id: "ubuntu-server-2610",

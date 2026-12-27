@@ -183,7 +183,7 @@ impl Page {
             ui.add_space(gaps(ui).inline);
             Text::new(format!("Delete virtual network {}?", net.name)).show(ui);
             caption(ui, "This removes the network definition from this library and cannot be undone.");
-            let focus = std::mem::take(&mut self.focus_question);
+            let focus = !ui.is_sizing_pass() && std::mem::take(&mut self.focus_question);
             let mut delete_now = false;
             let mut cancel_delete = false;
             ui.horizontal_wrapped(|ui| {

@@ -8,7 +8,6 @@ pub use boot::{BootModes, boot_modes};
 use crate::catalog;
 use boxcraft_model::Architecture;
 use std::{
-    fmt::Write as _,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -287,7 +286,9 @@ netplan news nobody nogroup opensrf operator plugdev polkitd pollinate powerdev 
 qmailp qmailq qmailr qmails radvd rdma render root saned sasl sbuild scanner sgx shadow slocate slurm src ssh
 sshd ssl-cert sslwrap staff statd sudo sync sys syslog systemd-journal systemd-network systemd-resolve
 systemd-timesync tac-plus tape tcpdump telnetd tftpd tss tty users utmp uucp uuidd vchkpw video voice vpopmail
-www-data chrony dbus halt lock mem polkitd shutdown sssd systemd-coredump systemd-oom utempter wheel";
+www-data chrony dbus halt lock mem polkitd shutdown sssd systemd-coredump systemd-oom utempter wheel
+auditdistd audit authpf dialer hast idletime mailnull network ntpd pop realtime smmsp tests toor u2f unbound
+http log power proc";
     if RESERVED.split_ascii_whitespace().any(|name| name == user) {
         return Err("Choose a username that is not reserved for a system account.".into());
     }
@@ -382,17 +383,8 @@ fn seed_iso(dir: &Path, label: &str, files: &[(&str, &[u8])]) -> Result<PathBuf,
 /// `newc` cpio archive. The kernel unpacks concatenated archives in order.
 fn initrd_with(stage: &Stage, files: &[(&str, &[u8])]) -> Result<PathBuf, String> {
     let mut data = fs::read(stage.initrd).map_err(|_| "Cannot read the installer initial RAM disk.")?;
-    data.resize(data.len().next_multiple_of(4), 0);
-    for (inode, (name, content)) in files.iter().chain(&[("TRAILER!!!", &[][..])]).enumerate() {
-        let mut header = format!("070701{:08X}{:08X}", inode + 1, 0o100600);
-        for field in [0, 0, 1, 0, content.len(), 0, 0, 0, 0, name.len() + 1, 0] {
-            write!(header, "{field:08X}").expect("string");
-        }
-        for part in [[header.as_bytes(), name.as_bytes(), &[0]].concat().as_slice(), content] {
-            data.extend_from_slice(part);
-            data.resize(data.len().next_multiple_of(4), 0);
-        }
-    }
+    craft_cpio::append_concatenated_newc(&mut data, files, craft_cpio::EntryOptions::regular_file(0o600))
+        .map_err(|_| "Cannot encode private answer files into the initial RAM disk.")?;
     let path = stage.dir.join("initrd");
     fs::write(&path, data).map_err(|_| "Cannot write a private initial RAM disk to temporary storage.")?;
     Ok(path)
@@ -529,6 +521,14 @@ mod tests {
             "dhcpcd",
             "tss",
             "kvm",
+            // Accounts and groups of FreeBSD's base system and of Arch's filesystem package.
+            "toor",
+            "ntpd",
+            "unbound",
+            "tests",
+            "http",
+            "log",
+            "network",
             "1name",
             "Ab",
             "a:b",

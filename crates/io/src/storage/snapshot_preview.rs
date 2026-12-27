@@ -51,22 +51,9 @@ pub(super) fn read(dir: &Path, id: MachineId) -> Result<SnapshotPreview, Error> 
     if file.metadata()?.len() > MAX_BYTES {
         return Err(Error::Disk(INVALID.into()));
     }
-    let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_limits(png::Limits { bytes: 1024 * 1024 });
-    let mut reader = decoder.read_info().map_err(|_| Error::Disk(INVALID.into()))?;
-    let info = reader.info();
-    let (width, height) = (info.width, info.height);
-    let bytes = pixel_bytes(width, height).ok_or_else(|| Error::Disk(INVALID.into()))?;
-    if info.animation_control.is_some()
-        || info.bit_depth != png::BitDepth::Eight
-        || info.color_type != png::ColorType::Rgba
-        || reader.output_buffer_size() != Some(bytes)
-    {
-        return Err(Error::Disk(INVALID.into()));
-    }
-    let mut rgba = vec![0; bytes];
-    reader.next_frame(&mut rgba).map_err(|_| Error::Disk(INVALID.into()))?;
-    Ok(SnapshotPreview { width, height, rgba })
+    let limits = craft_png::ReadLimits::new(SnapshotPreview::MAX_WIDTH, SnapshotPreview::MAX_HEIGHT, 1024 * 1024);
+    let image = craft_png::read_8bit_rgba(BufReader::new(file), limits).map_err(|_| Error::Disk(INVALID.into()))?;
+    Ok(SnapshotPreview { width: image.width, height: image.height, rgba: image.samples })
 }
 
 pub(super) fn prune(dir: &Path, keep: &BTreeSet<MachineId>) {

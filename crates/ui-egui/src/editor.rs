@@ -1,17 +1,20 @@
 use super::{action, caption, heading};
 use boxcraft_engine::{
     Architecture, BootMenu, BootOrder, Clipboard, Clock, CpuModel, CpuPriority, DataDisk, Definition, DiskController,
-    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, Manager, Network, NetworkCard, Place,
-    Processor, SecureBoot, Serial, Setting, SetupPlan, Status, agent_by_default, describe, format_cpu_affinity,
-    live_compatibility, parse_cpu_affinity,
+    DisplayAdapter, Firmware, GuestReset, HostSleep, Machine, MachineId, MachineType, Manager, Network, NetworkCard,
+    Place, Processor, Runner, SecureBoot, Serial, Setting, SetupPlan, SoundModel, Status, agent_by_default,
+    describe_for_with_cpu_report, format_cpu_affinity, live_compatibility, parse_cpu_affinity,
 };
 use craft_behavior::{IconId, Selection, keyed};
 use craft_theme::Variant;
 use craft_theme::variant::Tone;
 use craft_ui::buttons::Button;
 use craft_ui::choice::Checkbox;
-use craft_ui::contract::{Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, Sizing, TooltipSpec};
+use craft_ui::contract::{
+    Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec,
+};
 use craft_ui::display::Text;
+use craft_ui::form::{Field as FormField, FieldGroup};
 use craft_ui::list::{List, ListRow};
 use craft_ui::notices::Notice;
 use craft_ui::pickers::ComboBox;
@@ -158,6 +161,8 @@ pub(super) enum Field {
     Notes,
     Cpus,
     Sockets,
+    CpuModel,
+    MachineType,
     CpuAffinity,
     Memory,
     Disk,
@@ -177,6 +182,8 @@ impl Field {
             "config.notes" => Self::Notes,
             "config.cpus" => Self::Cpus,
             "config.processor.sockets" | "config.processor.threads" => Self::Sockets,
+            "config.processor.model" => Self::CpuModel,
+            "config.machine_type" => Self::MachineType,
             "config.cpu_affinity" => Self::CpuAffinity,
             "config.memory_mib" => Self::Memory,
             "config.disk_gib" => Self::Disk,
@@ -190,7 +197,9 @@ impl Field {
     fn category(self) -> Category {
         match self {
             Self::Name | Self::Guest | Self::Group | Self::Notes => Category::General,
-            Self::Cpus | Self::Sockets | Self::CpuAffinity | Self::Memory => Category::System,
+            Self::Cpus | Self::Sockets | Self::CpuModel | Self::MachineType | Self::CpuAffinity | Self::Memory => {
+                Category::System
+            }
             Self::Disk => Category::Storage,
             Self::NetworkDelay | Self::VirtualNetwork => Category::Network,
             Self::SecureBoot => Category::Security,
@@ -304,6 +313,8 @@ pub struct Editor {
     category: Category,
     pub(super) raw: Option<Result<Box<crate::raw::Raw>, String>>,
     raw_visible: bool,
+    /// Normalized definition captured when Settings opened, for dirty and non-live edit detection.
+    opening: Option<Definition>,
     problem: Problem,
     links: Links,
     suggested: Definition,
@@ -342,10 +353,16 @@ pub struct Editor {
     secure_boot_microsoft: [bool; 2],
     sockets: String,
     processor: Processor,
+    named_cpu_model: String,
+    cpu_model_options: Option<Vec<Entry<String>>>,
+    /// Host QEMU CPU model discovery report loaded asynchronously off the UI thread.
+    cpu_report: Option<boxcraft_engine::HostCpuReport>,
+    cpu_probe: Option<std::sync::mpsc::Receiver<boxcraft_engine::HostCpuReport>>,
     cpu_priority: CpuPriority,
     cpu_affinity: String,
     serial: Serial,
     sound: bool,
+    sound_model: SoundModel,
     microphone: bool,
     balloon: bool,
     overcommit: bool,
@@ -374,12 +391,17 @@ pub struct Editor {
     boot_order: BootOrder,
     network_card: NetworkCard,
     disk_controller: DiskController,
+    machine_type: MachineType,
     /// None follows the guest label, as the saved definition does.
     guest_agent: Option<bool>,
     rng: bool,
     gpu_partition: bool,
     /// What Hyper-V reports about GPU partitioning, read once when the settings open on Windows.
     gpu_report: Option<boxcraft_engine::gpu_partition::GpuPartitioning>,
+    /// Saved host USB passthrough rules attached at disk start on Linux x86-64.
+    usb_devices: Vec<boxcraft_engine::UsbDevice>,
+    /// Detected host USB devices populated when the user scans on Settings → Devices.
+    host_usb: Option<Vec<boxcraft_engine::Device>>,
 }
 
 pub enum Event {
@@ -413,7 +435,7 @@ enum BootOffer {
 
 impl Editor {
     pub fn new(id: Option<MachineId>, config: Definition) -> Self {
-        Self {
+        let mut editor = Self {
             id,
             iso: None,
             macos: None,
@@ -450,6 +472,7 @@ impl Editor {
             category: Category::default(),
             raw: None,
             raw_visible: false,
+            opening: None,
             problem: Problem::default(),
             links: Links::default(),
             suggested: config.clone(),
@@ -485,11 +508,19 @@ impl Editor {
                 boxcraft_engine::secure_boot_microsoft(&enforcing) == Some(true)
             }),
             sockets: config.processor.sockets.to_string(),
+            named_cpu_model: match &config.processor.model {
+                CpuModel::Named(name) => name.clone(),
+                _ => String::new(),
+            },
+            cpu_model_options: None,
+            cpu_report: None,
+            cpu_probe: None,
             processor: config.processor,
             cpu_priority: config.cpu_priority,
             cpu_affinity: format_cpu_affinity(&config.cpu_affinity),
             serial: config.serial,
             sound: config.sound,
+            sound_model: config.sound_model,
             microphone: config.microphone,
             balloon: config.balloon,
             overcommit: config.overcommit,
@@ -506,10 +537,13 @@ impl Editor {
             clock: config.clock,
             network_card: config.network_card,
             disk_controller: config.disk_controller,
+            machine_type: config.machine_type,
             guest_agent: config.guest_agent,
             rng: config.rng,
             gpu_partition: config.gpu_partition,
             gpu_report: super::HYPERV_MANAGED_HOST.then(boxcraft_engine::gpu_partition::host_report),
+            usb_devices: config.usb_devices,
+            host_usb: None,
             keep_running_on_close: config.keep_running_on_close,
             host_sleep: config.host_sleep,
             idle_pause_minutes: config.idle_pause_minutes,
@@ -517,7 +551,9 @@ impl Editor {
             watchdog: config.watchdog,
             boot_menu: config.boot_menu,
             boot_order: config.boot_order,
-        }
+        };
+        editor.opening = editor.checked().ok();
+        editor
     }
 
     /// Show the category that owns a setting.
@@ -553,6 +589,17 @@ impl Editor {
         })
     }
 
+    /// Whether `config` differs from this editor's opening baseline in any setting that cannot change while running.
+    pub(super) fn has_non_live_edits(&self, config: &Definition) -> bool {
+        self.opening.as_ref().is_some_and(|opening| boxcraft_engine::running_changes(opening, config) != *config)
+    }
+
+    fn form_clean(&self, saved_iso: Option<&PathBuf>) -> bool {
+        self.iso.as_ref() == saved_iso
+            && self.floppy == self.saved_floppy
+            && self.opening.as_ref().is_some_and(|opening| self.checked().is_ok_and(|config| config == *opening))
+    }
+
     /// Show why Save changes was refused: beside its field, in the category that holds it, with the focus moved
     /// there; above Save changes when it is about no one field.
     pub(super) fn refuse(&mut self, refused: Refused) {
@@ -574,7 +621,10 @@ impl Editor {
         forwarding: Result<(), String>,
     ) {
         self.links = Links {
-            rows: describe(machine).into_iter().filter(|row| Linked::of(row.place).is_some()).collect(),
+            rows: describe_for_with_cpu_report(machine, Runner::of(&machine.config), self.cpu_report.as_ref())
+                .into_iter()
+                .filter(|row| Linked::of(row.place).is_some())
+                .collect(),
             encrypted,
             open,
             no_forwarding: forwarding.err(),
@@ -583,11 +633,21 @@ impl Editor {
         self.remote_display = machine.config.remote_display;
         self.auto_snapshots = machine.config.auto_snapshots;
         // A disk created from the Disk encryption page fixes what a planned disk left open.
-        if machine.disk.is_some() && !self.fixed_disk {
+        let fixed_now = machine.disk.is_some() && !self.fixed_disk;
+        if fixed_now {
             self.fixed_disk = true;
             self.architecture = machine.config.architecture;
             self.firmware = machine.config.firmware;
             self.disk = machine.config.disk_gib.to_string();
+        }
+        if let Some(opening) = &mut self.opening {
+            opening.remote_display = machine.config.remote_display;
+            opening.auto_snapshots = machine.config.auto_snapshots;
+            if fixed_now {
+                opening.architecture = machine.config.architecture;
+                opening.firmware = machine.config.firmware;
+                opening.disk_gib = machine.config.disk_gib;
+            }
         }
     }
 
@@ -596,6 +656,12 @@ impl Editor {
         if self.virtual_network.eq_ignore_ascii_case(previous) {
             self.virtual_network.clear();
             self.virtual_network.push_str(renamed);
+        }
+        if let Some(opening) = &mut self.opening
+            && opening.virtual_network.eq_ignore_ascii_case(previous)
+        {
+            opening.virtual_network.clear();
+            opening.virtual_network.push_str(renamed);
         }
     }
 
@@ -611,9 +677,14 @@ impl Editor {
         self.vram_mib = config.vram_mib;
         self.monitors = config.monitors;
         self.sockets = config.processor.sockets.to_string();
-        self.processor = config.processor;
+        self.processor = config.processor.clone();
+        self.named_cpu_model = match &config.processor.model {
+            CpuModel::Named(name) => name.clone(),
+            _ => String::new(),
+        };
         self.serial = config.serial;
         self.sound = config.sound;
+        self.sound_model = config.sound_model;
         self.microphone = config.microphone;
         self.balloon = config.balloon;
         self.network_delay = config.network_delay_ms.to_string();
@@ -624,8 +695,40 @@ impl Editor {
         self.boot_order = config.boot_order;
         self.network_card = config.network_card;
         self.disk_controller = config.disk_controller;
+        self.machine_type = config.machine_type;
+        self.suggested.disk_serial.clone_from(&config.disk_serial);
         self.guest_agent = config.guest_agent;
         self.rng = config.rng;
+        if let Some(opening) = &mut self.opening
+            && let Ok(restored) = Self::new(self.id, config.clone()).checked()
+        {
+            opening.guest = restored.guest;
+            opening.cpus = restored.cpus;
+            opening.memory_mib = restored.memory_mib;
+            opening.network = restored.network;
+            opening.virtual_network = restored.virtual_network;
+            opening.display = restored.display;
+            opening.vram_mib = restored.vram_mib;
+            opening.monitors = restored.monitors;
+            opening.processor = restored.processor;
+            opening.serial = restored.serial;
+            opening.sound = restored.sound;
+            opening.sound_model = restored.sound_model;
+            opening.microphone = restored.microphone;
+            opening.balloon = restored.balloon;
+            opening.network_delay_ms = restored.network_delay_ms;
+            opening.clock = restored.clock;
+            opening.guest_reset = restored.guest_reset;
+            opening.watchdog = restored.watchdog;
+            opening.boot_menu = restored.boot_menu;
+            opening.boot_order = restored.boot_order;
+            opening.network_card = restored.network_card;
+            opening.disk_controller = restored.disk_controller;
+            opening.machine_type = restored.machine_type;
+            opening.disk_serial = restored.disk_serial;
+            opening.guest_agent = restored.guest_agent;
+            opening.rng = restored.rng;
+        }
         if self.problem.refused.as_ref().is_some_and(|r| {
             matches!(
                 r.field,
@@ -633,6 +736,8 @@ impl Editor {
                     Field::Guest
                         | Field::Cpus
                         | Field::Sockets
+                        | Field::CpuModel
+                        | Field::MachineType
                         | Field::Memory
                         | Field::NetworkDelay
                         | Field::VirtualNetwork
@@ -781,12 +886,20 @@ impl Editor {
                     .trim()
                     .parse()
                     .map_err(|_| Refused::at(Field::Sockets, "Enter a whole socket count"))?,
-                ..self.processor
+                model: match &self.processor.model {
+                    CpuModel::Named(name) => {
+                        let trimmed = name.trim();
+                        trimmed.parse::<CpuModel>().unwrap_or_else(|_| CpuModel::Named(trimmed.to_owned()))
+                    }
+                    other => other.clone(),
+                },
+                ..self.processor.clone()
             },
             cpu_priority: self.cpu_priority,
             cpu_affinity: parse_cpu_affinity(&self.cpu_affinity).map_err(|why| Refused::at(Field::CpuAffinity, why))?,
             serial: self.serial,
             sound: self.sound,
+            sound_model: self.sound_model,
             microphone: self.microphone,
             balloon: self.balloon,
             overcommit: self.overcommit,
@@ -810,10 +923,17 @@ impl Editor {
             boot_order: self.boot_order,
             network_card: self.network_card,
             disk_controller: self.disk_controller,
+            machine_type: if self.architecture.resolved() == Architecture::X86_64 {
+                self.machine_type
+            } else {
+                MachineType::Auto
+            },
+            disk_serial: self.suggested.disk_serial.clone(),
             // A choice that matches the label's default is not saved, so it follows a later change of label.
             guest_agent: self.guest_agent.filter(|&on| on != agent_by_default(self.guest.trim())),
             rng: self.rng,
             gpu_partition: self.gpu_partition,
+            usb_devices: self.usb_devices.clone(),
         };
         definition.validate().map_err(|invalid| Refused {
             field: boxcraft_engine::rule_setting(&invalid).and_then(Field::of),
@@ -926,7 +1046,7 @@ impl Editor {
         } else if self.fixed_disk {
             caption(ui, "CPU, memory and network changes apply at the next disk boot.");
         }
-        ui.add_space(8.);
+        ui.add_space(super::gaps(ui).stack);
         // A refusal about no one field, such as the library changing on disk, is said here, where it was asked.
         if let Some(refused) = self.problem.refused.as_ref().filter(|refused| refused.field.is_none()) {
             refusal(ui, &refused.message);
@@ -952,7 +1072,13 @@ impl Editor {
             {
                 event = Some(Event::Save(Some(AfterSave::Start)));
             }
-            let label = if start { "Create only" } else if new { "Create machine" } else { "Save changes" };
+            let label = if start {
+                "Create only"
+            } else if new {
+                "Create machine"
+            } else {
+                "Save changes"
+            };
             if Button::new(label)
                 .icon(IconId::new("save"))
                 .variant(if start { Variant::SECONDARY } else { Variant::PRIMARY })
@@ -998,7 +1124,7 @@ impl Editor {
                 "Choose an installer for suggested settings, or fill in the details yourself."
             },
         );
-        ui.add_space(12.);
+        ui.add_space(super::space(ui).pad.regular);
         ui.horizontal(|ui| {
             if action(ui, "Choose ISO", "folder_open", Variant::SECONDARY) {
                 *event = Some(Event::ChooseIso);
@@ -1024,10 +1150,10 @@ impl Editor {
         if !self.hint.is_empty() {
             caption(ui, &self.hint);
         }
-        ui.add_space(18.);
+        ui.add_space(super::gaps(ui).section);
         super::section(ui, "Machine");
         self.general(ui, focus);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Hardware");
         if self.expanded {
             self.hardware(ui);
@@ -1080,7 +1206,7 @@ impl Editor {
             ui.add_space(super::gaps(ui).inline);
             caption(ui, RUNNING);
         }
-        ui.add_space(12.);
+        ui.add_space(super::space(ui).pad.regular);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(CATEGORY_LIST_WIDTH);
@@ -1092,15 +1218,7 @@ impl Editor {
                 ui.add_space(super::gaps(ui).inline);
                 if self.category == Category::Raw {
                     if let (Some(id), Some((manager, saved_iso))) = (self.id, raw_context) {
-                        let form_clean = self.iso.as_ref() == saved_iso
-                            && self.floppy == self.saved_floppy
-                            && manager.get(id).is_ok_and(|machine| {
-                                let mut saved = machine.config.clone();
-                                // Match the normalization in checked() without changing the saved definition.
-                                saved.guest_agent =
-                                    saved.guest_agent.filter(|&on| on != agent_by_default(saved.guest.trim()));
-                                self.checked().is_ok_and(|config| config == saved)
-                            });
+                        let form_clean = self.form_clean(saved_iso);
                         match &mut self.raw {
                             Some(Ok(raw)) => {
                                 *event = raw.show_json(ui, manager, id, form_clean, self.running).map(Event::SaveRaw);
@@ -1229,16 +1347,15 @@ impl Editor {
         let notes = self.notes.clone();
         ui.horizontal(|ui| {
             field_label(ui, "Notes");
-            ui.allocate_ui(egui::vec2(ui.available_width(), 96.), |ui| {
-                let field = TextField::new("Notes", Bind::bound(&mut self.notes))
-                    .id_salt("Notes")
-                    .placeholder("What this machine is for")
-                    .lines(4)
-                    .wraps()
-                    .limit(2000)
-                    .sizing(Sizing::Fill);
-                take_focus(field, &mut self.problem, Field::Notes).show(ui);
-            });
+            let field = TextField::new("Notes", Bind::bound(&mut self.notes))
+                .id_salt("Notes")
+                .placeholder("What this machine is for")
+                .lines(4)
+                .max_lines(4)
+                .wraps()
+                .limit(2000)
+                .sizing(Sizing::FillWidth);
+            take_focus(ui, field, &mut self.problem, Field::Notes).show(ui);
         });
         self.problem.edited(Field::Notes, self.notes != notes);
         beside(ui, &self.problem, Field::Notes);
@@ -1247,9 +1364,9 @@ impl Editor {
             ui,
             "Machines with the same group name are listed under one heading. Type a new name to start a group. Group, notes and favorite only organize the list and never touch the disk.",
         );
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         ui.add_enabled_ui(editable, |ui| self.clipboard_section(ui));
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Starting and closing");
         if self.runs_on_qemu || super::PERSISTENT_HOST {
             ui.add_enabled_ui(editable, |ui| {
@@ -1372,7 +1489,7 @@ impl Editor {
             self.non_linux_system_page(ui);
             return;
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Memory management");
         Checkbox::new(Bind::bound(&mut self.balloon)).label("Add a memory balloon").show(ui);
         caption(
@@ -1380,7 +1497,7 @@ impl Editor {
             "Off by default. At the next disk boot the console's Devices menu can lower the running guest's memory to as little as a quarter, 256 MiB at least, and give it back. The guest needs the virtio balloon driver, which Linux includes; a guest without it keeps all its memory.",
         );
         self.overcommit(ui);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         self.clock_section(ui);
     }
 
@@ -1429,7 +1546,7 @@ impl Editor {
                 ui,
                 "Standard VGA is the compatible choice for guests without a VirtIO display driver. Resize guest to window needs VirtIO. Automatic gives 64-bit guests VirtIO and 32-bit guests Standard VGA. VirtIO 3D draws the guest's OpenGL, and Vulkan with the second 3D choice, on a GPU of this computer. The setting applies at the next start.",
             );
-            ui.add_space(14.);
+            ui.add_space(super::space(ui).inset.page_gap);
             let vga_only = self.display.resolved(self.architecture) == DisplayAdapter::Vga;
             ui.horizontal_wrapped(|ui| {
                 field_label(ui, "Video memory");
@@ -1479,7 +1596,7 @@ impl Editor {
             );
         }
         self.acceleration(ui);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Remote display");
         match self.no_remote_display.clone() {
             None => self.link(
@@ -1613,7 +1730,7 @@ impl Editor {
         if Button::new("Virtual networks…").variant(Variant::SECONDARY).show(ui).clicked() {
             *event = Some(Event::Open(Linked::VirtualNetworks));
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Port forwarding");
         match &self.links.no_forwarding {
             None => self.link(
@@ -1642,7 +1759,7 @@ impl Editor {
         }
         ui.add_space(super::gaps(ui).section);
         self.guest_agent_section(ui, super::PERSISTENT_HOST || self.runs_on_qemu);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Random number generator");
         // Only a QEMU disk guest has the device, on Linux and on a Mac alike.
         if super::PERSISTENT_HOST || self.runs_on_qemu {
@@ -1655,19 +1772,148 @@ impl Editor {
             readout(ui, "Saved random number generator", if self.rng { "On" } else { "Off" });
             caption(ui, &format!("The random number generator is offered for QEMU disk guests. {ELSEWHERE}"));
         }
-        ui.add_space(14.);
-        super::section(ui, "USB and GPU devices of this computer");
+        ui.add_space(super::space(ui).inset.page_gap);
+        self.usb_devices_section(ui, super::PERSISTENT_HOST);
+        ui.add_space(super::gaps(ui).section);
+        super::section(ui, "GPU passthrough");
         caption(
             ui,
             if super::PERSISTENT_HOST {
-                "Handing a USB device or a GPU of this computer to the guest is chosen for one start at a time and is never saved: choose USB & GPU on the machine overview before starting from disk. Under each GPU it lists the host preparation for this computer, step by step, with the commands to run yourself."
+                "Handing a spare GPU of this computer to the guest is chosen for one start at a time and is never saved: choose USB & GPU on the machine overview before starting from disk. Under each GPU it lists the host preparation for this computer, step by step, with the commands to run yourself."
             } else {
-                "Handing a USB device or a GPU of this computer to the guest is offered for QEMU disk guests on Linux x86-64. There, USB & GPU on the machine overview and boxcraft-cli gpu-readiness --steps guide the host preparation."
+                "Handing a spare GPU of this computer to the guest is offered for QEMU disk guests on Linux x86-64. There, USB & GPU on the machine overview and boxcraft-cli gpu-readiness --steps guide the host preparation."
             },
         );
         ui.add_space(super::gaps(ui).section);
         super::section(ui, "GPU partition");
         self.gpu_partition_section(ui);
+    }
+
+    fn usb_devices_section(&mut self, ui: &mut Ui, offered: bool) {
+        use boxcraft_engine::UsbDevice;
+        super::section(ui, "USB devices");
+        if !offered {
+            if !self.usb_devices.is_empty() {
+                let names = self.usb_devices.iter().map(UsbDevice::display_name).collect::<Vec<_>>().join(", ");
+                readout(ui, "Saved USB devices", &names);
+            }
+            caption(
+                ui,
+                &format!(
+                    "Saved USB passthrough devices and live USB hot-plugging are offered for QEMU disk guests on Linux x86-64. {ELSEWHERE}"
+                ),
+            );
+            return;
+        }
+        caption(
+            ui,
+            "Saved host USB devices attach when this guest starts from disk. A missing, blocked or already-held device warns without failing the start. While the guest runs, use Devices → USB devices… in its console or boxcraft-cli device to attach or detach devices.",
+        );
+        if self.usb_devices.is_empty() {
+            caption(ui, "No saved USB devices.");
+        } else {
+            let mut remove = None;
+            for (index, saved) in self.usb_devices.iter().enumerate() {
+                ui.push_id(index, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        Text::new(saved.display_name()).show(ui);
+                        if !self.running && action(ui, "Remove", "trash", Variant::GHOST) {
+                            remove = Some(index);
+                        }
+                    });
+                });
+            }
+            if let Some(index) = remove {
+                self.usb_devices.remove(index);
+            }
+        }
+        if self.running {
+            return;
+        }
+        ui.add_space(super::gaps(ui).inline);
+        if action(ui, "Scan host USB devices", "refresh", Variant::SECONDARY) {
+            self.host_usb = Some(boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect());
+        }
+        let Some(host_usb) = self.host_usb.clone() else {
+            return;
+        };
+        if host_usb.is_empty() {
+            caption(ui, "No host USB devices detected.");
+            return;
+        }
+        let at_limit = self.usb_devices.len() >= UsbDevice::MAX_PER_MACHINE;
+        for dev in &host_usb {
+            let (Some(vendor), Some(product)) = (&dev.vendor, &dev.product) else { continue };
+            let title = if dev.label.trim().is_empty() {
+                format!("{vendor}:{product}")
+            } else {
+                format!("{} ({vendor}:{product})", dev.label.trim())
+            };
+            ui.push_id(&dev.id, |ui| {
+                if let Some(reason) = &dev.blocked {
+                    caption(ui, &format!("{title} — {reason}"));
+                    return;
+                }
+                let clean_label: String = dev
+                    .label
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(UsbDevice::MAX_LABEL_CHARS)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned();
+                let by_id = UsbDevice {
+                    vendor: vendor.clone(),
+                    product: product.clone(),
+                    bus: None,
+                    port: None,
+                    label: clean_label.clone(),
+                };
+                let by_port = dev.bus.zip(dev.port.clone()).map(|(bus, port)| UsbDevice {
+                    vendor: vendor.clone(),
+                    product: product.clone(),
+                    bus: Some(bus),
+                    port: Some(port),
+                    label: clean_label,
+                });
+                ui.horizontal_wrapped(|ui| {
+                    Text::new(title).show(ui);
+                    let id_saved = self.usb_devices.iter().any(|u| {
+                        u.vendor.eq_ignore_ascii_case(&by_id.vendor)
+                            && u.product.eq_ignore_ascii_case(&by_id.product)
+                            && u.bus.is_none()
+                    });
+                    if Button::new("Save (vendor:product)")
+                        .variant(Variant::SECONDARY)
+                        .enabled(!at_limit && !id_saved)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.usb_devices.push(by_id);
+                    }
+                    if let Some(pinned) = by_port {
+                        let port_saved = self.usb_devices.iter().any(|u| {
+                            u.vendor.eq_ignore_ascii_case(&pinned.vendor)
+                                && u.product.eq_ignore_ascii_case(&pinned.product)
+                                && u.bus == pinned.bus
+                                && u.port == pinned.port
+                        });
+                        if Button::new(format!(
+                            "Save (port {}-{})",
+                            pinned.bus.unwrap(),
+                            pinned.port.as_deref().unwrap_or("")
+                        ))
+                        .variant(Variant::SECONDARY)
+                        .enabled(!at_limit && !port_saved)
+                        .show(ui)
+                        .clicked()
+                        {
+                            self.usb_devices.push(pinned);
+                        }
+                    }
+                });
+            });
+        }
     }
 
     /// Hyper-V GPU partitioning: a share of this computer's GPU for a Windows guest, saved with the machine.
@@ -1773,10 +2019,10 @@ impl Editor {
         }
         self.tpm_section(ui);
         // A QEMU disk boot configures it. Other starts refuse a machine that has it on.
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Secure Boot");
         self.secure_boot(ui);
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Disk encryption");
         saved(
             ui,
@@ -1799,7 +2045,7 @@ impl Editor {
 
     /// Data disks of a Linux disk guest. Each action runs at once on the powered-off machine.
     fn data_disk_rows(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Data disks");
         for (index, disk) in self.data_disks.iter().enumerate() {
             ui.horizontal_wrapped(|ui| {
@@ -1886,7 +2132,7 @@ impl Editor {
         if !qemu {
             caption(ui, "The disk controller choice is offered for QEMU disk guests.");
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Optical drive");
         let disc = self.iso.as_ref().and_then(|iso| iso.file_name()).map(|name| name.to_string_lossy().into_owned());
         readout(ui, "Disc", disc.as_deref().unwrap_or("Empty"));
@@ -1916,7 +2162,7 @@ impl Editor {
             }
             _ => {}
         }
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Snapshots");
         let why = if super::APPLE_MANAGED_HOST {
             "On a Mac, snapshots and automatic snapshots are offered for a disk QEMU runs. Apple's Virtualization framework has no snapshots. The saved number is kept."
@@ -1931,7 +2177,7 @@ impl Editor {
     }
 
     fn floppy_rows(&mut self, ui: &mut Ui, event: &mut Option<Event>) {
-        ui.add_space(14.);
+        ui.add_space(super::space(ui).inset.page_gap);
         super::section(ui, "Floppy drive");
         let name = self
             .floppy
@@ -1966,15 +2212,13 @@ impl Editor {
         let guest = self.guest.clone();
         ui.horizontal(|ui| {
             field_label(ui, "Guest OS");
-            ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-                let picker = ComboBox::new("Guest OS", Bind::bound(&mut self.guest), &self.guest_options)
-                    .id_salt("Guest OS")
-                    .placeholder("Choose an operating system")
-                    .sizing(Sizing::Fill);
-                let picker = take_focus(picker, &mut self.problem, Field::Guest);
-                let picked = picker.show(ui);
-                self.guest_overridden |= picked.edit.response.changed() || picked.edit.submitted;
-            });
+            let picker = ComboBox::new("Guest OS", Bind::bound(&mut self.guest), &self.guest_options)
+                .id_salt("Guest OS")
+                .placeholder("Choose an operating system")
+                .sizing(Sizing::FillWidth);
+            let picker = take_focus(ui, picker, &mut self.problem, Field::Guest);
+            let picked = picker.show(ui);
+            self.guest_overridden |= picked.edit.response.changed() || picked.edit.submitted;
         });
         self.problem.edited(Field::Guest, self.guest != guest);
         beside(ui, &self.problem, Field::Guest);
@@ -1985,9 +2229,10 @@ impl Editor {
         if self.firmware != Firmware::Uefi
             || self.architecture == Architecture::X86
             || self.disk_controller == DiskController::Ide
+            || self.machine_type == MachineType::Pc
         {
             const REASON: &str =
-                "Secure Boot needs UEFI firmware on a 64-bit machine with a disk controller other than IDE.";
+                "Secure Boot needs UEFI firmware on a 64-bit Q35 machine with a disk controller other than IDE.";
             if !self.secure_boot.is_off() || (self.fixed_disk && self.secure_boot != self.secure_boot_saved) {
                 choices_where(ui, "Secure Boot", &mut self.secure_boot, SecureBoot::ALL, SecureBoot::label, |mode| {
                     (!mode.is_off()).then_some(REASON)
@@ -2029,7 +2274,7 @@ impl Editor {
             let before_replace = self.replace_variables;
             let replace = Checkbox::new(Bind::bound(&mut self.replace_variables))
                 .label("Replace this machine's UEFI variables file");
-            take_focus(replace, &mut self.problem, Field::SecureBoot).show(ui);
+            take_focus(ui, replace, &mut self.problem, Field::SecureBoot).show(ui);
             self.problem.edited(Field::SecureBoot, self.replace_variables != before_replace);
         }
         beside(ui, &self.problem, Field::SecureBoot);
@@ -2051,6 +2296,35 @@ impl Editor {
             choices_where(ui, "Firmware", &mut self.firmware, Firmware::ALL, Firmware::label, |firmware| {
                 architecture.firmware_refusal(firmware)
             });
+            if architecture.resolved() != Architecture::X86_64 && self.machine_type != MachineType::Auto {
+                self.machine_type = MachineType::Auto;
+            }
+        }
+        if (super::PERSISTENT_HOST || super::APPLE_MANAGED_HOST) && self.architecture.resolved() == Architecture::X86_64
+        {
+            let before = self.machine_type;
+            let disk_controller = self.disk_controller;
+            let secure_boot = self.secure_boot;
+            choices_where(ui, "Machine type", &mut self.machine_type, MachineType::ALL, MachineType::label, |mt| {
+                match mt {
+                    MachineType::Q35 if disk_controller == DiskController::Ide => {
+                        Some("Q35 has no legacy IDE controller. Switch Disk controller away from IDE first.")
+                    }
+                    MachineType::Pc if disk_controller == DiskController::Sata => Some(
+                        "i440FX has IDE ports and no built-in SATA controller. Choose IDE, VirtIO block or NVMe under Disk controller first.",
+                    ),
+                    MachineType::Pc if !secure_boot.is_off() => {
+                        Some("i440FX cannot run Secure Boot. Turn Secure Boot off first.")
+                    }
+                    _ => None,
+                }
+            });
+            self.problem.edited(Field::MachineType, self.machine_type != before);
+            caption(
+                ui,
+                "Chipset for an x86-64 QEMU disk guest. Automatic chooses Q35 for SATA, VirtIO block and NVMe, and i440FX for IDE.",
+            );
+            beside(ui, &self.problem, Field::MachineType);
         }
         let cpus = self.cpus.clone();
         checked_field(ui, "Virtual CPUs", &mut self.cpus, "Count", &mut self.problem, Field::Cpus);
@@ -2064,9 +2338,135 @@ impl Editor {
         checked_field(ui, "Memory (MiB)", &mut self.memory, "MiB", &mut self.problem, Field::Memory);
     }
 
+    fn ensure_cpu_report(&mut self, ctx: &egui::Context) -> Option<&boxcraft_engine::HostCpuReport> {
+        if let Some(rx) = &self.cpu_probe {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.cpu_probe = None;
+                    self.cpu_model_options = None;
+                    if matches!(self.processor.model, CpuModel::Named(_))
+                        && self.named_cpu_model.is_empty()
+                        && let Some(first) = report.host_model.as_deref().or_else(|| {
+                            report.models.iter().find(|m| m.runnable && m.migration_safe).map(|m| m.name.as_str())
+                        })
+                    {
+                        self.named_cpu_model = first.to_owned();
+                        self.processor.model = CpuModel::Named(self.named_cpu_model.clone());
+                    }
+                    self.cpu_report = Some(report);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cpu_probe = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.cpu_report.is_none() && self.cpu_probe.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            self.cpu_probe = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(boxcraft_engine::cpu_models());
+                wake.request_repaint();
+            });
+        }
+        self.cpu_report.as_ref()
+    }
+
     fn cpu_model(&mut self, ui: &mut Ui, emulated: bool) {
-        let label = if emulated { CpuModel::emulated_label } else { CpuModel::label };
-        choices(ui, "CPU model", &mut self.processor.model, CpuModel::ALL, label);
+        let before = self.processor.model.clone();
+        let is_named = matches!(self.processor.model, CpuModel::Named(_));
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "CPU model");
+            for preset in CpuModel::PRESETS {
+                let selected = self.processor.model == preset;
+                let disabled_reason = (emulated && preset == CpuModel::HostModel)
+                    .then_some("Copy host CPU configuration (host-model) needs native x86-64 virtualization.");
+                let label = if emulated { preset.emulated_label() } else { preset.label() }.to_owned();
+                let mut button = Button::new(label)
+                    .variant(if selected { Variant::PRIMARY } else { Variant::SECONDARY })
+                    .selected(selected)
+                    .enabled(disabled_reason.is_none());
+                if let Some(reason) = disabled_reason {
+                    button = button.tooltip(TooltipSpec::new(reason));
+                }
+                if button.show(ui).clicked() {
+                    self.processor.model = preset;
+                }
+            }
+            if Button::new("Named model")
+                .variant(if is_named { Variant::PRIMARY } else { Variant::SECONDARY })
+                .selected(is_named)
+                .show(ui)
+                .clicked()
+                && !is_named
+            {
+                if self.named_cpu_model.is_empty()
+                    && let Some(report) = &self.cpu_report
+                    && let Some(first) = report.host_model.as_deref().or_else(|| {
+                        report.models.iter().find(|m| m.runnable && m.migration_safe).map(|m| m.name.as_str())
+                    })
+                {
+                    self.named_cpu_model = first.to_owned();
+                }
+                self.processor.model = CpuModel::Named(self.named_cpu_model.clone());
+            }
+        });
+        if matches!(self.processor.model, CpuModel::Named(_)) {
+            let report = self.ensure_cpu_report(ui.ctx()).cloned();
+            let options = if let Some(report) = &report {
+                self.cpu_model_options.get_or_insert_with(|| {
+                    report
+                        .models
+                        .iter()
+                        .filter(|m| m.runnable && matches!(m.name.parse::<CpuModel>(), Ok(CpuModel::Named(_))))
+                        .map(|m| Entry::new(m.name.clone(), m.name.clone()))
+                        .collect()
+                })
+            } else {
+                self.cpu_model_options.get_or_insert_with(Vec::new)
+            };
+            let before_name = self.named_cpu_model.clone();
+            FieldGroup::new("Named CPU model").show(ui, |ui, _| {
+                FormField::new("Named CPU model").show(ui, |ui, _| {
+                    let picker = ComboBox::new("Named CPU model", Bind::bound(&mut self.named_cpu_model), options)
+                        .id_salt("Named CPU model")
+                        .placeholder("e.g. Skylake-Client-v4")
+                        .sizing(Sizing::Fill);
+                    take_focus(ui, picker, &mut self.problem, Field::CpuModel).show(ui);
+                });
+            });
+            if self.named_cpu_model != before_name {
+                self.processor.model = CpuModel::Named(self.named_cpu_model.trim().to_owned());
+            }
+            let trimmed = self.named_cpu_model.trim();
+            if let Some(report) = &report {
+                if let Some(found) = report.models.iter().find(|m| m.name == trimmed)
+                    && !found.runnable
+                {
+                    caption(
+                        ui,
+                        &format!(
+                            "This host cannot run {trimmed}: QEMU reports missing host features {}.",
+                            found.unavailable_features.join(", ")
+                        ),
+                    );
+                }
+            } else {
+                caption(ui, "Checking host CPU models…");
+            }
+        } else if self.processor.model == CpuModel::HostModel && !emulated {
+            match self.ensure_cpu_report(ui.ctx()) {
+                Some(report) => {
+                    if let Some(resolved) = report.host_model.as_deref() {
+                        caption(ui, &format!("Resolves to {resolved} on this host."));
+                    }
+                }
+                None => caption(ui, "Checking host CPU models…"),
+            }
+        }
+        self.problem.edited(Field::CpuModel, self.processor.model != before);
+        beside(ui, &self.problem, Field::CpuModel);
     }
 
     fn processor(&mut self, ui: &mut Ui) {
@@ -2096,6 +2496,13 @@ impl Editor {
             Field::CpuAffinity,
         );
         self.cpu_model(ui, false);
+        Checkbox::new(Bind::bound(&mut self.processor.mitigations))
+            .label("Enable available CPU security flaw mitigations")
+            .show(ui);
+        caption(
+            ui,
+            "Adds host-supported x86 security flaw mitigation flags (such as spec-ctrl, ssbd and md-clear) on the next start.",
+        );
         let host = &*super::NESTED;
         ui.horizontal_wrapped(|ui| {
             field_label(ui, "Nested virtualization");
@@ -2397,6 +2804,10 @@ impl Editor {
                 if !self.sound {
                     self.microphone = false;
                 }
+                let arm = self.architecture.resolved() == Architecture::Aarch64;
+                choices_where(ui, "Sound model", &mut self.sound_model, SoundModel::ALL, SoundModel::label, |choice| {
+                    (arm && choice == SoundModel::Ac97).then_some("AC97 needs an x86 or x86-64 guest.")
+                });
                 caption(ui, note);
                 ui.add_space(crate::gaps(ui).section);
                 Checkbox::new(Bind::bound(&mut self.microphone))
@@ -2422,6 +2833,11 @@ impl Editor {
                 }
             }
         }
+        if !qemu_sound && self.sound_model == SoundModel::Ac97 {
+            choices_where(ui, "Sound model", &mut self.sound_model, SoundModel::ALL, SoundModel::label, |choice| {
+                (choice == SoundModel::Ac97).then_some("AC97 needs an x86 or x86-64 QEMU disk guest.")
+            });
+        }
     }
 }
 
@@ -2435,9 +2851,9 @@ enum SoundView {
 fn sound_view(macos: bool, apple_host: bool, qemu_sound: bool, macos_guest: bool, fixed_disk: bool) -> SoundView {
     if qemu_sound {
         SoundView::Editable(if macos {
-            "Off by default. Adds an Intel HD Audio card for playback through CoreAudio at the next disk boot. Microphone input stays off unless enabled below. Adjust or mute it with this Mac's volume controls. Guided installs and live ISO sessions have no sound."
+            "Off by default. Plays sound through CoreAudio at the next disk boot. Default gives the guest Intel HD Audio. Microphone input stays off unless enabled below. Adjust or mute it with this Mac's volume controls. Guided installs and live ISO sessions have no sound."
         } else {
-            "Off by default. Adds an Intel HD Audio card for playback through PulseAudio or PipeWire at the next disk boot. Microphone input stays off unless enabled below. Adjust or mute it in the host's volume mixer. Guided installs and live ISO sessions have no sound."
+            "Off by default. Plays sound through PulseAudio or PipeWire at the next disk boot. Default gives the guest Intel HD Audio. Microphone input stays off unless enabled below. Adjust or mute it in the host's volume mixer. Guided installs and live ISO sessions have no sound."
         })
     } else if apple_host && macos_guest {
         SoundView::ReadOnly(
@@ -2635,7 +3051,7 @@ fn focused_checked_field(
     field: Field,
     focus: bool,
 ) {
-    let changed = text_field(ui, label, value, hint, problem.focus(field) || focus);
+    let changed = text_field(ui, label, value, hint, (!ui.is_sizing_pass() && problem.focus(field)) || focus);
     problem.edited(field, changed);
     beside(ui, problem, field);
 }
@@ -2645,19 +3061,17 @@ fn text_field(ui: &mut Ui, label: &'static str, value: &mut String, hint: &'stat
     let before = value.clone();
     ui.horizontal(|ui| {
         field_label(ui, label);
-        ui.allocate_ui(egui::vec2(ui.available_width(), 30.), |ui| {
-            let text =
-                TextField::new(label, Bind::bound(&mut *value)).id_salt(label).placeholder(hint).sizing(Sizing::Fill);
-            let text = if focus { text.request_focus(FocusRequest::Take) } else { text };
-            text.show(ui);
-        });
+        let text =
+            TextField::new(label, Bind::bound(&mut *value)).id_salt(label).placeholder(hint).sizing(Sizing::FillWidth);
+        let text = if focus { text.request_focus(FocusRequest::Take) } else { text };
+        text.show(ui);
     });
     *value != before
 }
 
 /// Asks for the focus on a field's control when its refusal is new.
-fn take_focus<C: craft_ui::contract::Props>(control: C, problem: &mut Problem, field: Field) -> C {
-    if problem.focus(field) { control.request_focus(FocusRequest::Take) } else { control }
+fn take_focus<C: craft_ui::contract::Props>(ui: &Ui, control: C, problem: &mut Problem, field: Field) -> C {
+    if !ui.is_sizing_pass() && problem.focus(field) { control.request_focus(FocusRequest::Take) } else { control }
 }
 
 /// The refusal about `field`, under it and lined up with the controls.
@@ -3164,8 +3578,8 @@ mod tests {
 
     #[test]
     fn every_setting_has_one_category_and_the_way_there_names_it() {
-        use super::{Category, Linked, MachineId, describe};
-        use boxcraft_engine::Manager;
+        use super::{Category, Linked, MachineId};
+        use boxcraft_engine::{Manager, describe};
 
         let dir = tempfile::tempdir().unwrap();
         let mut manager = Manager::open(Some(dir.path().join("lab.json"))).unwrap();
@@ -3221,6 +3635,7 @@ mod tests {
         let initial = Definition {
             name: "Workstation".into(),
             guest: "Ubuntu".into(),
+            architecture: super::Architecture::X86_64,
             cpus: 4,
             memory_mib: 8192,
             network: Network::HostOnly,
@@ -3235,12 +3650,20 @@ mod tests {
         let restored = Definition {
             name: "Workstation".into(),
             guest: "Debian".into(),
+            architecture: super::Architecture::X86_64,
             cpus: 2,
             memory_mib: 2048,
             network: Network::Internal,
             display: DisplayAdapter::Virtio,
             monitors: 2,
-            processor: Processor { sockets: 2, threads: 1, model: CpuModel::Baseline, nested: Some(false) },
+            processor: Processor {
+                sockets: 2,
+                threads: 1,
+                model: CpuModel::Baseline,
+                nested: Some(false),
+                mitigations: true,
+            },
+            machine_type: boxcraft_engine::MachineType::Q35,
             serial: Serial::ALL[1],
             sound: true,
             balloon: false,
@@ -3250,6 +3673,7 @@ mod tests {
             watchdog: false,
             network_card: NetworkCard::Pcnet,
             disk_controller: DiskController::Nvme,
+            disk_serial: "LAB-A.42".into(),
             guest_agent: Some(false),
             rng: false,
             notes: "Keep local notes".into(),
@@ -3677,5 +4101,173 @@ mod tests {
         editor.borrow_mut().network = Network::Nat;
         let nat = editor.borrow().checked().expect("valid NAT definition");
         assert!(nat.virtual_network.is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn system_settings_select_machine_type_cpu_model_and_mitigations() {
+        use boxcraft_engine::{Architecture, CpuDefinition, CpuModel, DiskController, HostCpuReport, MachineType};
+        use craft_ui::testing::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut initial = Editor::new(
+            Some(super::MachineId::new_v4()),
+            Definition { name: "Lab".into(), architecture: Architecture::X86_64, ..Default::default() },
+        );
+        // Inject a synthetic CPU discovery report so this UI test never spawns QEMU.
+        initial.cpu_report = Some(HostCpuReport {
+            supported: true,
+            accel: Some("kvm".into()),
+            host_model: Some("Skylake-Client-v4".into()),
+            host_mitigations: vec!["spec-ctrl".into()],
+            mitigations_probed: true,
+            models: vec![
+                CpuDefinition {
+                    name: "Skylake-Client-v4".into(),
+                    runnable: true,
+                    unavailable_features: vec![],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+                CpuDefinition {
+                    name: "phenom".into(),
+                    runnable: false,
+                    unavailable_features: vec!["3dnow".into()],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+            ],
+            note: None,
+        });
+        let editor = Rc::new(RefCell::new(initial));
+        let state = editor.clone();
+        let mut fixture = Fixture::new(move |ui| state.borrow_mut().hardware(ui));
+        fixture.room(egui::vec2(960., 1200.)).settle();
+
+        // On SATA, i440FX is disabled while Q35 is enabled.
+        let i440fx = fixture.by_label("i440FX").expect("i440FX button");
+        assert!(fixture.tree().is_disabled_key(i440fx.node));
+        let q35 = fixture.by_label("Q35").expect("Q35 button");
+        assert!(!fixture.tree().is_disabled_key(q35.node));
+        fixture.click(&q35);
+        fixture.settle();
+
+        // Select Copy host CPU (host-model) and verify resolved caption + mitigations toggle.
+        let host_model = fixture.by_label("Copy host CPU (host-model)").expect("host-model button");
+        fixture.click(&host_model);
+        fixture.settle();
+        assert!(fixture.texts().iter().any(|run| run.text.contains("Resolves to Skylake-Client-v4")));
+        let mitigations =
+            fixture.by_label("Enable available CPU security flaw mitigations").expect("mitigations checkbox");
+        fixture.click(&mitigations);
+        fixture.settle();
+
+        let saved = editor.borrow().definition().unwrap();
+        assert_eq!(saved.machine_type, MachineType::Q35);
+        assert_eq!(saved.processor.model, CpuModel::HostModel);
+        assert!(saved.processor.mitigations);
+
+        // Select Named model (auto-fills host_model) and verify unrunnable warning caption.
+        let named_btn = fixture.by_label("Named model").expect("Named model button");
+        fixture.click(&named_btn);
+        fixture.settle();
+        assert_eq!(editor.borrow().definition().unwrap().processor.model, CpuModel::Named("Skylake-Client-v4".into()));
+        editor.borrow_mut().named_cpu_model = "phenom".into();
+        editor.borrow_mut().processor.model = CpuModel::Named("phenom".into());
+        fixture.settle();
+        assert!(fixture.texts().iter().any(|run| run.text.contains("missing host features 3dnow")));
+
+        // Typing a preset name into Named canonicalizes to the preset enum variant on save.
+        editor.borrow_mut().named_cpu_model = "host".into();
+        editor.borrow_mut().processor.model = CpuModel::Named("host".into());
+        assert_eq!(editor.borrow().definition().unwrap().processor.model, CpuModel::Host);
+
+        // Switching architecture away from x86-64 normalizes machine_type even before Hardware redraws.
+        editor.borrow_mut().architecture = Architecture::Aarch64;
+        assert_eq!(editor.borrow().definition().unwrap().machine_type, MachineType::Auto);
+        fixture.settle();
+        assert_eq!(editor.borrow().machine_type, MachineType::Auto);
+
+        // Switching back to x86-64 + IDE disables Q35 and enables i440FX.
+        editor.borrow_mut().architecture = Architecture::X86_64;
+        editor.borrow_mut().disk_controller = DiskController::Ide;
+        editor.borrow_mut().machine_type = MachineType::Auto;
+        fixture.settle();
+        let q35_now = fixture.by_label("Q35").expect("Q35 button");
+        assert!(fixture.tree().is_disabled_key(q35_now.node));
+        let i440fx_now = fixture.by_label("i440FX").expect("i440FX button");
+        assert!(!fixture.tree().is_disabled_key(i440fx_now.node));
+        fixture.click(&i440fx_now);
+        fixture.settle();
+        assert_eq!(editor.borrow().definition().unwrap().machine_type, MachineType::Pc);
+    }
+
+    #[test]
+    fn usb_devices_settings_save_by_id_or_port_show_permissions_and_remove() {
+        use super::MachineId;
+        use boxcraft_engine::Device;
+        use craft_ui::testing::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        let editor = Rc::new(RefCell::new(Editor::new(
+            Some(MachineId::new_v4()),
+            Definition { name: "Lab".into(), ..Default::default() },
+        )));
+        editor.borrow_mut().host_usb = Some(vec![
+            Device {
+                id: "1:4:1050:0407".into(),
+                label: "Security Key".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("1.2".into()),
+                vendor: Some("1050".into()),
+                product: Some("0407".into()),
+                blocked: None,
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+            Device {
+                id: "1:5:046d:c52b".into(),
+                label: "Keyboard".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("2".into()),
+                vendor: Some("046d".into()),
+                product: Some("c52b".into()),
+                blocked: Some("Input, storage and hub interfaces are protected".into()),
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+        ]);
+        let state = Rc::clone(&editor);
+        let mut fixture = Fixture::new(move |ui| state.borrow_mut().usb_devices_section(ui, true));
+        fixture.room(egui::vec2(960., 600.)).settle();
+        assert!(fixture.texts().iter().any(|r| r.text.contains("protected")));
+
+        let save_id = fixture.by_label("Save (vendor:product)").expect("save by id");
+        fixture.click(&save_id);
+        fixture.settle();
+        let save_port = fixture.by_label("Save (port 1-1.2)").expect("save by port");
+        fixture.click(&save_port);
+        fixture.settle();
+        let saved = editor.borrow().checked().unwrap();
+        assert_eq!(saved.usb_devices.len(), 2);
+        assert_eq!(saved.usb_devices[0].spec(), "1050:0407");
+        assert_eq!(saved.usb_devices[1].spec(), "1050:0407@1-1.2");
+
+        // Remove the first entry and verify the non-Linux read-only view displays the remaining one.
+        let remove = fixture.by_label("Remove").expect("remove button");
+        fixture.click(&remove);
+        fixture.settle();
+        assert_eq!(editor.borrow().usb_devices.len(), 1);
+
+        let mut non_linux = Editor::new(Some(MachineId::new_v4()), editor.borrow().checked().unwrap());
+        let mut ro_fixture = Fixture::new(move |ui| non_linux.usb_devices_section(ui, false));
+        ro_fixture.room(egui::vec2(960., 400.)).settle();
+        assert!(ro_fixture.texts().iter().any(|r| r.text.contains("1050:0407@1-1.2")));
     }
 }

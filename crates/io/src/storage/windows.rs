@@ -325,7 +325,12 @@ pub fn copy_disk(
     result
 }
 
-pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) -> Result<(), Error> {
+pub(super) fn snapshot(
+    lease: &DiskLease,
+    name: &str,
+    action: SnapshotAction,
+    description: Option<&str>,
+) -> Result<(), Error> {
     super::validate_name(name)?;
     let file = snapshot_file(&lease.dir, name);
     let stage = lease.dir.join(STAGE);
@@ -341,14 +346,22 @@ pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) ->
         }
         SnapshotAction::Create => {
             copy_verified(&lease.image, &stage)?;
-            let change = Change { create: Some(name), ..Default::default() };
-            recorded(lease, &change, || publish(&stage, &file))
+            let change = Change { create: Some(name), create_description: description, ..Default::default() };
+            let result = recorded(lease, &change, || publish(&stage, &file));
+            if result.is_err() {
+                let _ = fs::remove_file(&stage);
+            }
+            result
         }
         _ if !lease.snapshots.iter().any(|n| n == name) => Err(disk_error("Snapshot not found")),
         SnapshotAction::Restore => {
             copy_verified(&file, &stage)?;
             let change = Change { restore: Some(name), ..Default::default() };
-            recorded(lease, &change, || publish(&stage, &lease.image))
+            let result = recorded(lease, &change, || publish(&stage, &lease.image));
+            if result.is_err() {
+                let _ = fs::remove_file(&stage);
+            }
+            result
         }
         SnapshotAction::Delete => {
             let gone = [name.to_owned()];
@@ -360,7 +373,7 @@ pub(super) fn snapshot(lease: &DiskLease, name: &str, action: SnapshotAction) ->
 /// Make one rename or removal that changes the snapshots, with the snapshot tree's record written
 /// around it as `tree` explains. A failed step has left the files as they were.
 fn recorded(lease: &DiskLease, change: &Change, step: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
-    let plan = tree::before(&lease.dir, &lease.snapshots, change);
+    let plan = tree::prepare_offline(&lease.dir, &lease.snapshots, change)?;
     if let Err(error) = step() {
         tree::failed(&lease.dir, &lease.snapshots, change);
         return Err(error);
@@ -500,7 +513,7 @@ mod tests {
         let dir = directory(&path, machine.id).unwrap();
         let image = dir.join(IMAGE);
         let open = || lease(&path, &machine).unwrap();
-        let edit = |name: &str, action| snapshot(&open(), name, action);
+        let edit = |name: &str, action| snapshot(&open(), name, action, None);
         let one = fs::read(&image).unwrap();
 
         edit("Base", SnapshotAction::Create).unwrap();
@@ -547,7 +560,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("library.json");
         let (library, machine) = fixture(&path, b"source");
-        snapshot(&lease(&path, &machine).unwrap(), "Base", SnapshotAction::Create).unwrap();
+        snapshot(&lease(&path, &machine).unwrap(), "Base", SnapshotAction::Create, None).unwrap();
         let mut copy = machine.clone();
         copy.id = MachineId::new_v4();
         copy.config.name = "copy".into();

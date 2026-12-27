@@ -2,6 +2,8 @@
 
 **The first persistent guest should reach a usable desktop or login prompt without making the user learn virtual hardware.** Treat this as a release requirement for the first supported installer, with the same priority as booting a VM. VMware Workstation Pro's assisted setup and VirtualBox's unattended install are the workflow references. BoxCraft calls it Guided setup.
 
+For a one-time PXE boot from an existing trusted PXE server, use `boxcraft-cli start UUID --pxe` on a Linux x86-64 host. The x86 QEMU disk guest must use BIOS and an e1000 adapter on its saved bridge or tap. Start with no installer or floppy and no suspended state. The flag does not change the saved boot order or create a host network. Later starts without the flag follow the guest's normal boot order. PXE over NAT, UEFI, URL-based installer trees and the desktop workflow are not included.
+
 ## Available in the experiment
 
 ![An empty BoxCraft library on Linux offering New machine, Download an OS, Open appliance and Remote host](get-started.png)

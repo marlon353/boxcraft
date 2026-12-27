@@ -1,14 +1,9 @@
-//! Read metadata for one cold VirtualBox machine without opening media.
-use super::{Error, MAX_DESCRIPTOR, raw::basename};
+//! Read metadata for one cold VirtualBox machine via `craft-vbox`, enforcing
+//! BoxCraft's snapshot naming policy on top of the format parser.
+use super::Error;
 use crate::storage::VirtualBoxMetadata;
 use boxcraft_model::{Architecture, Firmware, MachineId};
-use craft_xml::{Canonical, Doctype, El, Limits, Options};
-use std::{collections::HashMap, io::Read};
-
-// VirtualBox 7 writes the virtualbox.org namespace. Older settings files used innotek.de.
-const NS: Canonical<'static> =
-    Canonical::new(&[("vbox", "http://www.virtualbox.org/"), ("vbox", "http://www.innotek.de/VirtualBox-settings")]);
-const INVALID: Error = Error::Appliance("Expected one standalone VirtualBox machine with locally registered disks");
+use std::io::Read;
 
 pub(crate) struct Machine {
     pub files: Vec<String>,
@@ -31,7 +26,6 @@ pub(crate) struct Medium {
 }
 
 pub(crate) struct Snapshot {
-    pub id: MachineId,
     pub name: String,
     pub parent: Option<String>,
     /// Medium UUID attached to each disk slot at this checkpoint, in sorted slot order.
@@ -48,418 +42,131 @@ pub(crate) struct ColdSnapshots {
     pub current_parent: String,
 }
 
-const MAX_DISKS: usize = 4;
-const SNAPSHOT_LIMIT: usize = 32;
-const SNAPSHOT_DISK: Error = Error::Appliance(
-    "Snapshot import requires a powered-off VM with matching local VDI, VHD or sparse VMDK disks and cold disk-only checkpoints",
-);
-
-fn optional<'a>(node: &'a El, name: &'static str) -> Result<Option<&'a El>, Error> {
-    let mut all = node.children(name);
-    let first = all.next();
-    if all.next().is_some() {
-        return Err(INVALID);
+fn map_error(err: craft_vbox::Error) -> Error {
+    match err {
+        craft_vbox::Error::Invalid => {
+            Error::Appliance("Expected one standalone VirtualBox machine with locally registered disks")
+        }
+        craft_vbox::Error::Xml(msg) => Error::Disk(format!("Invalid VirtualBox settings XML: {msg}")),
+        craft_vbox::Error::SavedOrEncryptedState => Error::Appliance(
+            "Shut down the VirtualBox VM before importing; saved or encrypted VM state cannot be migrated",
+        ),
+        craft_vbox::Error::UnsupportedArchitecture => Error::Appliance("Unsupported VirtualBox platform architecture"),
+        craft_vbox::Error::UnsupportedFirmware => Error::Appliance("Unsupported VirtualBox firmware type"),
+        craft_vbox::Error::Arm64RequiresUefi => Error::Appliance("An Arm64 machine needs UEFI firmware"),
+        craft_vbox::Error::UnsupportedMedia => {
+            Error::Appliance("Linked, encrypted or special VirtualBox media are not supported")
+        }
+        craft_vbox::Error::UnsafeDiskLocation => {
+            Error::Appliance("VirtualBox disk location must be a nearby filename without paths or URLs")
+        }
+        craft_vbox::Error::UnsupportedDiskFormat => {
+            Error::Appliance("Choose a VirtualBox machine with nearby supported VDI, VHD or sparse VMDK disks")
+        }
+        craft_vbox::Error::TooManyDisks { .. } => {
+            Error::Appliance("BoxCraft currently supports at most four disks per imported machine")
+        }
+        craft_vbox::Error::MultipleControllers => {
+            Error::Appliance("Multiple disk controllers need an explicit boot-disk mapping before import")
+        }
+        craft_vbox::Error::UnsupportedSnapshot => Error::Appliance(
+            "Snapshot import requires a powered-off VM with matching local VDI, VHD or sparse VMDK disks and cold disk-only checkpoints",
+        ),
+        craft_vbox::Error::InvalidSnapshotName => Error::Appliance(
+            "Snapshot names must be unique supported names and cannot use BoxCraft automatic snapshot names",
+        ),
+        craft_vbox::Error::SnapshotTopologyChanged => Error::Appliance(
+            "VirtualBox snapshots change attached disk slots; only checkpoints with matching disk topology can be imported",
+        ),
+        craft_vbox::Error::Io(io_err) => Error::File(io_err),
+        _ => Error::Appliance("Expected one standalone VirtualBox machine with locally registered disks"),
     }
-    Ok(first)
-}
-
-fn one<'a>(node: &'a El, name: &'static str) -> Result<&'a El, Error> {
-    optional(node, name)?.ok_or(INVALID)
-}
-
-fn uuid(node: &El) -> Result<MachineId, Error> {
-    node.attr("uuid").and_then(|id| id.parse().ok()).filter(|id: &MachineId| !id.is_nil()).ok_or(INVALID)
 }
 
 pub(crate) fn read(input: impl Read) -> Result<Machine, Error> {
-    let mut bytes = Vec::new();
-    input.take((MAX_DESCRIPTOR + 1) as u64).read_to_end(&mut bytes)?;
-    let mut options = Options::canonical(&NS).strict().with_limits(Limits {
-        max_input: MAX_DESCRIPTOR,
-        max_depth: 2 * SNAPSHOT_LIMIT + 16,
-        max_nodes: 40_000,
-        max_elements: 20_000,
-        max_attrs: 128,
-        max_attrs_total: 40_000,
-    });
-    options.doctype = Doctype::Reject;
-    let xml =
-        options.parse(&bytes).map_err(|error| Error::Disk(format!("Invalid VirtualBox settings XML: {error}")))?;
-    let minor: u8 = xml
-        .attr("version")
-        .and_then(|s| s.split('-').next())
-        .and_then(|s| s.strip_prefix("1."))
-        .and_then(|s| s.parse().ok())
-        .filter(|n| (14..=22).contains(n))
-        .ok_or(INVALID)?;
-    if !xml.is("vbox:VirtualBox") {
-        return Err(INVALID);
-    }
-    let machine = one(&xml, "vbox:Machine")?;
-    if ["stateFile", "stateKeyId", "stateKeyStore"]
-        .into_iter()
-        .any(|key| machine.attr(key).is_some_and(|v| !v.is_empty()))
-    {
-        return Err(Error::Appliance(
-            "Shut down the VirtualBox VM before importing; saved or encrypted VM state cannot be migrated",
-        ));
-    }
-    let name = machine.attr("name").filter(|v| !v.trim().is_empty()).ok_or(INVALID)?;
-    let hardware = one(machine, "vbox:Hardware")?;
-    let platform = optional(machine, "vbox:Platform")?;
-    let architecture = match platform.and_then(|p| p.attr("architecture")) {
-        Some(value) if value.eq_ignore_ascii_case("ARM") => Some(Architecture::Aarch64),
-        Some(value) if value.eq_ignore_ascii_case("x86") => None,
-        None if minor < 20 && platform.is_none() => None,
-        _ => return Err(Error::Appliance("Unsupported VirtualBox platform architecture")),
-    };
-    // OSType is a hint, not proof of the installed OS. Keep the source label so the
-    // Arm Windows profile can choose its NVMe devices instead of the Linux defaults.
-    let guest = machine
-        .attr("OSType")
-        .filter(|s| !s.is_empty() && s.trim() == *s && s.chars().count() <= 80 && !s.chars().any(char::is_control))
-        .map(str::to_owned);
-    let cpus = optional(platform.unwrap_or(hardware), "vbox:CPU")?
-        .and_then(|cpu| cpu.attr("count"))
-        .unwrap_or("1")
-        .parse::<u16>()
-        .ok()
-        .filter(|n| (1..=1024).contains(n))
-        .ok_or(INVALID)?;
-    let memory_mib = one(hardware, "vbox:Memory")?
-        .attr("RAMSize")
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|n| (4..=16_777_216).contains(n))
-        .ok_or(INVALID)?;
-    let firmware = match optional(hardware, "vbox:Firmware")?.and_then(|f| f.attr("type")) {
-        None | Some("BIOS") => Firmware::Bios,
-        Some("EFI" | "EFI64") => Firmware::Uefi,
+    let parsed = craft_vbox::read_machine(input).map_err(map_error)?;
+    let architecture = parsed
+        .architecture
+        .map(|arch| match arch {
+            craft_vbox::Architecture::Aarch64 => Ok(Architecture::Aarch64),
+            _ => Err(Error::Appliance("Unsupported VirtualBox platform architecture")),
+        })
+        .transpose()?;
+    let firmware = match parsed.firmware {
+        craft_vbox::Firmware::Bios => Firmware::Bios,
+        craft_vbox::Firmware::Uefi => Firmware::Uefi,
         _ => return Err(Error::Appliance("Unsupported VirtualBox firmware type")),
     };
-    if architecture == Some(Architecture::Aarch64) && firmware != Firmware::Uefi {
-        return Err(Error::Appliance("An Arm64 machine needs UEFI firmware"));
-    }
-    let registry = one(one(machine, "vbox:MediaRegistry")?, "vbox:HardDisks")?;
-    if machine.attr("currentSnapshot").is_some_and(|v| !v.is_empty())
-        || machine.find_all("vbox:Snapshot").next().is_some()
-    {
-        let snapshots = cold_snapshots(machine, hardware, registry, (firmware, architecture))?;
-        let files = snapshots
-            .current
-            .iter()
-            .map(|id| Ok(snapshots.media.iter().find(|m| m.id == *id).ok_or(INVALID)?.file.clone()))
-            .collect::<Result<Vec<_>, Error>>()?;
-        return Ok(Machine {
-            files,
-            settings: VirtualBoxMetadata { name: name.to_owned(), architecture, guest, cpus, memory_mib, firmware },
-            snapshots: Some(snapshots),
-        });
-    }
-    let mut registered: HashMap<MachineId, &str> = HashMap::new();
-    for disk in registry.children("vbox:HardDisk") {
-        if disk.children("vbox:HardDisk").next().is_some()
-            || disk.children("vbox:Property").next().is_some()
-            || disk.attr("type").is_some_and(|kind| kind != "Normal")
-            || disk.attr("autoReset").is_some_and(|value| value != "false")
-        {
-            return Err(Error::Appliance("Linked, encrypted or special VirtualBox media are not supported"));
-        }
-        let file = disk.attr("location").ok_or(INVALID)?;
-        basename(file).map_err(|_| {
-            Error::Appliance("VirtualBox disk location must be a nearby filename without paths or URLs")
-        })?;
-        let ext = file.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
-        if !["VDI", "VHD", "VMDK"].iter().any(|kind| {
-            ext.eq_ignore_ascii_case(kind) && disk.attr("format").is_some_and(|fmt| fmt.eq_ignore_ascii_case(kind))
-        }) {
-            return Err(Error::Appliance(
-                "Choose a VirtualBox machine with nearby supported VDI, VHD or sparse VMDK disks",
-            ));
-        }
-        // Duplicate IDs and names must not allow two virtual disks to alias one source.
-        if registered.values().any(|name| name.eq_ignore_ascii_case(file))
-            || registered.insert(uuid(disk)?, file).is_some()
-        {
-            return Err(INVALID);
-        }
-        if registered.len() > 4 {
-            return Err(Error::Appliance("BoxCraft currently supports at most four disks per imported machine"));
-        }
-    }
-    let storage = match (optional(machine, "vbox:StorageControllers")?, optional(hardware, "vbox:StorageControllers")?)
-    {
-        (Some(storage), None) | (None, Some(storage)) => storage,
-        _ => return Err(INVALID),
-    };
-    let mut attached = Vec::new();
-    for (controller, sc) in storage.children("vbox:StorageController").enumerate() {
-        for device in sc.children("vbox:AttachedDevice") {
-            if device.children("vbox:HostDrive").next().is_some() {
-                return Err(INVALID);
-            }
-            match device.attr("type") {
-                Some("HardDisk") => {
-                    let id = uuid(one(device, "vbox:Image")?)?;
-                    let port = device.attr("port").unwrap_or("0").parse::<u16>().map_err(|_| INVALID)?;
-                    let unit = device.attr("device").unwrap_or("0").parse::<u16>().map_err(|_| INVALID)?;
-                    let file = registered.remove(&id).ok_or(INVALID)?;
-                    if attached.iter().any(|&(c, p, u, _)| (c, p, u) == (controller, port, unit)) {
-                        return Err(INVALID);
-                    }
-                    attached.push((controller, port, unit, file));
+    let snapshots = parsed
+        .snapshots
+        .map(|snaps| {
+            let media = snaps
+                .media
+                .into_iter()
+                .map(|m| {
+                    let format = match m.format {
+                        craft_vbox::MediumFormat::Vdi => MediumFormat::Vdi,
+                        craft_vbox::MediumFormat::Vhd => MediumFormat::Vhd,
+                        craft_vbox::MediumFormat::Vmdk => MediumFormat::Vmdk,
+                        _ => {
+                            return Err(Error::Appliance(
+                                "Snapshot import requires a powered-off VM with matching local VDI, VHD or sparse VMDK disks and cold disk-only checkpoints",
+                            ));
+                        }
+                    };
+                    Ok(Medium {
+                        id: MachineId::from_bytes(m.id),
+                        parent: m.parent.map(MachineId::from_bytes),
+                        file: m.file,
+                        format,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let mut snapshots = Vec::with_capacity(snaps.snapshots.len());
+            for s in snaps.snapshots {
+                crate::storage::validate_name(&s.name)?;
+                if crate::storage::is_automatic(&s.name) {
+                    return Err(Error::Appliance(
+                        "Snapshot names must be unique supported names and cannot use BoxCraft automatic snapshot names",
+                    ));
                 }
-                Some("DVD" | "Floppy") if device.children("vbox:Image").next().is_none() => {}
-                _ => return Err(INVALID),
+                snapshots.push(Snapshot {
+                    name: s.name,
+                    parent: s.parent,
+                    media: s.media.into_iter().map(MachineId::from_bytes).collect(),
+                    cpus: s.cpus,
+                    memory_mib: s.memory_mib,
+                });
             }
-        }
-    }
-    if attached.is_empty() || !registered.is_empty() {
-        return Err(INVALID);
-    }
-    // There is no cross-controller boot-disk order in the target model yet.
-    if attached.iter().any(|(controller, _, _, _)| *controller != attached[0].0) {
-        return Err(Error::Appliance("Multiple disk controllers need an explicit boot-disk mapping before import"));
-    }
-    attached.sort_unstable_by_key(|&(controller, port, unit, _)| (controller, port, unit));
+            Ok(ColdSnapshots {
+                media,
+                snapshots,
+                current: snaps.current.into_iter().map(MachineId::from_bytes).collect(),
+                current_parent: snaps.current_parent,
+            })
+        })
+        .transpose()?;
+
     Ok(Machine {
-        files: attached.into_iter().map(|(_, _, _, file)| file.to_owned()).collect(),
-        settings: VirtualBoxMetadata { name: name.to_owned(), architecture, guest, cpus, memory_mib, firmware },
-        snapshots: None,
+        files: parsed.files,
+        settings: VirtualBoxMetadata {
+            name: parsed.name,
+            architecture,
+            guest: parsed.guest,
+            cpus: parsed.cpus,
+            memory_mib: parsed.memory_mib,
+            firmware,
+        },
+        snapshots,
     })
 }
 
-fn snapshot_media(
-    node: &El,
-    parent: Option<(MachineId, MediumFormat)>,
-    tree_count: &mut usize,
-    out: &mut Vec<Medium>,
-) -> Result<(), Error> {
-    if *tree_count > SNAPSHOT_LIMIT
-        || out.len() >= MAX_DISKS * (SNAPSHOT_LIMIT + 1)
-        || node.children("vbox:Property").next().is_some()
-        || node.attr("type").is_some_and(|kind| kind != "Normal")
-        || node.attr("autoReset").is_some_and(|value| value != "false")
-    {
-        return Err(SNAPSHOT_DISK);
-    }
-    let format = match node.attr("format") {
-        Some(kind) if kind.eq_ignore_ascii_case("VDI") => MediumFormat::Vdi,
-        Some(kind) if kind.eq_ignore_ascii_case("VHD") => MediumFormat::Vhd,
-        Some(kind) if kind.eq_ignore_ascii_case("VMDK") => MediumFormat::Vmdk,
-        _ => return Err(SNAPSHOT_DISK),
-    };
-    if parent.is_some_and(|(_, parent_format)| parent_format != format) {
-        return Err(SNAPSHOT_DISK);
-    }
-    let file = node.attr("location").ok_or(INVALID)?;
-    let leaf = if parent.is_some() {
-        file.strip_prefix("Snapshots/").or_else(|| file.strip_prefix("Snapshots\\")).unwrap_or(file)
-    } else {
-        file
-    };
-    basename(leaf).map_err(|_| SNAPSHOT_DISK)?;
-    let expected_ext = match format {
-        MediumFormat::Vdi => "vdi",
-        MediumFormat::Vhd => "vhd",
-        MediumFormat::Vmdk => "vmdk",
-    };
-    if !leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(expected_ext)) {
-        return Err(SNAPSHOT_DISK);
-    }
-    let path = if leaf == file { file.to_owned() } else { format!("Snapshots/{leaf}") };
-    let id = uuid(node)?;
-    if out.iter().any(|m| m.id == id || m.file.eq_ignore_ascii_case(&path)) {
-        return Err(INVALID);
-    }
-    *tree_count += 1;
-    out.push(Medium { id, parent: parent.map(|(pid, _)| pid), file: path, format });
-    for child in node.children("vbox:HardDisk") {
-        snapshot_media(child, Some((id, format)), tree_count, out)?;
-    }
-    Ok(())
-}
-
-type Slot = (String, u16, u16, MachineId);
-
-fn snapshot_attachments(node: &El, hardware: &El) -> Result<Vec<Slot>, Error> {
-    let storage = match (optional(node, "vbox:StorageControllers")?, optional(hardware, "vbox:StorageControllers")?) {
-        (Some(storage), None) | (None, Some(storage)) => storage,
-        _ => return Err(SNAPSHOT_DISK),
-    };
-    let mut attached: Vec<(usize, Slot)> = Vec::new();
-    for (controller_idx, sc) in storage.children("vbox:StorageController").enumerate() {
-        for device in sc.children("vbox:AttachedDevice") {
-            if device.children("vbox:HostDrive").next().is_some() {
-                return Err(SNAPSHOT_DISK);
-            }
-            match device.attr("type") {
-                Some("HardDisk") => {
-                    let controller = sc.attr("name").or(sc.attr("type")).ok_or(INVALID)?.to_owned();
-                    let port = device.attr("port").unwrap_or("0").parse::<u16>().map_err(|_| INVALID)?;
-                    let unit = device.attr("device").unwrap_or("0").parse::<u16>().map_err(|_| INVALID)?;
-                    let id = uuid(one(device, "vbox:Image")?)?;
-                    if attached.iter().any(|&(c, (_, p, u, _))| (c, p, u) == (controller_idx, port, unit)) {
-                        return Err(INVALID);
-                    }
-                    attached.push((controller_idx, (controller, port, unit, id)));
-                    if attached.len() > MAX_DISKS {
-                        return Err(Error::Appliance(
-                            "BoxCraft currently supports at most four disks per imported machine",
-                        ));
-                    }
-                }
-                Some("DVD" | "Floppy") if device.children("vbox:Image").next().is_none() => {}
-                _ => return Err(SNAPSHOT_DISK),
-            }
-        }
-    }
-    if attached.is_empty() {
-        return Err(SNAPSHOT_DISK);
-    }
-    if attached.iter().any(|(c, _)| *c != attached[0].0) {
-        return Err(Error::Appliance("Multiple disk controllers need an explicit boot-disk mapping before import"));
-    }
-    attached.sort_unstable_by_key(|&(c, (_, port, unit, _))| (c, port, unit));
-    Ok(attached.into_iter().map(|(_, slot)| slot).collect())
-}
-
-fn snapshot_nodes(
-    node: &El,
-    parent: Option<&Snapshot>,
-    slots: &[Slot],
-    media: &[Medium],
-    profile: (Firmware, Option<Architecture>),
-    out: &mut Vec<Snapshot>,
-) -> Result<(), Error> {
-    if out.len() >= SNAPSHOT_LIMIT
-        || ["stateFile", "stateKeyId", "stateKeyStore"]
-            .into_iter()
-            .any(|key| node.attr(key).is_some_and(|v| !v.is_empty()))
-    {
-        return Err(SNAPSHOT_DISK);
-    }
-    let id = uuid(node)?;
-    let name = node.attr("name").ok_or(INVALID)?.to_owned();
-    crate::storage::validate_name(&name)?;
-    if crate::storage::is_automatic(&name) || out.iter().any(|s| s.id == id || s.name.eq_ignore_ascii_case(&name)) {
-        return Err(Error::Appliance(
-            "Snapshot names must be unique supported names and cannot use BoxCraft automatic snapshot names",
-        ));
-    }
-    let hardware = one(node, "vbox:Hardware")?;
-    let firmware = match optional(hardware, "vbox:Firmware")?.and_then(|f| f.attr("type")) {
-        None | Some("BIOS") => Firmware::Bios,
-        Some("EFI" | "EFI64") => Firmware::Uefi,
-        _ => return Err(SNAPSHOT_DISK),
-    };
-    let platform = optional(node, "vbox:Platform")?;
-    let architecture = match platform.and_then(|p| p.attr("architecture")) {
-        Some(value) if value.eq_ignore_ascii_case("ARM") => Some(Architecture::Aarch64),
-        Some(value) if value.eq_ignore_ascii_case("x86") => None,
-        None => None,
-        _ => return Err(SNAPSHOT_DISK),
-    };
-    if (firmware, architecture) != profile {
-        return Err(SNAPSHOT_DISK);
-    }
-    let cpus = optional(platform.unwrap_or(hardware), "vbox:CPU")?
-        .and_then(|cpu| cpu.attr("count"))
-        .unwrap_or("1")
-        .parse::<u16>()
-        .ok()
-        .filter(|n| (1..=1024).contains(n))
-        .ok_or(INVALID)?;
-    let memory_mib = one(hardware, "vbox:Memory")?
-        .attr("RAMSize")
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|n| (4..=16_777_216).contains(n))
-        .ok_or(INVALID)?;
-    let state = snapshot_attachments(node, hardware)?;
-    if state.len() != slots.len()
-        || state.iter().zip(slots).any(|((c1, p1, u1, _), (c2, p2, u2, _))| (c1, p1, u1) != (c2, p2, u2))
-    {
-        return Err(Error::Appliance(
-            "VirtualBox snapshots change attached disk slots; only checkpoints with matching disk topology can be imported",
-        ));
-    }
-    let mut snap_media = Vec::with_capacity(state.len());
-    for (index, (_, _, _, medium_id)) in state.iter().enumerate() {
-        let medium = media.iter().find(|m| m.id == *medium_id).ok_or(INVALID)?;
-        if medium.parent != parent.map(|p| p.media[index]) {
-            return Err(SNAPSHOT_DISK);
-        }
-        snap_media.push(medium.id);
-    }
-    let snapshot = Snapshot { id, name, parent: parent.map(|p| p.name.clone()), media: snap_media, cpus, memory_mib };
-    out.push(Snapshot {
-        id: snapshot.id,
-        name: snapshot.name.clone(),
-        parent: snapshot.parent.clone(),
-        media: snapshot.media.clone(),
-        cpus: snapshot.cpus,
-        memory_mib: snapshot.memory_mib,
-    });
-    if let Some(children) = optional(node, "vbox:Snapshots")? {
-        for child in children.children("vbox:Snapshot") {
-            snapshot_nodes(child, Some(&snapshot), slots, media, profile, out)?;
-        }
-    }
-    Ok(())
-}
-
-fn cold_snapshots(
-    machine: &El,
-    hardware: &El,
-    registry: &El,
-    profile: (Firmware, Option<Architecture>),
-) -> Result<ColdSnapshots, Error> {
-    if machine.attr("snapshotFolder").is_some_and(|folder| folder != "Snapshots") {
-        return Err(SNAPSHOT_DISK);
-    }
-    let mut media = Vec::new();
-    let mut root_disks = 0usize;
-    for disk in registry.children("vbox:HardDisk") {
-        root_disks += 1;
-        if root_disks > MAX_DISKS {
-            return Err(Error::Appliance("BoxCraft currently supports at most four disks per imported machine"));
-        }
-        let mut tree_count = 0usize;
-        snapshot_media(disk, None, &mut tree_count, &mut media)?;
-    }
-    if root_disks == 0 {
-        return Err(SNAPSHOT_DISK);
-    }
-    let slots = snapshot_attachments(machine, hardware)?;
-    if slots.len() != root_disks {
-        return Err(SNAPSHOT_DISK);
-    }
-    let current_snapshot: MachineId = machine.attr("currentSnapshot").ok_or(INVALID)?.parse().map_err(|_| INVALID)?;
-    let mut snapshots = Vec::new();
-    snapshot_nodes(one(machine, "vbox:Snapshot")?, None, &slots, &media, profile, &mut snapshots)?;
-    if snapshots.len() != machine.find_all("vbox:Snapshot").count() {
-        return Err(INVALID);
-    }
-    let parent = snapshots.iter().find(|s| s.id == current_snapshot).ok_or(INVALID)?;
-    let mut current = Vec::with_capacity(slots.len());
-    for (index, (_, _, _, medium_id)) in slots.iter().enumerate() {
-        let medium = media.iter().find(|m| m.id == *medium_id).ok_or(INVALID)?;
-        if medium.parent != Some(parent.media[index]) {
-            return Err(SNAPSHOT_DISK);
-        }
-        current.push(medium.id);
-    }
-    let used: std::collections::HashSet<_> =
-        snapshots.iter().flat_map(|s| s.media.iter().copied()).chain(current.iter().copied()).collect();
-    if used.len() != media.len() || used.len() != (snapshots.len() + 1) * slots.len() {
-        return Err(SNAPSHOT_DISK);
-    }
-    Ok(ColdSnapshots { current, current_parent: parent.name.clone(), media, snapshots })
-}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SAMPLE: &str = include_str!("../../../../scripts/fixtures/virtualbox-single-disk.vbox");
+    const SNAPSHOT_LIMIT: usize = craft_vbox::SNAPSHOT_LIMIT;
 
     #[test]
     fn reads_modern_and_legacy_known_settings() {
@@ -573,7 +280,6 @@ mod tests {
         ] {
             assert!(read(bad.as_bytes()).is_err(), "{bad}");
         }
-        // Historical CPU/RAM differences in snapshots are preserved rather than refused.
         let varied = fixture.replacen(
             r#"<CPU count="2"/><Memory RAMSize="1024"/>"#,
             r#"<CPU count="1"/><Memory RAMSize="512"/>"#,
@@ -626,9 +332,7 @@ mod tests {
             (plan.snapshots[2].name.as_str(), plan.snapshots[2].parent.as_deref(), plan.snapshots[2].memory_mib),
             ("BranchB", Some("Root"), 2048)
         );
-        // Changing disk slot port between snapshots must be refused.
         assert!(read(xml.replacen(r#"port="2""#, r#"port="3""#, 1).as_bytes()).is_err());
-        // Cross-controller snapshot layouts must be refused.
         let split_ctrl = xml.replace(
             &format!(r#"<AttachedDevice type="HardDisk" port="2" device="0"><Image uuid="{D_CUR}"/></AttachedDevice>"#),
             &format!(r#"</StorageController><StorageController name="IDE"><AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{D_CUR}"/></AttachedDevice>"#),
@@ -708,7 +412,6 @@ mod tests {
         assert_eq!(fmt(S_CUR), MediumFormat::Vhd);
         assert_eq!(fmt(D_BASE), MediumFormat::Vdi);
         assert_eq!(fmt(D_CUR), MediumFormat::Vdi);
-        // Mixing VHD parent with VDI child (or mismatched extension/format) must be refused.
         let mixed_chain = xml.replace(
             r#"location="Snapshots/sys-cur.vhd" format="VHD""#,
             r#"location="Snapshots/sys-cur.vdi" format="VDI""#,
@@ -717,7 +420,6 @@ mod tests {
         let bad_ext = xml.replace(r#"location="Snapshots/sys-cur.vhd""#, r#"location="Snapshots/sys-cur.vdi""#);
         assert!(read(bad_ext.as_bytes()).is_err());
 
-        // Cold VMDK snapshot chains (including alongside VDI/VHD slots) are accepted; mixing inside one chain is refused.
         let vmdk_xml =
             xml.replace(r#"location="sys.vhd" format="VHD""#, r#"location="sys.vmdk" format="VMDK""#).replace(
                 r#"location="Snapshots/sys-cur.vhd" format="VHD""#,
@@ -735,7 +437,6 @@ mod tests {
         );
         assert!(read(mixed_vmdk.as_bytes()).is_err());
 
-        // VirtualBox's conventional braced-UUID snapshot filenames and ordinary local filenames are accepted.
         let braced = xml
             .replace(r#"location="sys.vhd""#, r#"location="Büro (1).vhd""#)
             .replace(r#"location="Snapshots/sys-cur.vhd""#, &format!(r#"location="Snapshots/{S_CUR}.vhd""#))
@@ -745,5 +446,3 @@ mod tests {
         assert_eq!(parsed_braced.files, vec![format!("Snapshots/{S_CUR}.vhd"), format!("Snapshots/{D_CUR}.vdi")]);
     }
 }
-
-// Only ordinary disks in the machine directory or its conventional Snapshots folder.

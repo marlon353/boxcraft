@@ -159,6 +159,7 @@ pub fn sanitize_definition(config: &Definition, architecture: Architecture, firm
     portable.bridge.clear();
     portable.virtual_network.clear();
     portable.render_node = None;
+    portable.usb_devices.clear();
     portable.clipboard = Clipboard::default();
     portable.microphone = false;
     portable.tpm = false;

@@ -1,18 +1,10 @@
 //! Trust is explicit; no URLs or native appliance devices are resolved.
-use super::{MAX_DESCRIPTOR, envelope};
+use super::{inspect_options, map_declared, map_ovf_error};
 use crate::Error;
-use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 
-pub(crate) const MAX_DISK: u64 = 128 * 1024 * 1024 * 1024;
+pub(crate) const MAX_DISK: u64 = craft_ovf::DEFAULT_MAX_DISK_BYTES;
 pub(crate) const TOO_LARGE: Error = Error::Appliance("Disk images larger than 128 GiB cannot be imported");
-const MAX_AUX_META: u64 = 256 * 1024;
-const MAX_AUX_NVRAM: u64 = 16 * 1024 * 1024;
-const MAX_AUX_ISO: u64 = 8 * 1024 * 1024 * 1024;
-const TAR_BLOCK: usize = 512;
-const INVALID: Error = Error::Appliance("Expected one OVF virtual system with one raw or stream-optimized VMDK disk");
-const BAD_ARCHIVE: Error = Error::Appliance("Expected a complete descriptor-first OVA with simple regular members");
-const BAD_NAME: Error = Error::Appliance("Appliance member names must be local filenames, without paths or URLs");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Format {
@@ -24,180 +16,49 @@ pub(crate) struct Descriptor {
     pub format: Format,
     pub name: String,
     pub file: String,
-    pub size: Option<u64>,
     pub capacity: Option<u64>,
     pub declared: super::Declared,
+    raw: craft_ovf::SingleDiskDescriptor,
 }
 
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+fn from_ovf(raw: craft_ovf::SingleDiskDescriptor) -> Result<Descriptor, Error> {
+    let format = match raw.format {
+        craft_ovf::DiskFormat::Raw => Format::Raw,
+        craft_ovf::DiskFormat::StreamVmdk => Format::StreamVmdk,
+        _ => {
+            return Err(Error::Appliance("Expected one OVF virtual system with one raw or stream-optimized VMDK disk"));
+        }
+    };
+    Ok(Descriptor {
+        format,
+        name: raw.name.clone(),
+        file: raw.file.clone(),
+        capacity: raw.capacity,
+        declared: map_declared(raw.declared.clone()),
+        raw,
+    })
 }
 
+#[cfg(test)]
 pub(super) fn basename(name: &str) -> Result<&str, Error> {
-    if name.is_empty()
-        || name.len() > 255
-        || name.starts_with('.')
-        || name.starts_with('-')
-        || name.ends_with('.')
-        || name.chars().next().is_some_and(char::is_whitespace)
-        || name.chars().last().is_some_and(char::is_whitespace)
-        || is_windows_reserved_name(name)
-        || name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '%' | '*' | '?' | '"' | '<' | '>' | '|'))
-    {
-        Err(BAD_NAME)
-    } else {
-        Ok(name)
-    }
+    craft_ovf::validate_local_filename(name).map_err(map_ovf_error)
 }
 
 pub(crate) fn read_descriptor(input: impl Read) -> Result<Descriptor, Error> {
-    let mut data = Vec::new();
-    input.take(MAX_DESCRIPTOR as u64 + 1).read_to_end(&mut data)?;
-    let root = envelope(&data)?;
-    let system = root.child("ovf:VirtualSystem").ok_or(INVALID)?;
-    if root.find_all("ovf:VirtualSystem").count() != 1 {
-        return Err(INVALID);
-    }
-    let name = system
-        .child_text("ovf:Name")
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| system.attr("ovf:id").unwrap_or("Imported appliance").to_owned());
-    let mut disks = root.children("ovf:DiskSection").flat_map(|s| s.children("ovf:Disk"));
-    let disk = disks.next().ok_or(INVALID)?;
-    if disks.next().is_some() || disk.attr("ovf:parentRef").is_some() {
-        return Err(INVALID);
-    }
-    // Interpret the format identifier only; it is never resolved as a URL.
-    let format = match disk.attr("ovf:format") {
-        Some(value) if value.eq_ignore_ascii_case("raw") => Format::Raw,
-        Some(
-            "http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"
-            | "https://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized",
-        ) => Format::StreamVmdk,
-        _ => return Err(INVALID),
-    };
-    let id = disk.attr("ovf:fileRef").filter(|id| !id.is_empty()).ok_or(INVALID)?;
-    let mut references = root
-        .children("ovf:References")
-        .flat_map(|s| s.children("ovf:File"))
-        .filter(|file| file.attr("ovf:id") == Some(id));
-    let file = references.next().ok_or(INVALID)?;
-    if references.next().is_some() || file.attr("ovf:compression").is_some() || file.attr("ovf:chunkSize").is_some() {
-        return Err(INVALID);
-    }
-    let href = basename(file.attr("ovf:href").ok_or(INVALID)?)?;
-    let size = file.attr("ovf:size").map(str::parse::<u64>).transpose().map_err(|_| INVALID)?;
-    let capacity = super::disk_capacity(disk).map_err(|()| INVALID)?;
-    Ok(Descriptor { format, name, file: href.to_owned(), size, capacity, declared: super::declared(system) })
+    let raw = craft_ovf::read_single_disk_descriptor(input, &inspect_options()).map_err(map_ovf_error)?;
+    from_ovf(raw)
 }
 
 pub(crate) fn check_disk(desc: &Descriptor, size: u64) -> Result<(), Error> {
-    if size == 0
-        || size > MAX_DISK
-        || !size.is_multiple_of(512)
-        || desc.size.is_some_and(|expected| expected != size)
-        || (desc.format == Format::Raw && desc.capacity.is_some_and(|capacity| capacity != size))
-    {
-        return Err(Error::Appliance("Expected a sector-aligned disk up to 128 GiB matching its declared file size"));
-    }
-    Ok(())
+    craft_ovf::check_disk_size(&desc.raw, size, MAX_DISK).map_err(map_ovf_error)
 }
 
-fn allowed_aux_member(name: &str, size: u64) -> bool {
-    let lower = name.to_ascii_lowercase();
-    (size <= MAX_AUX_META && (lower.ends_with(".mf") || lower.ends_with(".cert")))
-        || (size <= MAX_AUX_NVRAM && lower.ends_with(".nvram"))
-        || (size <= MAX_AUX_ISO && lower.ends_with(".iso"))
-}
-
-/// Use the shared TAR parser for checksum/name/length inspection, then seek
-/// over the padded data. No media is copied until the whole archive is checked.
+/// Use the shared OVF/OVA inspector to validate checksum/name/length before
+/// copying any media.
 pub(crate) fn ova(input: &mut (impl Read + Seek)) -> Result<(Descriptor, u64, u64), Error> {
-    let end = input.seek(SeekFrom::End(0))?;
-    if end > MAX_DISK + MAX_AUX_ISO + 32 * 1024 * 1024 {
-        return Err(BAD_ARCHIVE);
-    }
-    input.seek(SeekFrom::Start(0))?;
-    let mut names = HashSet::new();
-    let mut descriptor: Option<Descriptor> = None;
-    let mut found = None;
-    let mut header = [0; TAR_BLOCK];
-    for _ in 0..16 {
-        // VirtualBox ends an OVA at its last member, without end-of-archive blocks.
-        // Each member was already checked against the file length, so nothing is cut short.
-        let at_end = input.stream_position()? == end;
-        if !at_end {
-            input.read_exact(&mut header)?;
-        }
-        if at_end || header == [0; TAR_BLOCK] {
-            let pos = input.stream_position()?;
-            let padding =
-                end.checked_sub(pos).filter(|n| at_end || (512..=1024 * 1024).contains(n)).ok_or(BAD_ARCHIVE)?;
-            let mut tail = vec![0; padding as usize];
-            input.read_exact(&mut tail)?;
-            if tail.iter().any(|&byte| byte != 0) {
-                return Err(BAD_ARCHIVE);
-            }
-            let descriptor = descriptor.ok_or(BAD_ARCHIVE)?;
-            let (offset, length) = found.ok_or(Error::Appliance("The OVA's disk is missing"))?;
-            return Ok((descriptor, offset, length));
-        }
-        if !matches!(header[156], 0 | b'0') {
-            return Err(BAD_ARCHIVE);
-        }
-        let listing = craft_tar::tar(&header, 1).ok_or(BAD_ARCHIVE)?;
-        let member = listing.members.first().ok_or(BAD_ARCHIVE)?;
-        let name = basename(&member.name)?;
-        if member.kind != craft_tar::MemberKind::File || !names.insert(name.to_ascii_lowercase()) {
-            return Err(BAD_ARCHIVE);
-        }
-        let start = input.stream_position()?;
-        let padded = member.size.checked_add(511).ok_or(BAD_ARCHIVE)? & !511;
-        let next = start.checked_add(padded).filter(|&next| next <= end).ok_or(BAD_ARCHIVE)?;
-        if let Some(ref desc) = descriptor {
-            if name == desc.file {
-                check_disk(desc, member.size)?;
-                found = Some((start, member.size));
-            } else if !allowed_aux_member(name, member.size) {
-                return Err(BAD_ARCHIVE);
-            }
-        } else {
-            if !name.to_ascii_lowercase().ends_with(".ovf") || member.size > MAX_DESCRIPTOR as u64 {
-                return Err(BAD_ARCHIVE);
-            }
-            descriptor = Some(read_descriptor((&mut *input).take(member.size))?);
-        }
-        input.seek(SeekFrom::Start(next))?;
-    }
-    Err(BAD_ARCHIVE)
+    let options = craft_ovf::OvaOptions::new(MAX_DISK, inspect_options());
+    let (raw, offset, length) = craft_ovf::scan_ova(input, &options).map_err(map_ovf_error)?;
+    Ok((from_ovf(raw)?, offset, length))
 }
 
 #[cfg(test)]

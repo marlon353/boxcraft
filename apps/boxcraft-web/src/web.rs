@@ -6,6 +6,9 @@ use crate::state::{
 use boxcraft_model::Machine;
 use boxcraft_remote::{HOST_FINGERPRINT_HEADER, HostReport, MachineStatus, Operation, PairReply, ServerUrl};
 use craft_behavior::placement::Defaults;
+use craft_theme::ModeChoice;
+use craft_ui::runtime::egui::style::EguiStyle;
+use craft_ui::runtime::env::RootEnv;
 use craft_ui::runtime::frame::FrameInput;
 use craft_ui::shell::app::{AppSpec, ShellApp, start_web};
 use craft_web_api::methods::Methods;
@@ -56,9 +59,10 @@ pub fn start() {
         let spec = AppSpec::new("boxcraft-web", "BoxCraft Web", Defaults::new([1000.0, 700.0], [790.0, 520.0]));
         let inbox_for_app = inbox.clone();
         let snapshot_for_app = status_snapshot.clone();
-        let result = start_web(canvas, spec, move |ctx| {
-            ctx.set_visuals_of(egui::Theme::Light, egui::Visuals::dark());
-            WebApp { state: AppState::new(initial_server), inbox: inbox_for_app, status_snapshot: snapshot_for_app }
+        let result = start_web(canvas, spec, move |_ctx| WebApp {
+            state: AppState::new(initial_server),
+            inbox: inbox_for_app,
+            status_snapshot: snapshot_for_app,
         })
         .await;
 
@@ -91,7 +95,9 @@ struct WebApp {
 
 impl ShellApp for WebApp {
     fn frame_input(&mut self) -> FrameInput {
-        FrameInput::new(Default::default())
+        let mut root = RootEnv::new().mode(ModeChoice::Dark);
+        root.values.set(EguiStyle::Theme);
+        FrameInput::new(root)
     }
 
     fn logic(&mut self, ctx: &egui::Context) {
@@ -162,7 +168,7 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                 let now_secs = js_sys::Date::now() / 1000.0;
                 Incoming::Preview { generation, id, live_session, now_secs, result }
             }
-            Outgoing::Input { generation, server, token, expected_fingerprint, id, input } => {
+            Outgoing::Input { generation, server, token, expected_fingerprint, id, live_session, input } => {
                 let result = async {
                     let (val, _) =
                         rpc_call(&server, &token, expected_fingerprint.as_deref(), input.into_operation(id)).await?;
@@ -172,7 +178,7 @@ fn spawn_request(ctx: egui::Context, inbox: Rc<RefCell<VecDeque<Incoming>>>, out
                     Ok(())
                 }
                 .await;
-                Incoming::Input { generation, id, result }
+                Incoming::Input { generation, id, live_session, result }
             }
             Outgoing::Control { generation, server, token, expected_fingerprint, id, target_name, control } => {
                 let label = control.label();

@@ -1,6 +1,6 @@
 use super::Error;
 use boxcraft_model::{Architecture, Firmware};
-use craft_xml::{Canonical, Doctype, Limits, Options};
+use craft_ovf::{InspectOptions, MAX_DESCRIPTOR_BYTES};
 use serde::Serialize;
 use std::fs::File;
 use std::io::Read;
@@ -26,23 +26,9 @@ pub(crate) mod vmx;
 #[cfg(any(test, qcow_store))]
 pub(crate) mod export;
 
-const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
 /// The namespace of BoxCraft's own optional section. Other products skip a section marked
 /// `ovf:required="false"`, as DSP0243 asks of them.
-const BOXCRAFT_NS: &str = "https://github.com/storytold/boxcraft/ovf/1";
-/// The namespace of the `Config` extension VMware's OVF Tool documents. Its `firmware` key is the
-/// one widely read way to say that an OVF machine starts with EFI.
-const VMW_NS: &str = "http://www.vmware.com/schema/ovf";
-const RASD_NS: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData";
-/// What `boxcraft:Tpm` holds when the source machine had a TPM and its state was left out.
-const TPM_LEFT_OUT: &str = "state-not-exported";
-const OVF: Canonical<'static> = Canonical::new(&[
-    ("ovf", "http://schemas.dmtf.org/ovf/envelope/1"),
-    ("ovf", "http://schemas.dmtf.org/ovf/envelope/2"),
-    ("rasd", RASD_NS),
-    ("vmw", VMW_NS),
-    ("boxcraft", BOXCRAFT_NS),
-]);
+pub(crate) const BOXCRAFT_NS: &str = "https://github.com/storytold/boxcraft/ovf/1";
 
 #[derive(Debug, Serialize)]
 pub struct Appliance {
@@ -72,66 +58,61 @@ pub struct Declared {
     pub tpm_left_out: bool,
 }
 
-fn declared(system: &craft_xml::El) -> Declared {
-    let section = system.child("boxcraft:MachineSection");
-    let own = |name: &'static str| section.and_then(|s| s.child_text(name)).map(|text| text.trim().to_owned());
-    let hardware = system.child("ovf:VirtualHardwareSection");
-    // A resource the descriptor lists once. Two processors or memory items mean alternatives
-    // (`ovf:configuration`) or a sum, which only a full OVF reader could resolve.
-    let quantity = |kind: &str| {
-        let mut items = hardware
-            .into_iter()
-            .flat_map(|h| h.children("ovf:Item"))
-            .filter(|item| item.child_text("rasd:ResourceType").is_some_and(|t| t.trim() == kind));
-        let item = items.next().filter(|_| items.next().is_none())?;
-        let count = item.child_text("rasd:VirtualQuantity")?.trim().parse::<u64>().ok()?;
-        Some((count, item.child_text("rasd:AllocationUnits").map(|u| u.trim().to_owned())))
-    };
-    let architecture = own("boxcraft:Architecture")
-        .and_then(|text| text.parse().ok())
-        .filter(|architecture| *architecture != Architecture::Native);
-    let vmware = || {
-        let mut keys = hardware.into_iter().flat_map(|h| h.children("vmw:Config"));
-        let value = keys.find(|c| c.attr("vmw:key") == Some("firmware"))?.attr("vmw:value")?;
-        if value.eq_ignore_ascii_case("efi") { Some("uefi".to_owned()) } else { Some(value.to_owned()) }
-    };
-    let firmware = own("boxcraft:Firmware")
-        .or_else(vmware)
-        .and_then(|text| text.parse().ok())
-        .filter(|firmware| *firmware != Firmware::Auto);
-    let guest = own("boxcraft:Guest")
-        .filter(|guest| !guest.is_empty() && guest.chars().count() <= 80 && !guest.chars().any(char::is_control));
-    let cpus = quantity("3").and_then(|(count, _)| u16::try_from(count).ok()).filter(|n| (1..=1024).contains(n));
-    let memory_mib = quantity("4")
-        .and_then(|(count, units)| {
-            // OVF 1.1 writes programmatic units. OVF 1.0 examples and older exporters name them.
-            let bytes: u64 = match units.as_deref()? {
-                "byte" | "bytes" => 1,
-                "byte * 2^10" | "KiloBytes" => 1 << 10,
-                "byte * 2^20" | "MegaBytes" => 1 << 20,
-                "byte * 2^30" | "GigaBytes" => 1 << 30,
-                _ => return None,
-            };
-            u32::try_from(count.checked_mul(bytes)? >> 20).ok()
-        })
-        .filter(|mib| (4..=16_777_216).contains(mib));
-    let tpm_left_out = own("boxcraft:Tpm").as_deref() == Some(TPM_LEFT_OUT);
-    Declared { architecture, firmware, guest, cpus, memory_mib, tpm_left_out }
+pub(crate) fn inspect_options() -> InspectOptions {
+    InspectOptions::with_extension_namespace(BOXCRAFT_NS)
 }
 
-/// The capacity an `ovf:Disk` states, in bytes. `Ok(None)` when it states none, and `Err` for a
-/// number or unit that cannot be read or does not fit.
-pub(crate) fn disk_capacity(disk: &craft_xml::El) -> Result<Option<u64>, ()> {
-    let multiplier = match disk.attr("ovf:capacityAllocationUnits").unwrap_or("byte") {
-        "byte" => 1,
-        units => {
-            let power = units.strip_prefix("byte * 2^").ok_or(())?.parse::<u32>().map_err(drop)?;
-            1_u64.checked_shl(power).ok_or(())?
+pub(crate) fn map_declared(src: craft_ovf::Declared) -> Declared {
+    let architecture = src.architecture.map(|arch| match arch {
+        craft_ovf::Architecture::X86 => Architecture::X86,
+        craft_ovf::Architecture::X86_64 => Architecture::X86_64,
+        craft_ovf::Architecture::Aarch64 => Architecture::Aarch64,
+        _ => Architecture::Native,
+    });
+    let architecture = architecture.filter(|arch| *arch != Architecture::Native);
+    let firmware = src.firmware.map(|fw| match fw {
+        craft_ovf::Firmware::Bios => Firmware::Bios,
+        craft_ovf::Firmware::Uefi => Firmware::Uefi,
+        _ => Firmware::Auto,
+    });
+    let firmware = firmware.filter(|fw| *fw != Firmware::Auto);
+    Declared {
+        architecture,
+        firmware,
+        guest: src.guest,
+        cpus: src.cpus,
+        memory_mib: src.memory_mib,
+        tpm_left_out: src.tpm_left_out,
+    }
+}
+
+pub(crate) fn map_ovf_error(err: craft_ovf::Error) -> Error {
+    match err {
+        craft_ovf::Error::InvalidOvaPreview => {
+            Error::Appliance("Expected a regular .ovf file first in the OVA, within the 4 MiB preview limit")
         }
-    };
-    disk.attr("ovf:capacity")
-        .map(|n| n.parse::<u64>().ok().and_then(|n| n.checked_mul(multiplier)).ok_or(()))
-        .transpose()
+        craft_ovf::Error::ExpectedEnvelope => Error::Appliance("Expected an OVF envelope"),
+        craft_ovf::Error::NoVirtualSystems => Error::Appliance("No virtual systems in the OVF envelope"),
+        craft_ovf::Error::InvalidSingleDiskDescriptor => {
+            Error::Appliance("Expected one OVF virtual system with one raw or stream-optimized VMDK disk")
+        }
+        craft_ovf::Error::InvalidArchive => {
+            Error::Appliance("Expected a complete descriptor-first OVA with simple regular members")
+        }
+        craft_ovf::Error::MissingDisk => Error::Appliance("The OVA's disk is missing"),
+        craft_ovf::Error::UnsafeFilename => {
+            Error::Appliance("Appliance member names must be local filenames, without paths or URLs")
+        }
+        craft_ovf::Error::InvalidDiskSize => {
+            Error::Appliance("Expected a sector-aligned disk up to 128 GiB matching its declared file size")
+        }
+        craft_ovf::Error::InvalidXmlCharacter => {
+            Error::Appliance("The machine or guest name contains a character XML cannot represent")
+        }
+        craft_ovf::Error::Xml(msg) => Error::Disk(format!("Invalid OVF XML ({msg})")),
+        craft_ovf::Error::Io(io_err) => Error::File(io_err),
+        _ => Error::Appliance("Expected an OVF envelope"),
+    }
 }
 
 /// Read only the prefix needed for an OVF-first OVA. A preview makes no
@@ -141,71 +122,19 @@ pub fn inspect(path: &Path) -> Result<Appliance, Error> {
         return Err(Error::Appliance("Choose a regular OVF or OVA file"));
     }
     let mut bytes = Vec::new();
-    File::open(path)?.take((MAX_DESCRIPTOR + 512) as u64).read_to_end(&mut bytes)?;
-    let xml = if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("ova")) {
-        first_descriptor(&bytes)?
+    File::open(path)?.take((MAX_DESCRIPTOR_BYTES + 512) as u64).read_to_end(&mut bytes)?;
+    let options = inspect_options();
+    let parsed = if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("ova")) {
+        craft_ovf::inspect_ova_prefix(&bytes, &options)
     } else {
-        &bytes
-    };
-    descriptor(xml)
-}
-
-fn first_descriptor(bytes: &[u8]) -> Result<&[u8], Error> {
-    let invalid = Error::Appliance("Expected a regular .ovf file first in the OVA, within the 4 MiB preview limit");
-    let Some(listing) = craft_tar::tar(bytes, 1) else { return Err(invalid) };
-    let Some(member) = listing.members.first() else { return Err(invalid) };
-    if member.kind != craft_tar::MemberKind::File
-        || !member.name.to_ascii_lowercase().ends_with(".ovf")
-        || member.size > MAX_DESCRIPTOR as u64
-    {
-        return Err(invalid);
+        craft_ovf::inspect_descriptor(&bytes, &options)
     }
-    let Ok(start) = usize::try_from(member.data_offset) else { return Err(invalid) };
-    bytes.get(start..).and_then(|body| body.get(..member.size as usize)).ok_or(invalid)
-}
-
-fn envelope(bytes: &[u8]) -> Result<craft_xml::El, Error> {
-    let mut options = Options::canonical(&OVF).strict().with_limits(Limits {
-        max_input: MAX_DESCRIPTOR,
-        max_depth: 64,
-        max_nodes: 100_000,
-        max_elements: 50_000,
-        max_attrs: 128,
-        max_attrs_total: 100_000,
-    });
-    options.doctype = Doctype::Reject;
-    let root = options.parse(bytes)?;
-    if !root.is("ovf:Envelope") {
-        return Err(Error::Appliance("Expected an OVF envelope"));
-    }
-    Ok(root)
-}
-
-fn descriptor(bytes: &[u8]) -> Result<Appliance, Error> {
-    let root = envelope(bytes)?;
-    let systems: Vec<_> = root
-        .find_all("ovf:VirtualSystem")
-        .map(|system| {
-            system
-                .child_text("ovf:Name")
-                .map(|text| text.trim().to_owned())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| system.attr("ovf:id").unwrap_or("Unnamed").to_owned())
-        })
-        .collect();
-    if systems.is_empty() {
-        return Err(Error::Appliance("No virtual systems in the OVF envelope"));
-    }
-    // Device metadata in an extension can inherit the OVF namespace.
-    // Only declarations inside their respective sections describe resources.
-    let disks = root.children("ovf:DiskSection").map(|section| section.children("ovf:Disk").count()).sum();
-    let networks = root.children("ovf:NetworkSection").map(|section| section.children("ovf:Network").count()).sum();
-    let machine = root.find_all("ovf:VirtualSystem").next().filter(|_| systems.len() == 1).map(declared);
-    let mut listed = root.children("ovf:DiskSection").flat_map(|section| section.children("ovf:Disk"));
-    let disk_bytes = listed
-        .next()
-        .filter(|_| listed.next().is_none())
-        .and_then(|disk| disk_capacity(disk).ok().flatten())
-        .filter(|bytes| *bytes > 0);
-    Ok(Appliance { systems, disks, networks, disk_bytes, machine })
+    .map_err(map_ovf_error)?;
+    Ok(Appliance {
+        systems: parsed.systems,
+        disks: parsed.disks,
+        networks: parsed.networks,
+        disk_bytes: parsed.disk_bytes,
+        machine: parsed.machine.map(map_declared),
+    })
 }

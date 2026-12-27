@@ -1,194 +1,58 @@
-//! Standalone VirtualBox VDI 1.1, based on the documented fields in
-//! Oracle VirtualBox's VDICore.h. No path, parent lookup or guest execution.
+//! Standalone and differencing VirtualBox VDI 1.1 reader backed by `craft-vdi`.
 use super::Error;
 use super::raw::{MAX_DISK, TOO_LARGE};
 use boxcraft_model::MachineId;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::io::{self, Read, Seek};
+use std::sync::Arc;
 
-const HEADER: usize = 456;
-const MAP_CAP: u64 = 4 * 1024 * 1024;
-const FREE: u32 = u32::MAX;
-const ZERO: u32 = u32::MAX - 1;
-const BAD: Error = Error::Appliance("Malformed or unsupported VDI 1.1 disk");
-const LINKED: Error = Error::Appliance("Only standalone dynamic or fixed VDI disks without snapshots are supported");
-
-struct ParentMeta {
-    id: MachineId,
-    modification: [u8; 16],
-    block: u64,
-    capacity: u64,
-}
-
-struct ParsedLayer {
-    map: Vec<u32>,
-    block: u64,
-    start: u64,
-    capacity: u64,
-    id: MachineId,
-    modification: [u8; 16],
-}
-
-fn parse_layer(
-    mut file: impl Read + Seek,
-    length: u64,
-    parent: Option<&ParentMeta>,
-    budget: Option<&mut usize>,
-) -> Result<ParsedLayer, Error> {
-    let mut h = [0; HEADER];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut h)?;
-    let n = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
-    let w = |i| u64::from(n(i));
-    if n(64) != 0xbeda_107f || n(68) != 0x0001_0001 || w(72) < (HEADER - 72) as u64 {
-        return Err(BAD);
-    }
-    let fixed = match (n(76), parent) {
-        (1, None) => false,
-        (2, None) => true,
-        (4, Some(parent)) => {
-            if MachineId::from_bytes_le(h[424..440].try_into().unwrap()) != parent.id
-                || h[440..456] != parent.modification
-            {
-                return Err(Error::Appliance("VDI parent UUID or modification UUID does not match"));
-            }
-            false
+fn map_error(err: craft_vdi::Error) -> Error {
+    match err {
+        craft_vdi::Error::TooLarge { .. } => TOO_LARGE,
+        craft_vdi::Error::UnsupportedLinkedOrSnapshot => {
+            Error::Appliance("Only standalone dynamic or fixed VDI disks without snapshots are supported")
         }
-        _ => return Err(LINKED),
-    };
-    if parent.is_none() && h[424..456].iter().any(|&v| v != 0) {
-        return Err(LINKED);
-    }
-    let (table, start, block, count, allocated) = (w(340), w(344), w(376), w(384), w(388));
-    let capacity = u64::from_le_bytes(h[368..376].try_into().unwrap());
-    if n(80) != 0
-        || n(360) != 512
-        || n(380) != 0
-        || !(512..=16 * 1024 * 1024).contains(&block)
-        || !block.is_power_of_two()
-        || capacity == 0
-        || !capacity.is_multiple_of(512)
-        || capacity.div_ceil(block) != count
-        // (These two only refuse early: the map below names each stored block exactly once.)
-        || allocated > count
-        || (fixed && allocated != count)
-        || table < 72 + w(72)
-        || start < table + count * 4
-        || start + allocated * block > length
-    {
-        return Err(BAD);
-    }
-    if capacity > MAX_DISK {
-        return Err(TOO_LARGE);
-    }
-    if count * 4 > MAP_CAP {
-        return Err(BAD);
-    }
-    if parent.is_some_and(|p| p.block != block || p.capacity != capacity) {
-        return Err(Error::Appliance("VDI differencing disk geometry does not match its parent"));
-    }
-    let map_bytes = (count as usize).saturating_mul(4);
-    if let Some(remaining) = budget {
-        if map_bytes > *remaining {
-            return Err(Error::Appliance("The snapshot chain exceeds the metadata budget"));
+        craft_vdi::Error::ParentMismatch => Error::Appliance("VDI parent UUID or modification UUID does not match"),
+        craft_vdi::Error::GeometryMismatch => {
+            Error::Appliance("VDI differencing disk geometry does not match its parent")
         }
-        *remaining -= map_bytes;
-    }
-    let mut map = Vec::with_capacity(count as usize);
-    let mut used = vec![false; allocated as usize];
-    file.seek(SeekFrom::Start(table))?;
-    let mut reader = io::BufReader::new(&mut file);
-    for _ in 0..count {
-        let mut entry = [0; 4];
-        reader.read_exact(&mut entry)?;
-        let index = u32::from_le_bytes(entry);
-        if fixed || !matches!(index, FREE | ZERO) {
-            let seen = used.get_mut(index as usize).ok_or(BAD)?;
-            if *seen {
-                return Err(BAD);
-            }
-            *seen = true;
+        craft_vdi::Error::UuidMismatch => {
+            Error::Appliance("VDI UUID or modification UUID does not match the media registry")
         }
-        map.push(index);
+        craft_vdi::Error::BudgetExceeded | craft_vdi::Error::ChainTooDeep { .. } => {
+            Error::Appliance("The snapshot chain exceeds the metadata budget")
+        }
+        craft_vdi::Error::Io(io_err) => Error::File(io_err),
+        _ => Error::Appliance("Malformed or unsupported VDI 1.1 disk"),
     }
-    if used.contains(&false) {
-        return Err(BAD);
-    }
-    Ok(ParsedLayer {
-        map,
-        block,
-        start,
-        capacity,
-        id: MachineId::from_bytes_le(h[392..408].try_into().unwrap()),
-        modification: h[408..424].try_into().unwrap(),
-    })
 }
 
-pub(crate) struct Decoder<R> {
-    file: R,
-    map: Vec<u32>,
-    block: u64,
-    start: u64,
-    capacity: u64,
-    position: u64,
-}
+pub(crate) struct Decoder<R>(craft_vdi::Decoder<R>);
 
 impl<R: Read + Seek> Decoder<R> {
-    pub(crate) fn open(mut file: R, length: u64) -> Result<Self, Error> {
-        let parsed = parse_layer(&mut file, length, None, None)?;
-        Ok(Self {
-            file,
-            map: parsed.map,
-            block: parsed.block,
-            start: parsed.start,
-            capacity: parsed.capacity,
-            position: 0,
-        })
+    pub(crate) fn open(file: R, length: u64) -> Result<Self, Error> {
+        let options = craft_vdi::OpenOptions::with_max_virtual_size(MAX_DISK);
+        craft_vdi::Decoder::open_with_options(file, length, options).map(Self).map_err(map_error)
     }
 
     #[cfg(test)]
     pub(crate) fn map_bytes(&self) -> usize {
-        self.map.len() * 4
+        self.0.map_bytes()
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
-        self.capacity
+        self.0.virtual_size()
     }
 }
 
 impl<R: Read + Seek> Read for Decoder<R> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let offset = self.position % self.block;
-        let count = (dst.len() as u64).min(self.capacity - self.position).min(self.block - offset) as usize;
-        if count == 0 {
-            return Ok(0);
-        }
-        let index = self.map[(self.position / self.block) as usize];
-        if index == FREE || index == ZERO {
-            dst[..count].fill(0);
-        } else {
-            self.file.seek(SeekFrom::Start(self.start + u64::from(index) * self.block + offset))?;
-            self.file.read_exact(&mut dst[..count])?;
-        }
-        self.position += count as u64;
-        Ok(count)
+        self.0.read(dst)
     }
 }
 
-/// One parsed VDI medium shared across every checkpoint chain that references it, keeping one
-/// opened file descriptor and one parsed block map per unique VDI file.
-pub(crate) struct SharedLayer {
-    file: Arc<File>,
-    io: Mutex<()>,
-    map: Vec<u32>,
-    block: u64,
-    start: u64,
-    capacity: u64,
-    id: MachineId,
-    modification: [u8; 16],
-    parent: Option<Arc<Self>>,
-}
+/// One parsed VDI medium shared across every checkpoint chain that references it.
+pub(crate) struct SharedLayer(Arc<craft_vdi::SharedLayer>);
 
 impl SharedLayer {
     pub(crate) fn open_chain(
@@ -198,78 +62,36 @@ impl SharedLayer {
         parent: Option<Arc<Self>>,
         remaining_budget: &mut usize,
     ) -> Result<Arc<Self>, Error> {
-        let parent_meta = parent.as_ref().map(|p| ParentMeta {
-            id: p.id,
-            modification: p.modification,
-            block: p.block,
-            capacity: p.capacity,
-        });
-        let parsed = parse_layer(&*file, length, parent_meta.as_ref(), Some(remaining_budget))?;
-        if parsed.id != id || parsed.modification == [0; 16] {
-            return Err(Error::Appliance("VDI UUID or modification UUID does not match the media registry"));
-        }
-        Ok(Arc::new(Self {
+        let options = craft_vdi::OpenOptions::with_max_virtual_size(MAX_DISK);
+        let parent_inner = parent.map(|p| Arc::clone(&p.0));
+        let layer = craft_vdi::SharedLayer::open_chain_with_options(
             file,
-            io: Mutex::new(()),
-            map: parsed.map,
-            block: parsed.block,
-            start: parsed.start,
-            capacity: parsed.capacity,
-            id: parsed.id,
-            modification: parsed.modification,
-            parent,
-        }))
-    }
-
-    pub(crate) fn virtual_size(&self) -> u64 {
-        self.capacity
-    }
-
-    fn read_at(&self, position: u64, dst: &mut [u8]) -> io::Result<usize> {
-        let offset = position % self.block;
-        let count = (dst.len() as u64).min(self.capacity - position).min(self.block - offset) as usize;
-        if count == 0 {
-            return Ok(0);
-        }
-        let index = self.map[(position / self.block) as usize];
-        if index == FREE {
-            if let Some(parent) = &self.parent {
-                parent.read_at(position, &mut dst[..count])?;
-            } else {
-                dst[..count].fill(0);
-            }
-        } else if index == ZERO {
-            dst[..count].fill(0);
-        } else {
-            let _guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
-            let mut handle: &File = &self.file;
-            handle.seek(SeekFrom::Start(self.start + u64::from(index) * self.block + offset))?;
-            handle.read_exact(&mut dst[..count])?;
-        }
-        Ok(count)
+            length,
+            *id.as_bytes(),
+            parent_inner,
+            remaining_budget,
+            options,
+        )
+        .map_err(map_error)?;
+        Ok(Arc::new(Self(layer)))
     }
 }
 
-pub(crate) struct ChainDecoder {
-    head: Arc<SharedLayer>,
-    position: u64,
-}
+pub(crate) struct ChainDecoder(craft_vdi::ChainDecoder);
 
 impl ChainDecoder {
     pub(crate) fn new(head: Arc<SharedLayer>) -> Self {
-        Self { head, position: 0 }
+        Self(craft_vdi::ChainDecoder::new(Arc::clone(&head.0)))
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
-        self.head.virtual_size()
+        self.0.virtual_size()
     }
 }
 
 impl Read for ChainDecoder {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let count = self.head.read_at(self.position, dst)?;
-        self.position += count as u64;
-        Ok(count)
+        self.0.read(dst)
     }
 }
 
@@ -280,6 +102,9 @@ mod tests {
     use proptest::option;
     use proptest::prelude::{Just, Strategy, any, prop_assert_eq, proptest};
     use std::io::Cursor;
+
+    const FREE: u32 = u32::MAX;
+    const ZERO: u32 = u32::MAX - 1;
 
     fn fixture(kind: u32, map: [u32; 3], allocated: u32) -> Vec<u8> {
         let mut data = vec![0; 1024 + allocated as usize * 512];
@@ -323,9 +148,6 @@ mod tests {
         }
     }
 
-    /// A dynamic VDI as its generator describes it: the block size, the capacity, each block's map
-    /// entry (`None` for free, `Some(None)` for zero, `Some(Some(seed))` for stored data), the order
-    /// of stored blocks in the file, and the sizes of successive reads.
     #[derive(Debug)]
     struct DynamicCase {
         block: usize,
@@ -358,7 +180,6 @@ mod tests {
         })
     }
 
-    /// Builds the image and the contents it should read back as.
     fn build_dynamic(case: &DynamicCase) -> (Vec<u8>, Vec<u8>) {
         let (block, count) = (case.block, case.blocks.len());
         let stored: Vec<_> = case.order.iter().filter(|&&i| matches!(case.blocks[i], Some(Some(_)))).collect();
@@ -466,18 +287,14 @@ mod tests {
         assert!(Decoder::open(Cursor::new(&difference), difference.len() as u64).is_err());
     }
 
-    /// A VDI as its header describes it. The default is one the decoder reads: three blocks of 512
-    /// bytes, the second of them stored. A test changes one thing and leaves the rest true of it.
     struct Image {
         block: u32,
         capacity: u64,
-        /// Bytes of header the file says it has after its first 72.
         header: u32,
         table: u32,
         start: u32,
         allocated: u32,
         map: Vec<u32>,
-        /// Little-endian words written over the finished header.
         words: Vec<(usize, u32)>,
     }
 
@@ -515,7 +332,6 @@ mod tests {
         }
     }
 
-    /// Why `result` was refused.
     fn refusal<T>(result: Result<T, Error>) -> &'static str {
         match result {
             Err(Error::Appliance(why)) => why,
@@ -524,10 +340,8 @@ mod tests {
         }
     }
 
-    // The limits as numbers, so a change to the reader's own constants shows here.
     const LARGEST_BLOCK: u32 = 16_777_216;
     const LARGEST_DISK: u64 = 137_438_953_472;
-    /// Entries in the largest block map, 4 MiB of them.
     const MOST_ENTRIES: u32 = 1_048_576;
 
     const MALFORMED: &str = "Malformed or unsupported VDI 1.1 disk";
@@ -559,7 +373,6 @@ mod tests {
             ("more blocks than the disk has", Image { map: vec![FREE, 0, ZERO, FREE], ..Image::default() }),
             ("fewer blocks than the disk has", Image { map: vec![FREE, 0], ..Image::default() }),
             ("block map too large", free(512, MOST_ENTRIES + 1, (u64::from(MOST_ENTRIES) + 1) * 512)),
-            // (The four bytes the map shares with the header are zero: block 0, as a map may say.)
             ("block map inside the header", Image { table: 452, map: vec![0, FREE, ZERO], ..Image::default() }),
             ("data inside the block map", Image { start: 520, ..Image::default() }),
         ] {
@@ -569,7 +382,6 @@ mod tests {
         let oversized =
             free(LARGEST_BLOCK, (LARGEST_DISK / u64::from(LARGEST_BLOCK)) as u32 + 1, LARGEST_DISK + 512).bytes();
         assert_eq!(refusal(open(&oversized)), TOO_LARGE.to_string(), "disk too large");
-        // Data that ends one byte before its last block does.
         let data = Image::default().bytes();
         assert_eq!(refusal(open(&data[..data.len() - 1])), MALFORMED);
     }
@@ -626,7 +438,6 @@ mod tests {
             let data = Image { words: vec![(76, kind)], ..Image::default() }.bytes();
             assert_eq!(refusal(open(&data)), NOT_STANDALONE, "type {kind}");
         }
-        // Any byte of the parent's two UUIDs.
         for at in 424..456 {
             let mut data = Image::default().bytes();
             data[at] = 1;
@@ -661,11 +472,9 @@ mod tests {
         let good = layer(&difference(), [child, change], Some([root, revision]));
         let child_layer = chain(&good, child, Some(Arc::clone(&parent)), &mut budget).unwrap();
         assert_eq!(budget, 1024 - 24);
-        // Tight budget rejects before allocating the layer's block map.
         let mut tiny = 8usize;
         assert_eq!(refusal(chain(&base, root, None, &mut tiny)), "The snapshot chain exceeds the metadata budget");
         assert_eq!(tiny, 8);
-        // Shared parent and child decoders read exact sectors through shared handles.
         let mut base_bytes = Vec::new();
         ChainDecoder::new(Arc::clone(&parent)).read_to_end(&mut base_bytes).unwrap();
         let mut child_bytes = Vec::new();
@@ -693,7 +502,6 @@ mod tests {
             let data = layer(&image, [child, change], Some([root, revision]));
             assert_eq!(refusal(chain(&data, child, Some(Arc::clone(&parent)), &mut budget)), geometry, "{what}");
         }
-        // A standalone disk is no layer over a parent.
         assert_eq!(refusal(chain(&base, root, Some(Arc::clone(&parent)), &mut budget)), NOT_STANDALONE);
     }
 

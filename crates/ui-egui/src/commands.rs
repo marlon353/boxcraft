@@ -22,6 +22,8 @@ pub(super) struct Options {
     pub balloon: bool,
     /// Whether a traffic capture is recording, for sessions that can record one.
     pub traffic: Option<bool>,
+    /// Whether host USB devices can be attached or detached on this running disk session.
+    pub usb_hotplug: bool,
     /// This session may send host clipboard text to the guest.
     pub paste: bool,
     /// This session may copy guest clipboard text, and whether the guest has offered any.

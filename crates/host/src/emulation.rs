@@ -86,10 +86,17 @@ pub(crate) fn console(config: &Definition, iso: &Path) -> Result<LiveSession, St
 }
 
 /// Host passthrough is not available to TCG. The default remains QEMU's maximum CPU.
-pub(crate) fn x86_64_cpu(model: CpuModel) -> &'static str {
+/// The QEMU `-cpu` argument for an emulated x86-64 guest. `host-model` requires native x86-64 virtualization
+/// and is refused under software emulation rather than silently falling back to `max`.
+pub(crate) fn x86_64_cpu(model: &CpuModel) -> Result<String, String> {
     match model {
-        CpuModel::Host => "max",
-        CpuModel::Baseline => "Nehalem-v1,+nx",
+        CpuModel::Host => Ok("max".into()),
+        CpuModel::Baseline => Ok("Nehalem-v1,+nx".into()),
+        CpuModel::HostModel => Err(
+            "Copy host CPU configuration (host-model) needs native x86-64 virtualization. Under x86-64 software emulation, choose Emulator maximum, Baseline, or a named CPU model."
+                .into(),
+        ),
+        CpuModel::Named(name) => Ok(name.clone()),
     }
 }
 
@@ -105,6 +112,17 @@ fn prepare_with_available(
     headless: bool,
     available_mib: Option<u64>,
 ) -> Result<Command, String> {
+    prepare_with_available_and_report(config, iso, qemu, headless, available_mib, || crate::cpu::probe_tcg(qemu))
+}
+
+fn prepare_with_available_and_report<R: std::borrow::Borrow<crate::cpu::HostCpuReport>>(
+    config: &Definition,
+    iso: &Path,
+    qemu: &Path,
+    headless: bool,
+    available_mib: Option<u64>,
+    get_report: impl FnOnce() -> R,
+) -> Result<Command, String> {
     config.validate().map_err(|error| error.to_string())?;
     crate::cpus_fit(config)?;
     crate::memory_exists(config)?;
@@ -115,12 +133,17 @@ fn prepare_with_available(
         ));
     }
     crate::no_secure_boot(config)?;
-    let x86_64_cpu = x86_64_cpu(config.processor.model);
+    let x86_64_cpu = if config.architecture.resolved() == Architecture::X86_64 {
+        crate::cpu::check_cpu_model_with_report(config, true, true, get_report)?;
+        Some(x86_64_cpu(&config.processor.model)?)
+    } else {
+        None
+    };
     let (machine, cpu) = match (config.architecture.resolved(), config.firmware) {
         (Architecture::X86, Firmware::Auto | Firmware::Bios) => ("pc", "qemu32"),
-        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", x86_64_cpu),
+        (Architecture::X86_64, Firmware::Auto | Firmware::Bios) => ("q35", x86_64_cpu.as_deref().unwrap_or("max")),
         // The firmware files come from the same lookup as KVM guests. Windows has no such lookup yet.
-        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", x86_64_cpu),
+        (Architecture::X86_64, Firmware::Uefi) if cfg!(qemu_host) => ("q35", x86_64_cpu.as_deref().unwrap_or("max")),
         // Not emulation: Apple's hypervisor runs the guest's CPU, QEMU supplies the devices.
         (Architecture::Aarch64, Firmware::Auto | Firmware::Uefi)
             if cfg!(all(target_os = "macos", target_arch = "aarch64")) =>
@@ -387,11 +410,35 @@ mod tests {
 
     #[test]
     fn x86_64_software_emulation_honors_the_baseline_cpu_model() {
+        use crate::cpu::{CpuDefinition, HostCpuReport};
         use boxcraft_model::{CpuModel, Processor};
         let home = tempfile::tempdir().unwrap();
         let (iso, qemu) = (home.path().join("test.iso"), home.path().join("qemu"));
         std::fs::write(&iso, "").unwrap();
         std::fs::write(&qemu, "").unwrap();
+        let report = HostCpuReport {
+            supported: true,
+            accel: Some("tcg".into()),
+            models: vec![
+                CpuDefinition {
+                    name: "Skylake-Client-v4".into(),
+                    runnable: true,
+                    unavailable_features: vec![],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+                CpuDefinition {
+                    name: "phenom".into(),
+                    runnable: false,
+                    unavailable_features: vec!["3dnow".into()],
+                    migration_safe: true,
+                    deprecated: false,
+                    alias_of: None,
+                },
+            ],
+            ..Default::default()
+        };
         let cpu = |architecture, model| {
             let config = Definition {
                 name: "Test".into(),
@@ -400,13 +447,31 @@ mod tests {
                 processor: Processor { model, ..Default::default() },
                 ..Default::default()
             };
-            let cmd = prepare(&config, &iso, &qemu, true).unwrap();
+            let cmd = prepare_with_available_and_report(&config, &iso, &qemu, true, None, || &report).unwrap();
             let args: Vec<_> = cmd.get_args().collect();
             args.windows(2).find(|pair| pair[0] == "-cpu").unwrap()[1].to_string_lossy().into_owned()
         };
         assert_eq!(cpu(Architecture::X86_64, CpuModel::Host), "max");
         assert_eq!(cpu(Architecture::X86_64, CpuModel::Baseline), "Nehalem-v1,+nx");
+        assert_eq!(cpu(Architecture::X86_64, CpuModel::Named("Skylake-Client-v4".into())), "Skylake-Client-v4");
         assert_eq!(cpu(Architecture::X86, CpuModel::Baseline), "qemu32");
+        let unrunnable = Definition {
+            name: "Unrunnable".into(),
+            architecture: Architecture::X86_64,
+            memory_mib: 512,
+            processor: Processor { model: CpuModel::Named("phenom".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let err = prepare_with_available_and_report(&unrunnable, &iso, &qemu, true, None, || &report).unwrap_err();
+        assert!(err.contains("phenom") && err.contains("3dnow"), "{err}");
+        let host_model = Definition {
+            name: "HostModel".into(),
+            architecture: Architecture::X86_64,
+            processor: Processor { model: CpuModel::HostModel, ..Default::default() },
+            ..Default::default()
+        };
+        let err = prepare_with_available_and_report(&host_model, &iso, &qemu, true, None, || &report).unwrap_err();
+        assert!(err.contains("host-model") && err.contains("software emulation"), "{err}");
     }
 
     #[test]

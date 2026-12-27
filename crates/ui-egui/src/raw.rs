@@ -2,7 +2,9 @@
 //! same definition is editable in the optional Raw settings tab. The engine validates and saves it.
 use super::*;
 use crate::drives::Response;
-use boxcraft_engine::{Here, Place, Refusal, Runner, Setting, describe_for};
+use boxcraft_engine::{
+    CpuModel, Here, HostCpuReport, Place, Refusal, Runner, Setting, cached_cpu_models, describe_for_with_cpu_report,
+};
 use craft_ui::text::SelectableText;
 
 pub(super) struct Raw {
@@ -24,6 +26,9 @@ pub(super) struct Raw {
     qemu: Option<Result<String, String>>,
     /// What runs this machine here, found once: it decides which settings this computer reads.
     runner: Runner,
+    /// Cached or background-probed host CPU model report; never blocks the UI thread.
+    cpu_report: Option<HostCpuReport>,
+    cpu_probe: Option<std::sync::mpsc::Receiver<HostCpuReport>>,
 }
 
 /// The groups in page order, with the Settings button of those that have one.
@@ -77,7 +82,7 @@ fn note(ui: &mut Ui, text: &str) {
 
 fn title(ui: &mut Ui, text: &'static str) {
     Text::new(text).role(TypeRole::Title).show(ui);
-    ui.add_space(6.);
+    ui.add_space(gaps(ui).inline);
 }
 
 fn problem(ui: &mut Ui, message: &str) {
@@ -105,7 +110,7 @@ fn row(ui: &mut Ui, setting: &Setting) {
             }
         });
     });
-    ui.add_space(6.);
+    ui.add_space(gaps(ui).inline);
 }
 
 /// One option per line, quoted so the text can be pasted into a shell.
@@ -151,11 +156,40 @@ impl Raw {
             error: String::new(),
             qemu,
             runner: manager.runner(id),
+            cpu_report: cached_cpu_models(),
+            cpu_probe: None,
         })
     }
 
     pub(super) fn edited(&self) -> bool {
         self.text != self.saved
+    }
+
+    fn poll_cpu_report(&mut self, ctx: &egui::Context, needs_probe: bool) {
+        if let Some(rx) = &self.cpu_probe {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.cpu_report = Some(report);
+                    self.cpu_probe = None;
+                    if self.draft.is_some() {
+                        self.checked.clear();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cpu_probe = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if needs_probe && self.cpu_report.is_none() && self.cpu_probe.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            self.cpu_probe = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(boxcraft_engine::cpu_models());
+                wake.request_repaint();
+            });
+        }
     }
 
     /// Ask the engine again when the draft or the observed guest state changes, never every frame.
@@ -174,14 +208,19 @@ impl Raw {
             (None, None)
         } else {
             match validate(&self.text) {
-                Ok(edited) => (Some(describe_for(&edited, self.runner)), None),
+                Ok(edited) => {
+                    (Some(describe_for_with_cpu_report(&edited, self.runner, self.cpu_report.as_ref())), None)
+                }
                 Err(refusal) => (None, Some(refusal)),
             }
         };
     }
 
     pub fn show(&mut self, ui: &mut Ui, manager: &Manager, machine: &Machine) -> Response {
-        let shown = describe_for(machine, self.runner);
+        let needs_probe = machine.config.processor.mitigations
+            || matches!(machine.config.processor.model, CpuModel::HostModel | CpuModel::Named(_));
+        self.poll_cpu_report(ui.ctx(), needs_probe);
+        let shown = describe_for_with_cpu_report(machine, self.runner, self.cpu_report.as_ref());
         let forwarding = manager.forwarding(machine.id).is_ok();
         let remote = manager.remote_display_offered(machine.id).is_ok();
         let mut result = Response::None;
@@ -190,98 +229,102 @@ impl Raw {
             ui,
             "Everything BoxCraft has saved for this machine, in plain words. Each group has a button that opens the place to change it.",
         );
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         // The Done button stays in view under the list.
         let list = (ui.available_height() - 44.).max(120.);
-        ScrollArea::vertical().max_height(list).auto_shrink([false, false]).show(ui, |ui| {
-            let rows = |ui: &mut Ui, place: Place, here: bool| {
-                for setting in shown.iter().filter(|s| s.place == place && used_here(s) == here) {
-                    row(ui, setting);
-                }
-            };
-            let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s) == here);
-            for (place, title, button) in GROUPS {
-                if !any(place, true) {
-                    continue;
-                }
-                let label = label_width(ui);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(label);
-                        Text::new(title).role(TypeRole::Title).show(ui);
-                    });
-                    let open = Button::new(button).icon(IconId::new("settings")).variant(Variant::SECONDARY);
-                    if open.show(ui).clicked() {
-                        result = Response::Open(place);
+        craft_ui::layout_components::Stack::new()
+            .fill_width()
+            .room_height(list)
+            .scroll(craft_ui::contract::Scroll::vertical())
+            .show(ui, |ui, _| {
+                let rows = |ui: &mut Ui, place: Place, here: bool| {
+                    for setting in shown.iter().filter(|s| s.place == place && used_here(s) == here) {
+                        row(ui, setting);
                     }
-                });
-                ui.add_space(6.);
-                rows(ui, place, true);
-                ui.add_space(14.);
-            }
-            title(ui, "Connections and snapshots");
-            for place in [Place::Forwarding, Place::Shares, Place::RemoteDisplay, Place::Snapshots] {
-                if !any(place, true) {
-                    continue;
-                }
-                rows(ui, place, true);
-                if let Some(button) = own_page(place, machine.disk.is_some(), forwarding, remote) {
+                };
+                let any = |place: Place, here: bool| shown.iter().any(|s| s.place == place && used_here(s) == here);
+                for (place, title, button) in GROUPS {
+                    if !any(place, true) {
+                        continue;
+                    }
                     let label = label_width(ui);
                     ui.horizontal(|ui| {
-                        // Under the value, where the row's own text is.
-                        ui.add_space(label + ui.spacing().item_spacing.x);
-                        if Button::new(button).variant(Variant::SECONDARY).show(ui).clicked() {
+                        ui.vertical(|ui| {
+                            ui.set_width(label);
+                            Text::new(title).role(TypeRole::Title).show(ui);
+                        });
+                        let open = Button::new(button).icon(IconId::new("settings")).variant(Variant::SECONDARY);
+                        if open.show(ui).clicked() {
                             result = Response::Open(place);
                         }
                     });
-                    ui.add_space(8.);
+                    ui.add_space(gaps(ui).inline);
+                    rows(ui, place, true);
+                    ui.add_space(space(ui).inset.page_gap);
                 }
-            }
-            caption(
-                ui,
-                // Linux and a Mac take them by itself before a start from a QEMU disk. Windows keeps the page.
-                if DISK_COPY_HOST {
-                    "Automatic snapshots are set on the Snapshots page, from the Machine menu."
-                } else if APPLE_MANAGED_HOST {
-                    "For a disk QEMU runs, automatic snapshots are set on the Snapshots page, from the Machine menu. The saved number is kept."
-                } else {
-                    "This computer cannot take snapshots. The saved number is kept for one that can."
-                },
-            );
-            ui.add_space(14.);
-            if shown.iter().any(|setting| !used_here(setting)) {
-                title(ui, "Kept for Linux computers");
-                caption(
-                    ui,
-                    "BoxCraft on a Linux computer uses these settings. For this machine, this computer keeps them as saved and does not read them.",
-                );
-                ui.add_space(6.);
-                for place in GROUPS.map(|group| group.0).into_iter().chain([Place::Forwarding, Place::RemoteDisplay]) {
-                    rows(ui, place, false);
-                }
-                ui.add_space(14.);
-            }
-            title(ui, "Identity");
-            rows(ui, Place::Fixed, true);
-            caption(ui, "BoxCraft sets these once. They cannot be changed.");
-            ui.add_space(14.);
-            if let Some(qemu) = &self.qemu {
-                Divider::horizontal().show(ui);
-                section(ui, "QEMU command (preview, read-only)");
-                caption(
-                    ui,
-                    "What BoxCraft would run for a start from disk with the saved definition, in the machine's disk \
-                     folder. Installer media and passthrough devices are not included, and \
-                     SESSION stands for a token chosen at each start. Host checks can still refuse a start.",
-                );
-                match qemu {
-                    Ok(line) => {
-                        SelectableText::new("QEMU command preview", line).mono().multiline().show(ui);
+                title(ui, "Connections and snapshots");
+                for place in [Place::Forwarding, Place::Shares, Place::RemoteDisplay, Place::Snapshots] {
+                    if !any(place, true) {
+                        continue;
                     }
-                    Err(reason) => caption(ui, &format!("No preview. {reason}")),
+                    rows(ui, place, true);
+                    if let Some(button) = own_page(place, machine.disk.is_some(), forwarding, remote) {
+                        let label = label_width(ui);
+                        ui.horizontal(|ui| {
+                            // Under the value, where the row's own text is.
+                            ui.add_space(label + ui.spacing().item_spacing.x);
+                            if Button::new(button).variant(Variant::SECONDARY).show(ui).clicked() {
+                                result = Response::Open(place);
+                            }
+                        });
+                        ui.add_space(gaps(ui).stack);
+                    }
                 }
-            }
-        });
+                caption(
+                    ui,
+                    // Linux and a Mac take them by itself before a start from a QEMU disk. Windows keeps the page.
+                    if DISK_COPY_HOST {
+                        "Automatic snapshots are set on the Snapshots page, from the Machine menu."
+                    } else if APPLE_MANAGED_HOST {
+                        "For a disk QEMU runs, automatic snapshots are set on the Snapshots page, from the Machine menu. The saved number is kept."
+                    } else {
+                        "This computer cannot take snapshots. The saved number is kept for one that can."
+                    },
+                );
+                ui.add_space(space(ui).inset.page_gap);
+                if shown.iter().any(|setting| !used_here(setting)) {
+                    title(ui, "Kept for Linux computers");
+                    caption(
+                        ui,
+                        "BoxCraft on a Linux computer uses these settings. For this machine, this computer keeps them as saved and does not read them.",
+                    );
+                    ui.add_space(gaps(ui).inline);
+                    for place in GROUPS.map(|group| group.0).into_iter().chain([Place::Forwarding, Place::RemoteDisplay]) {
+                        rows(ui, place, false);
+                    }
+                    ui.add_space(space(ui).inset.page_gap);
+                }
+                title(ui, "Identity");
+                rows(ui, Place::Fixed, true);
+                caption(ui, "BoxCraft sets these once. They cannot be changed.");
+                ui.add_space(space(ui).inset.page_gap);
+                if let Some(qemu) = &self.qemu {
+                    Divider::horizontal().show(ui);
+                    section(ui, "QEMU command (preview, read-only)");
+                    caption(
+                        ui,
+                        "What BoxCraft would run for a start from disk with the saved definition, in the machine's disk \
+                         folder. Installer media and passthrough devices are not included, and \
+                         SESSION stands for a token chosen at each start. Host checks can still refuse a start.",
+                    );
+                    match qemu {
+                        Ok(line) => {
+                            SelectableText::new("QEMU command preview", line).mono().multiline().show(ui);
+                        }
+                        Err(reason) => caption(ui, &format!("No preview. {reason}")),
+                    }
+                }
+            });
         Divider::horizontal().show(ui);
         if Button::new("Done").show(ui).clicked() {
             result = Response::Back;
@@ -312,15 +355,20 @@ impl Raw {
             .mono()
             .lines(14)
             .max_lines(14)
+            .tab_inserts(true)
             .limit(65_536)
             .sizing(Sizing::FillWidth)
             .show(ui);
+        self.poll_cpu_report(ui.ctx(), true);
         self.check(manager, id, running);
-        let saved = describe_for(machine, self.runner);
+        let saved = describe_for_with_cpu_report(machine, self.runner, self.cpu_report.as_ref());
         let changed = self.draft.as_ref().map_or_else(Vec::new, |draft| changes(&saved, draft));
         let edited = self.text != self.saved;
         if !form_clean {
-            problem(ui, "Other Settings tabs have unsaved changes. Undo those changes to save JSON, or copy and discard the JSON draft before saving the other settings.");
+            problem(
+                ui,
+                "Other Settings tabs have unsaved changes. Undo those changes to save JSON, or copy and discard the JSON draft before saving the other settings.",
+            );
         }
         if let Some(refusal) = &self.refusal {
             let setting = refusal.setting.as_deref().and_then(|path| saved.iter().find(|setting| setting.holds(path)));
@@ -366,7 +414,7 @@ impl Raw {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boxcraft_engine::Definition;
+    use boxcraft_engine::{Definition, describe_for};
 
     #[test]
     fn a_raw_tab_refuses_to_overwrite_a_definition_that_changed_since_it_opened() {

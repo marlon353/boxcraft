@@ -136,6 +136,8 @@ fn log_hides_outside_paths_rotates_and_notes_an_observed_stop() {
         disposable: false,
         emulated: false,
         balloon: false,
+        confined: false,
+        usb_bus: "pointer.0".into(),
     };
     serde_json::to_writer(File::create(dir.join("runtime.json")).unwrap(), &run).unwrap();
     record(dir, &[], "QEMU started.");

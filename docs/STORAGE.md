@@ -148,7 +148,7 @@ A QCOW2 image and a folder of VHDX copies only hold a flat list, so BoxCraft kee
 - Memory and automatic are read from the image and the name, not from the record. The time comes from the record, or from the image for a snapshot without one. On a running guest such a snapshot shows no time.
 - By default a clone starts without snapshots and without a record; pass `--with-snapshots` on a QEMU disk to copy the offline snapshot tree and checkpoints. Removing a machine with its files deletes the record with them.
 
-Use `boxcraft-cli snapshot UUID describe NAME --description "Before updating drivers"` while the guest is powered off. Descriptions are optional, with one line of up to 256 characters. Pass `--description ""` to clear one. The description stays with the snapshot when renamed. It appears on the selected snapshot in the desktop and as the optional `description` field of its `tree` node in the CLI and MCP listing. It is stored in `snapshots.json`, outside the disk image. To edit or clear it on the desktop, select the snapshot and choose **Edit description** while the guest is powered off.
+While the guest is powered off, use `boxcraft-cli snapshot UUID create NAME --description "Before updating drivers"` to set a description at creation, or `boxcraft-cli snapshot UUID describe NAME --description "Before updating drivers"` to change an existing one. Descriptions are optional, with one line of up to 256 characters. Pass `--description ""` to clear one. The description stays with the snapshot when renamed. It appears on the selected snapshot in the desktop and as the optional `description` field of its `tree` node in the CLI and MCP listing. It is stored in `snapshots.json`, outside the disk image. To edit or clear it on the desktop, select the snapshot and choose **Edit description** while the guest is powered off.
 
 On Linux x86-64, eligible snapshots taken while a BIOS disk guest is running or paused also try to save a small screenshot of the primary display just before QEMU saves the snapshot. Select the snapshot to see it in the desktop. The screenshot is kept privately beside the disk; it can contain whatever was on the guest's screen. There is no preview for an offline snapshot. If the live display could not be captured, the snapshot is still usable. A rename keeps its preview, deletion removes it, and clones and exports leave previews behind.
 
@@ -315,6 +315,10 @@ A 64-bit x86 QEMU disk guest finds its disks on one controller, set in **Setting
 | NVMe (`nvme`) | Q35 | PCI slot 5, data disks on 6 to 8 | SATA |
 
 VirtIO block needs the guest's driver: every Linux since 4.0 has it, and Windows needs the VirtIO driver disc before it is installed onto one. Its devices have the VirtIO 1.0 IDs only, so a guest whose driver knows only the older transitional IDs keeps SATA. A start from the disk names it to the firmware first, so OVMF tries it before the network even after a change of controller moved its boot entry. OVMF started from both on an Apple silicon Mac. A BIOS machine on VirtIO block or NVMe has not been tried. A 32-bit machine is always on IDE, and an Arm64 machine has VirtIO block, or NVMe for Windows, whatever is saved.
+
+### Set the QEMU system disk serial
+
+Pass `--disk-serial LAB-A.42` to `create` or `edit` to set the serial the guest sees for its system disk on the next QEMU disk boot. Use up to 20 ASCII letters, digits, dots, underscores or hyphens. Pass `--disk-serial ""` to restore the controller default. The serial does not rename the image, move a disk or change its contents. Data disks and native Apple Virtualization or Hyper-V guests are not changed.
 
 ### Fixed PCI slots
 

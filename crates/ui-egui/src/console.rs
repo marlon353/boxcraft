@@ -10,6 +10,103 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UsbAction {
+    Refresh,
+    Attach(String),
+    Detach(String),
+}
+
+struct UsbWorkerResult {
+    info: Option<String>,
+    attached: Result<Vec<boxcraft_engine::AttachedUsb>, String>,
+    host: Vec<boxcraft_engine::Device>,
+}
+
+struct UsbPanel {
+    attached: Vec<boxcraft_engine::AttachedUsb>,
+    attached_error: Option<String>,
+    host: Vec<boxcraft_engine::Device>,
+    pending: Option<UsbAction>,
+    in_flight: Option<mpsc::Receiver<UsbWorkerResult>>,
+}
+
+fn usb_device_caption(label: &str, device_id: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || trimmed == device_id { device_id.to_owned() } else { format!("{trimmed} ({device_id})") }
+}
+
+impl UsbPanel {
+    fn refreshing() -> Self {
+        Self {
+            attached: Vec::new(),
+            attached_error: None,
+            host: Vec::new(),
+            pending: Some(UsbAction::Refresh),
+            in_flight: None,
+        }
+    }
+
+    /// Render the inline host USB attach/detach panel; returns `true` when the user closes it.
+    fn show(&mut self, ui: &mut Ui) -> bool {
+        let mut close = false;
+        let busy = self.in_flight.is_some() || self.pending.is_some();
+        ui.horizontal_wrapped(|ui| {
+            Text::new("Host USB devices").show(ui);
+            if Button::new("Refresh").variant(Variant::GHOST).enabled(!busy).show(ui).clicked() {
+                self.pending = Some(UsbAction::Refresh);
+            }
+            if action(ui, "Close", "x_circle", Variant::GHOST) {
+                close = true;
+            }
+            if busy {
+                caption(ui, "Updating USB devices…");
+            }
+        });
+        if let Some(error) = &self.attached_error {
+            caption(ui, &format!("Attached USB list could not be refreshed: {error}"));
+        }
+        if !self.attached.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, "Attached:");
+                for dev in &self.attached {
+                    let name = usb_device_caption(&dev.label, &dev.device_id);
+                    if Button::new(format!("Detach {name}"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(!busy)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.pending = Some(UsbAction::Detach(dev.id.clone()));
+                    }
+                }
+            });
+        }
+        let available: Vec<&boxcraft_engine::Device> =
+            self.host.iter().filter(|dev| !self.attached.iter().any(|a| a.device_id == dev.id)).collect();
+        if available.is_empty() && self.attached.is_empty() {
+            caption(ui, "No host USB devices detected.");
+        } else if !available.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for dev in available {
+                    let name = usb_device_caption(&dev.label, &dev.id);
+                    if let Some(reason) = &dev.blocked {
+                        caption(ui, &format!("{name}: {reason}"));
+                    } else if Button::new(format!("Attach {name}"))
+                        .variant(Variant::SECONDARY)
+                        .enabled(!busy)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.pending = Some(UsbAction::Attach(dev.id.clone()));
+                    }
+                }
+            });
+        }
+        close
+    }
+}
+
 pub(super) struct Running {
     pub id: MachineId,
     pub name: String,
@@ -49,6 +146,8 @@ pub(super) struct Running {
     pub stopping: Option<Instant>,
     exit_after_stop: bool,
     info: String,
+    /// Persistent startup warnings (e.g. skipped saved USB devices), kept separate from transient `info` until dismissed.
+    startup_warnings: Vec<String>,
     /// A floppy change (true) or eject chosen in the Devices menu, for the desktop to carry out.
     pub floppy_request: Option<bool>,
     /// Devices → Copy file/folder from guest… validated a guest path and asks the desktop for a host dialog.
@@ -58,6 +157,10 @@ pub(super) struct Running {
     /// A Devices menu request to start or stop a traffic capture, the capture now recording
     /// and when the captures folder was last read.
     traffic: (Option<bool>, Option<boxcraft_engine::TrafficCapture>, Option<Instant>),
+    /// Inline host USB hotplug/detach panel opened from Devices → USB devices….
+    usb_panel: Option<UsbPanel>,
+    /// Running QEMU session token captured before spawning asynchronous USB actions.
+    usb_session_token: Option<MachineId>,
     /// The last text the guest copied, kept until the user copies it to the host.
     guest_text: Option<String>,
     /// What automatic clipboard sync has shared, refused and failed to offer.
@@ -395,6 +498,7 @@ fn console_resume_syncs_clock_on_linux_and_apple_silicon_qemu_sessions() {
 impl Running {
     pub fn new(id: MachineId, name: String, session: LiveSession) -> Self {
         let visible = session.console().is_some();
+        let startup_warnings = session.warnings().to_vec();
         let now = Instant::now();
         Self {
             id,
@@ -425,8 +529,11 @@ impl Running {
             closing: false,
             stopping: None,
             traffic: (None, None, None),
+            usb_panel: None,
+            usb_session_token: None,
             exit_after_stop: false,
             info: String::new(),
+            startup_warnings,
             floppy_request: None,
             fetch_request: None,
             suspend_request: false,
@@ -476,6 +583,76 @@ impl Running {
             self.traffic.2 = Some(Instant::now());
             self.traffic.1 = manager.captures(self.id).ok().and_then(|all| all.into_iter().find(|c| c.recording));
         }
+    }
+    /// Poll any completed USB worker and dispatch the next pending USB attach, detach or refresh off the UI thread.
+    pub fn sync_usb(&mut self, ctx: &Context, manager: &Manager) {
+        if self.usb_session_token.is_none() {
+            self.usb_session_token = manager.usb_session_token(self.id);
+        }
+        let Some(panel) = &mut self.usb_panel else { return };
+        if let Some(rx) = &panel.in_flight {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let had_info = result.info.is_some();
+                    if let Some(msg) = result.info {
+                        self.info = msg;
+                    }
+                    match result.attached {
+                        Ok(attached) => {
+                            panel.attached = attached;
+                            panel.attached_error = None;
+                        }
+                        Err(err) => {
+                            if !had_info {
+                                self.info = format!("Could not refresh attached USB devices: {err}");
+                            }
+                            panel.attached_error = Some(err);
+                        }
+                    }
+                    panel.host = result.host;
+                    panel.in_flight = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panel.in_flight = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        let Some(req) = panel.pending.take() else { return };
+        let (tx, rx) = mpsc::channel();
+        let (library, id, token, wake) = (manager.path().to_owned(), self.id, self.usb_session_token, ctx.clone());
+        std::thread::spawn(move || {
+            let result = match Manager::open(Some(library)) {
+                Ok(manager) => {
+                    let info = match req {
+                        UsbAction::Refresh => None,
+                        UsbAction::Attach(dev_id) => Some(match manager.attach_usb_for_session(id, token, &dev_id) {
+                            Ok(attached) => {
+                                let name = if attached.label.is_empty() { attached.device_id } else { attached.label };
+                                format!("Attached USB device {name}.")
+                            }
+                            Err(error) => error,
+                        }),
+                        UsbAction::Detach(qdev_id) => Some(match manager.detach_usb_for_session(id, token, &qdev_id) {
+                            Ok(removed) => {
+                                let name = if removed.label.is_empty() { removed.device_id } else { removed.label };
+                                format!("Detached USB device {name}.")
+                            }
+                            Err(error) => error,
+                        }),
+                    };
+                    let attached = manager.attached_usb(id);
+                    let host = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                    UsbWorkerResult { info, attached, host }
+                }
+                Err(err) => {
+                    UsbWorkerResult { info: Some(err.to_string()), attached: Err(err.to_string()), host: Vec::new() }
+                }
+            };
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+        panel.in_flight = Some(rx);
     }
     pub fn status(&self) -> &'static str {
         self.status
@@ -1336,6 +1513,14 @@ impl Running {
         }
     }
 
+    /// Inline host USB hotplug/detach bar opened from Devices → USB devices….
+    fn usb_bar(&mut self, ui: &mut Ui) {
+        let Some(panel) = &mut self.usb_panel else { return };
+        if panel.show(ui) {
+            self.usb_panel = None;
+        }
+    }
+
     /// Confirm long or multi-line text, then show progress with a way to stop.
     fn typing_prompt(&mut self, ui: &mut Ui) {
         let Some(typing) = &mut self.typing else { return };
@@ -1427,6 +1612,14 @@ impl Running {
             Choice::Floppy(change) => self.floppy_request = Some(change),
             Choice::Network(on) => self.send(Control::Link(on)),
             Choice::Traffic(start) => self.traffic.0 = Some(start),
+            Choice::UsbDevices => {
+                self.release();
+                if self.usb_panel.is_some() {
+                    self.usb_panel = None;
+                } else {
+                    self.usb_panel = Some(UsbPanel::refreshing());
+                }
+            }
             Choice::Keys(keys) if self.pressed.is_empty() => {
                 for (sym, down) in viewer::sequence(keys) {
                     if !self.key(sym, down) {
@@ -1597,6 +1790,7 @@ impl Running {
             // Only a QEMU disk guest with an adapter has traffic to record.
             traffic: (PERSISTENT_HOST && persistent && disk && self.session.has_network())
                 .then_some(self.traffic.1.is_some()),
+            usb_hotplug: PERSISTENT_HOST && persistent && disk && !self.session.installing(),
             paste: self.session.clipboard().to_guest,
             copy: self.session.clipboard().to_host,
             copied: self.guest_text.is_some(),
@@ -1640,8 +1834,8 @@ impl Running {
             self.release();
             self.menu_choice(choice.choice, view, &mut command, library, ui.ctx());
         }
-        Panel::top("session_header").resizable(false).show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
+        Stack::new().fill().gap(Gap::None).surface(SurfaceKind::Background).show(ui, |ui, _| {
+            Stack::new().fill_width().pad(Pad::Control).surface(SurfaceKind::Chrome).show(ui, |ui, _| {
                 ui.horizontal(|ui| {
                     let width = ui.available_width();
                     if Command::manager(ui, options) {
@@ -1669,16 +1863,18 @@ impl Running {
                     }
                     Divider::vertical().show(ui);
                     let (open, choice) = view.menus(ui, options);
-                    self.menu_open = open && choice.is_none();
-                    block_input |= open || choice.is_some();
-                    if block_input {
-                        self.release();
-                    }
-                    if let Some(choice) = choice {
-                        self.menu_choice(choice, view, &mut command, library, ui.ctx());
+                    if !ui.is_sizing_pass() {
+                        self.menu_open = open && choice.is_none();
+                        block_input |= open || choice.is_some();
+                        if block_input {
+                            self.release();
+                        }
+                        if let Some(choice) = choice {
+                            self.menu_choice(choice, view, &mut command, library, ui.ctx());
+                        }
                     }
                 });
-                ui.add_space(5.);
+                ui.add_space(gaps(ui).inline);
                 if self.closing || self.confirm.is_some() {
                     let reset = self.confirm == Some(Control::Reset);
                     let label = if self.closing && disk {
@@ -1732,7 +1928,7 @@ impl Running {
                         let row = egui::vec2(ui.available_width(), height);
                         ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             warning(ui);
-                            ui.add_space(12.);
+                            ui.add_space(space(ui).pad.regular);
                             buttons(ui);
                         });
                     }
@@ -1740,6 +1936,9 @@ impl Running {
                     self.transfer_prompt(ui, library);
                 } else if self.typing.is_some() {
                     self.typing_prompt(ui);
+                } else if self.usb_panel.is_some() {
+                    self.usb_bar(ui);
+                    self.active_transfer_bar(ui);
                 } else {
                     if let Some(cmd) = commands::toolbar(ui, options) {
                         command = Some(cmd);
@@ -1747,199 +1946,253 @@ impl Running {
                     self.active_transfer_bar(ui);
                 }
             });
-        });
-        if let Some(cmd) = command {
-            self.run_command(cmd, ui.ctx(), dir);
-            view.apply_scaling(scaling, self.fullscreen);
-            block_input = true;
-        }
-        Panel::bottom("capture").resizable(false).show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let width = ui.available_width();
-                    if let Some(address) = &self.exposed {
-                        Icon::new(IconId::new("warning").into()).show(ui);
-                        Text::new(format!("Remote display on {address}")).show(ui);
-                        Divider::vertical().show(ui);
-                    }
-                    if self.microphone_shared == Some(true) {
-                        Icon::new(IconId::new("warning").into()).show(ui);
-                        Text::new("Microphone shared").show(ui);
-                        Divider::vertical().show(ui);
-                    }
-                    Icon::new(IconId::new("keyboard").into()).show(ui);
-                    let release = self.rules.release_shortcut.label();
-                    let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
-                        "Esc to cancel".into()
-                    } else if paused {
-                        "Paused  ·  Ctrl+P to resume".into()
-                    } else if terminal && !self.serial.connected() {
-                        "The serial terminal is not connected".into()
-                    } else if terminal && self.captured {
-                        format!("Serial terminal has input  ·  {release} to release")
-                    } else if terminal && self.rules.click_captures {
-                        "Click or Ctrl+G to type in the serial terminal".into()
-                    } else if terminal {
-                        "Ctrl+G to type in the serial terminal".into()
-                    } else if self.captured && self.relative() {
-                        format!("Guest has input and the pointer  ·  {release} to release")
-                    } else if self.captured {
-                        format!("Guest has input  ·  {release} to release")
-                    } else if !self.rules.click_captures {
-                        "Ctrl+G to send input".into()
-                    } else if view.actual() {
-                        "Click to enter   ·   Middle-drag to pan".into()
-                    } else {
-                        "Click or Ctrl+G to send input".into()
-                    };
-                    Text::new(commands::host_keys(&hint)).show(ui);
-                    if !terminal && let Some(frame) = self.frame.as_ref() {
-                        Divider::vertical().show(ui);
-                        let scale = if view.actual() {
-                            "Actual size"
-                        } else if view.follow() {
-                            "Resize guest"
-                        } else {
-                            "Fit"
-                        };
-                        let engine = if self.session.emulated() {
-                            "Software emulation (slow)"
-                        } else if self.session.hypervisor_qemu()
-                            || (cfg!(target_os = "macos") && self.session.persistent())
-                        {
-                            // A QEMU disk guest on a Mac, started here or reopened from the background.
-                            "QEMU, Apple hypervisor"
-                        } else if cfg!(target_os = "windows") {
-                            "Hyper-V"
-                        } else if cfg!(target_os = "macos") {
-                            "Apple Virtualization"
-                        } else {
-                            "KVM"
-                        };
-                        let network = match (self.session.online(), self.session.notice()) {
-                            (false, _) => "Offline",
-                            (true, Some(_)) => "NAT without DNS",
-                            (true, None) => "NAT",
-                        };
-                        let keys = if self.captured {
-                            "US keyboard"
-                        } else if self.fullscreen {
-                            "F10 menus   ·   F11 window"
-                        } else {
-                            "F10 menus   ·   F11 full screen"
-                        };
-                        let shown = self.monitor.map_or(String::new(), |head| format!("Monitor {}   ·   ", head + 1));
-                        let description = if width >= 865. {
-                            format!(
-                                "{shown}{} × {}    ·    {scale}    ·    {engine}    ·    {mode}    ·    {network}    ·    {keys}",
-                                frame.width, frame.height
-                            )
-                        } else if width >= 660. {
-                            format!("{shown}{} × {}   ·   {scale}   ·   {network}   ·   {keys}", frame.width, frame.height)
-                        } else {
-                            keys.to_string()
-                        };
-                        let mut status_line = Text::new(description).shade(Shade::Muted).elide(Elide::End);
-                        if let Some(metrics) =
-                            self.session.console().map(|console| console.metrics()).filter(|m| m.total_frames() > 0)
-                        {
-                            status_line = status_line.tooltip(metrics.summary());
-                        }
-                        status_line.show(ui);
-                    }
-                });
-                // What just happened or went wrong, in the normal text colour: it is the answer to a command.
-                if !self.info.is_empty() {
-                    Text::new(self.info.clone()).elide(Elide::End).show(ui);
-                } else if let Some(notice) = self.session.notice() {
-                    Text::new(notice).elide(Elide::End).show(ui);
-                }
-            });
-        });
-        // A command above may have switched to the display or the manager, which let go of the socket.
-        if terminal && self.visible && self.serial.shown {
-            self.serial.open(library, self.id, ui.ctx());
-            self.serial.poll(ui.ctx());
-            egui::CentralPanel::default().show(ui, |ui| self.terminal(ui, block_input));
-            return;
-        }
-        // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
-        let screen = egui::Frame::NONE.fill(Color32::BLACK);
-        egui::CentralPanel::default().frame(screen).show(ui, |ui| {
-            let Some(texture) = &self.texture else {
-                // craft-ui's `Text` lays out from the left inside a justified layout, so centre it as the machine page's preview does.
-                let height = ui.available_height();
-                ui.vertical_centered(|ui| {
-                    ui.add_space(height * 0.5);
-                    Text::new("Connecting to the display…").show(ui);
-                });
-                return;
-            };
-            let area = ui.available_rect_before_wrap();
-            if !area.is_positive() {
-                self.release();
-                return;
+            Divider::horizontal().show(ui);
+            if !ui.is_sizing_pass()
+                && let Some(cmd) = command.take()
+            {
+                self.run_command(cmd, ui.ctx(), dir.clone());
+                view.apply_scaling(scaling, self.fullscreen);
+                block_input = true;
             }
-            let (texture, size) = (texture.id(), texture.size_vec2());
-            if view.follow() && ready {
-                self.follow(ui.ctx(), area.size() * ui.ctx().pixels_per_point(), size);
+            let startup_warning = (!self.startup_warnings.is_empty()).then(|| self.startup_warnings.join(" "));
+            let dismiss_warnings = std::cell::Cell::new(false);
+            let dismiss_ref = &dismiss_warnings;
+            let exposed = self.exposed.clone();
+            let microphone_shared = self.microphone_shared == Some(true);
+            let release = self.rules.release_shortcut.label();
+            let hint = if self.confirm.is_some() || self.closing || self.transfer.is_some() || self.typing.is_some() {
+                "Esc to cancel".into()
+            } else if paused {
+                "Paused  ·  Ctrl+P to resume".into()
+            } else if terminal && !self.serial.connected() {
+                "The serial terminal is not connected".into()
+            } else if terminal && self.captured {
+                format!("Serial terminal has input  ·  {release} to release")
+            } else if terminal && self.rules.click_captures {
+                "Click or Ctrl+G to type in the serial terminal".into()
+            } else if terminal {
+                "Ctrl+G to type in the serial terminal".into()
+            } else if self.captured && self.relative() {
+                format!("Guest has input and the pointer  ·  {release} to release")
+            } else if self.captured {
+                format!("Guest has input  ·  {release} to release")
+            } else if !self.rules.click_captures {
+                "Ctrl+G to send input".into()
+            } else if view.actual() {
+                "Click to enter   ·   Middle-drag to pan".into()
             } else {
-                self.resize = None;
+                "Click or Ctrl+G to send input".into()
+            };
+            let hint_text = commands::host_keys(&hint);
+            let frame_meta = (!terminal).then(|| self.frame.as_ref().map(|f| (f.width, f.height))).flatten();
+            let scale = if view.actual() {
+                "Actual size"
+            } else if view.follow() {
+                "Resize guest"
+            } else {
+                "Fit"
+            };
+            let engine = if self.session.emulated() {
+                "Software emulation (slow)"
+            } else if self.session.hypervisor_qemu() || (cfg!(target_os = "macos") && self.session.persistent()) {
+                // A QEMU disk guest on a Mac, started here or reopened from the background.
+                "QEMU, Apple hypervisor"
+            } else if cfg!(target_os = "windows") {
+                "Hyper-V"
+            } else if cfg!(target_os = "macos") {
+                "Apple Virtualization"
+            } else {
+                "KVM"
+            };
+            let network = match (self.session.online(), self.session.notice()) {
+                (false, _) => "Offline",
+                (true, Some(_)) => "NAT without DNS",
+                (true, None) => "NAT",
+            };
+            let keys = if self.captured {
+                "US keyboard"
+            } else if self.fullscreen {
+                "F10 menus   ·   F11 window"
+            } else {
+                "F10 menus   ·   F11 full screen"
+            };
+            let shown_monitor = self.monitor.map_or(String::new(), |head| format!("Monitor {}   ·   ", head + 1));
+            let metrics_tip = self
+                .session
+                .console()
+                .map(|console| console.metrics())
+                .filter(|m| m.total_frames() > 0)
+                .map(|m| m.summary());
+            let footer_info = if !self.info.is_empty() {
+                Some(self.info.clone())
+            } else {
+                self.session.notice().map(str::to_owned)
+            };
+            // A command above may have switched to the display or the manager, which let go of the socket.
+            if !ui.is_sizing_pass() && terminal && self.visible && self.serial.shown {
+                self.serial.open(library, self.id, ui.ctx());
+                self.serial.poll(ui.ctx());
             }
-            let available = !block_input
-                && self.confirm.is_none()
-                && !self.closing
-                && self.transfer.is_none()
-                && self.typing.is_none();
-            let pan = view.pan_delta(ui, !self.captured && available && ui.rect_contains_pointer(area));
-            let rect = view.rect(area, size, ui.ctx().pixels_per_point(), pan.unwrap_or_default());
-            ui.painter().with_clip_rect(area).image(
-                texture,
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE, // design: allow(no tint: the guest's pixels are painted as they are)
-            );
-            if paused {
-                // The theme's scrim, the cover it puts behind a modal surface: the guest waits behind Resume.
-                let scrim = craft_ui::runtime::env::Env::of(ui).tokens.color.surface.scrim;
-                ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
-                ui.add_space((area.height() * 0.5 - 17.).max(0.));
-                if self.confirm.is_none() && !self.closing {
-                    if ui.input(|i| {
-                        self.idle.wake_from_events(self.menu_open, i.focused, rect.intersect(area), &i.events)
-                    }) {
-                        self.note_user_activity();
-                    }
-                    ui.vertical_centered(|ui| {
-                        if action(ui, "Resume guest", "play", Variant::PRIMARY) {
-                            self.idle.on_manual_resume(Instant::now());
-                            self.send(Control::Resume);
+            Stack::new()
+                .fill()
+                .gap(Gap::None)
+                .surface(SurfaceKind::Background)
+                .footer_rule()
+                .footer(move |ui, _| {
+                    Stack::new().fill_width().pad(Pad::Control).surface(SurfaceKind::Chrome).show(ui, |ui, _| {
+                        ui.horizontal(|ui| {
+                            let width = ui.available_width();
+                            if let Some(address) = &exposed {
+                                Icon::new(IconId::new("warning").into()).show(ui);
+                                Text::new(format!("Remote display on {address}")).show(ui);
+                                Divider::vertical().show(ui);
+                            }
+                            if microphone_shared {
+                                Icon::new(IconId::new("warning").into()).show(ui);
+                                Text::new("Microphone shared").show(ui);
+                                Divider::vertical().show(ui);
+                            }
+                            Icon::new(IconId::new("keyboard").into()).show(ui);
+                            Text::new(hint_text.clone()).show(ui);
+                            if let Some((fw, fh)) = frame_meta {
+                                Divider::vertical().show(ui);
+                                let description = if width >= 865. {
+                                    format!(
+                                        "{shown_monitor}{fw} × {fh}    ·    {scale}    ·    {engine}    ·    {mode}    ·    {network}    ·    {keys}"
+                                    )
+                                } else if width >= 660. {
+                                    format!("{shown_monitor}{fw} × {fh}   ·   {scale}   ·   {network}   ·   {keys}")
+                                } else {
+                                    keys.to_string()
+                                };
+                                let mut status_line = Text::new(description).shade(Shade::Muted).elide(Elide::End);
+                                if let Some(tip) = &metrics_tip {
+                                    status_line = status_line.tooltip(tip.clone());
+                                }
+                                status_line.show(ui);
+                            }
+                        });
+                        if let Some(warning) = &startup_warning {
+                            ui.horizontal_wrapped(|ui| {
+                                Icon::new(IconId::new("warning").into()).show(ui);
+                                Text::new(warning.clone()).show(ui);
+                                if Button::new("Dismiss").variant(Variant::GHOST).show(ui).clicked() {
+                                    dismiss_ref.set(true);
+                                }
+                            });
+                        }
+                        // What just happened or went wrong, in the normal text colour: it is the answer to a command.
+                        if let Some(info) = &footer_info {
+                            Text::new(info.clone()).elide(Elide::End).show(ui);
                         }
                     });
-                }
-            } else if ready && available && pan.is_none() {
-                self.input(ui, area, rect, size);
-            }
-            // The framebuffer owns keyboard navigation while captured. Without this focus lock
-            // Tab can arm a host toolbar button and the guest's next Enter activates it.
-            let target = egui::Id::unique(("guest keyboard", self.id));
-            if self.captured {
-                if self.relative() {
-                    // Hidden and endless, as a PS/2 mouse needs: the guest draws the only pointer.
-                    craft_ui::runtime::pointer_hold::hold_pointer(ui.ctx());
-                }
-                let display = ui.interact(rect.intersect(area), target, egui::Sense::focusable_noninteractive());
-                if !display.has_focus() {
-                    display.request_focus();
-                }
-                ui.memory_mut(|memory| {
-                    memory.set_focus_lock_filter(
-                        target,
-                        egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
-                    )
+                })
+                .show(ui, |ui, _| {
+                    if terminal && self.visible && self.serial.shown {
+                        self.terminal(ui, block_input);
+                        return;
+                    }
+                    let area = ui.available_rect_before_wrap();
+                    // design: allow[raw-colour](the guest's screen: black around its picture in every theme, as a monitor is)
+                    ui.painter().rect_filled(area, 0., Color32::BLACK);
+                    let Some(texture) = &self.texture else {
+                        // craft-ui's `Text` lays out from the left inside a justified layout, so centre it as the machine page's preview does.
+                        let height = ui.available_height();
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(height * 0.5);
+                            Text::new("Connecting to the display…").show(ui);
+                        });
+                        return;
+                    };
+                    if !area.is_positive() {
+                        if !ui.is_sizing_pass() {
+                            self.release();
+                        }
+                        return;
+                    }
+                    let (texture, size) = (texture.id(), texture.size_vec2());
+                    if !ui.is_sizing_pass() {
+                        if view.follow() && ready {
+                            self.follow(ui.ctx(), area.size() * ui.ctx().pixels_per_point(), size);
+                        } else {
+                            self.resize = None;
+                        }
+                    }
+                    let available = !ui.is_sizing_pass()
+                        && !block_input
+                        && self.confirm.is_none()
+                        && !self.closing
+                        && self.transfer.is_none()
+                        && self.typing.is_none();
+                    let pan = view.pan_delta(ui, !self.captured && available && ui.rect_contains_pointer(area));
+                    let rect = view.rect(area, size, ui.ctx().pixels_per_point(), pan.unwrap_or_default());
+                    ui.painter().with_clip_rect(area).image(
+                        texture,
+                        rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        Color32::WHITE, // design: allow(no tint: the guest's pixels are painted as they are)
+                    );
+                    if paused {
+                        // The theme's scrim, the cover it puts behind a modal surface: the guest waits behind Resume.
+                        let scrim = craft_ui::runtime::env::Env::of(ui).tokens.color.surface.scrim;
+                        ui.painter().rect_filled(rect.intersect(area), 0., craft_ui::style::rgba_color(scrim));
+                        ui.add_space((area.height() * 0.5 - 17.).max(0.));
+                        if self.confirm.is_none() && !self.closing {
+                            if !ui.is_sizing_pass()
+                                && ui.input(|i| {
+                                    self.idle.wake_from_events(
+                                        self.menu_open,
+                                        i.focused,
+                                        rect.intersect(area),
+                                        &i.events,
+                                    )
+                                })
+                            {
+                                self.note_user_activity();
+                            }
+                            ui.vertical_centered(|ui| {
+                                if action(ui, "Resume guest", "play", Variant::PRIMARY) {
+                                    self.idle.on_manual_resume(Instant::now());
+                                    self.send(Control::Resume);
+                                }
+                            });
+                        }
+                    } else if ready && available && pan.is_none() {
+                        self.input(ui, area, rect, size);
+                    }
+                    if ui.is_sizing_pass() {
+                        return;
+                    }
+                    // The framebuffer owns keyboard navigation while captured. Without this focus lock
+                    // Tab can arm a host toolbar button and the guest's next Enter activates it.
+                    let target = egui::Id::unique(("guest keyboard", self.id));
+                    if self.captured {
+                        if self.relative() {
+                            // Hidden and endless, as a PS/2 mouse needs: the guest draws the only pointer.
+                            craft_ui::runtime::pointer_hold::hold_pointer(ui.ctx());
+                        }
+                        let display =
+                            ui.interact(rect.intersect(area), target, egui::Sense::focusable_noninteractive());
+                        if !display.has_focus() {
+                            display.request_focus();
+                        }
+                        ui.memory_mut(|memory| {
+                            memory.set_focus_lock_filter(
+                                target,
+                                egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: true,
+                                },
+                            )
+                        });
+                    } else {
+                        ui.memory_mut(|memory| memory.surrender_focus(target));
+                    }
                 });
-            } else {
-                ui.memory_mut(|memory| memory.surrender_focus(target));
+            if dismiss_warnings.get() {
+                self.startup_warnings.clear();
             }
         });
     }
@@ -3137,9 +3390,12 @@ fn guest_position(p: egui::Pos2, rect: egui::Rect, size: egui::Vec2) -> (u16, u1
     (relative.x.clamp(0., size.x - 1.) as u16, relative.y.clamp(0., size.y - 1.) as u16)
 }
 
+/// Maximum single-event relative pointer delta in guest pixels, well within `i16::MAX`.
+const MAX_GUEST_MOTION: f32 = 8192.;
+
 // Whole guest pixels for a host movement in points, and the host movement left over.
 fn guest_motion(moved: egui::Vec2, scale: egui::Vec2) -> ((i16, i16), egui::Vec2) {
-    let pixels = (moved * scale).clamp(egui::Vec2::splat(-8192.), egui::Vec2::splat(8192.));
+    let pixels = (moved * scale).clamp(egui::Vec2::splat(-MAX_GUEST_MOTION), egui::Vec2::splat(MAX_GUEST_MOTION));
     let whole = egui::vec2(pixels.x.trunc(), pixels.y.trunc());
     ((whole.x as i16, whole.y as i16), (pixels - whole) / scale)
 }
@@ -4155,4 +4411,99 @@ fn idle_pause_pauses_after_timeout_wakes_on_use_and_respects_manual_pauses() {
     assert!(matches!(idle.pause_command(t0 + Duration::from_secs(91 * 60), "Paused"), Control::Resume));
     assert!(!idle.is_auto_paused());
     assert!(matches!(idle.pause_command(t0 + Duration::from_secs(92 * 60), "Running"), Control::Pause));
+}
+
+#[test]
+fn console_usb_panel_queues_attach_detach_and_refresh_actions() {
+    use craft_ui::testing::Fixture;
+    use std::{cell::RefCell, rc::Rc};
+
+    let panel = Rc::new(RefCell::new(UsbPanel {
+        attached: vec![boxcraft_engine::AttachedUsb {
+            id: "usb-1050-0407".into(),
+            device_id: "1:4:1050:0407".into(),
+            vendor: "1050".into(),
+            product: "0407".into(),
+            bus: 1,
+            addr: 4,
+            port: Some("1.2".into()),
+            label: "Security Key".into(),
+        }],
+        attached_error: None,
+        host: vec![
+            boxcraft_engine::Device {
+                id: "1:4:1050:0407".into(),
+                label: "Security Key".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("1.2".into()),
+                vendor: Some("1050".into()),
+                product: Some("0407".into()),
+                blocked: None,
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+            boxcraft_engine::Device {
+                id: "1:5:1234:5678".into(),
+                label: "Serial Dongle".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("1.3".into()),
+                vendor: Some("1234".into()),
+                product: Some("5678".into()),
+                blocked: None,
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+            boxcraft_engine::Device {
+                id: "1:6:046d:c52b".into(),
+                label: "Keyboard".into(),
+                gpu: false,
+                bus: Some(1),
+                port: Some("2".into()),
+                vendor: Some("046d".into()),
+                product: Some("c52b".into()),
+                blocked: Some("Input, storage and hub interfaces are protected".into()),
+                steps: Vec::new(),
+                warnings: Vec::new(),
+                guide: Vec::new(),
+            },
+        ],
+        pending: None,
+        in_flight: None,
+    }));
+    let closed = Rc::new(RefCell::new(false));
+    let p = Rc::clone(&panel);
+    let c = Rc::clone(&closed);
+    let mut fixture = Fixture::new(move |ui| {
+        if p.borrow_mut().show(ui) {
+            *c.borrow_mut() = true;
+        }
+    });
+    fixture.room(egui::vec2(960., 400.)).settle();
+    assert!(fixture.texts().iter().any(|r| r.text.contains("protected")));
+
+    let detach = fixture.by_label("Detach Security Key (1:4:1050:0407)").expect("detach button");
+    fixture.click(&detach);
+    fixture.settle();
+    assert_eq!(panel.borrow().pending, Some(UsbAction::Detach("usb-1050-0407".into())));
+
+    // While a USB action is pending, operation buttons stay disabled so clicks cannot overwrite it.
+    let attach_busy = fixture.by_label("Attach Serial Dongle (1:5:1234:5678)").expect("attach button while busy");
+    assert!(fixture.tree().is_disabled_key(attach_busy.node));
+    panel.borrow_mut().pending = None;
+    fixture.settle();
+
+    let attach = fixture.by_label("Attach Serial Dongle (1:5:1234:5678)").expect("attach button");
+    assert!(!fixture.tree().is_disabled_key(attach.node));
+    fixture.click(&attach);
+    fixture.settle();
+    assert_eq!(panel.borrow().pending, Some(UsbAction::Attach("1:5:1234:5678".into())));
+
+    let close = fixture.by_label("Close").expect("close button");
+    fixture.click(&close);
+    fixture.settle();
+    assert!(*closed.borrow());
 }

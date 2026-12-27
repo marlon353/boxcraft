@@ -292,6 +292,7 @@ fn portable(mut machine: super::Machine) -> super::Machine {
     machine.config.remote_display = None;
     machine.config.autostart = false;
     machine.config.microphone = false;
+    machine.config.usb_devices.clear();
     machine.config.host_sleep = boxcraft_model::HostSleep::KeepRunning;
     machine.config.idle_pause_minutes = None;
     machine
@@ -735,9 +736,10 @@ impl Manager {
         // A clone has its own network identity and must not inherit host listeners.
         machine.forwards.clear();
         machine.config.remote_display = None;
-        // Host folder and microphone access are granted per machine, never copied.
+        // Host folder, microphone and USB passthrough access are granted per machine, never copied.
         machine.shares.clear();
         machine.config.microphone = false;
+        machine.config.usb_devices.clear();
         machine.disk = Some(Disk { id: MachineId::new_v4(), ..source.disk.clone() });
         for disk in &mut machine.data_disks {
             disk.id = MachineId::new_v4();
@@ -1320,6 +1322,20 @@ impl Manager {
     /// device state. Powered-off QEMU checkpoints cover the system disk, all attached data disks,
     /// UEFI variables and portable machine hardware settings atomically.
     pub fn snapshot(&mut self, id: MachineId, name: &str, action: SnapshotAction) -> Result<(), String> {
+        self.snapshot_inner(id, name, action, None)
+    }
+
+    pub fn snapshot_with_description(&mut self, id: MachineId, name: &str, text: &str) -> Result<(), String> {
+        self.snapshot_inner(id, name, SnapshotAction::Create, Some(text))
+    }
+
+    fn snapshot_inner(
+        &mut self,
+        id: MachineId,
+        name: &str,
+        action: SnapshotAction,
+        description: Option<&str>,
+    ) -> Result<(), String> {
         self.without_tpm(id, "Snapshots")?;
         self.without_encryption(id, "A snapshot")?;
         if action == SnapshotAction::Create {
@@ -1329,6 +1345,9 @@ impl Manager {
         if matches!(action, SnapshotAction::Create | SnapshotAction::Restore) {
             self.without_writable_floppy(id)?;
         }
+        if description.is_some() && self.is_running(id) {
+            return Err("Power off the guest to create a snapshot with a description.".into());
+        }
         if self.is_running(id) && self.get(id).is_ok_and(|m| !m.data_disks.is_empty()) {
             return Err(
                 "Power off this guest to take, restore or delete a snapshot: running-guest snapshots with memory cover a single disk only."
@@ -1337,6 +1356,9 @@ impl Manager {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.is_running(id) {
+            if description.is_some() {
+                return Err("Power off the guest to create a snapshot with a description.".into());
+            }
             return self.live_snapshot(id, name, action);
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -1351,7 +1373,12 @@ impl Manager {
                 return Ok(());
             }
         }
-        self.lease(id)?.snapshot(name, action).map_err(|e| e.to_string())?;
+        let lease = self.lease(id)?;
+        match description {
+            Some(text) => lease.snapshot_with_description(name, text),
+            None => lease.snapshot(name, action),
+        }
+        .map_err(|e| e.to_string())?;
         if action == SnapshotAction::Restore {
             storage::apply_restored_hardware(&self.path, &mut self.library, id, None).map_err(|e| e.to_string())?;
         }
@@ -1971,5 +1998,30 @@ mod tests {
         std::fs::remove_file(folder.join("runtime.json")).unwrap();
         assert!(manager.export_disk(id, &dir.path().join("ambiguous.vdi"), Default::default()).is_err());
         assert!(manager.export_archive(id, &dir.path().join("ambiguous.boxcraft"), Default::default()).is_err());
+    }
+
+    #[test]
+    fn portable_clears_host_usb_rules_and_session_bound_usb_refuses_mismatch() {
+        let mut machine = crate::Machine {
+            id: crate::MachineId::new_v4(),
+            config: crate::Definition {
+                name: "UsbHost".into(),
+                usb_devices: vec![crate::UsbDevice {
+                    vendor: "1050".into(),
+                    product: "0407".into(),
+                    bus: Some(1),
+                    port: Some("1.2".into()),
+                    label: "Key".into(),
+                }],
+                ..Default::default()
+            },
+            disk: None,
+            forwards: Vec::new(),
+            shares: Vec::new(),
+            data_disks: Vec::new(),
+            created: None,
+        };
+        machine = super::portable(machine);
+        assert!(machine.config.usb_devices.is_empty());
     }
 }

@@ -36,7 +36,7 @@ With `--ubuntu` the script installs Ubuntu Server 24.04.5 with [Guided setup](GU
 | File in docs | Review |
 | --- | --- |
 | get-started.png | The empty library with its four first steps. |
-| catalog.png | Image sources, file sizes and buttons fit. A verified local image offers Launch. |
+| catalog.png | Image sources, file sizes and buttons fit. A verified local image offers Launch. The catalog.png in docs predates moving KDE Linux Nightly to a rolling nightly entry and still needs a recapture on Linux. |
 | guided-setup.png | The verified Debian label, hardware and creation actions are readable. |
 | guided-install.png | The Alpine installer or its first boot in the console, with **Guided install** and **Offline** in the status line. |
 | ubuntu-setup.png, windows-setup.png | The account fields, offline mode, destination and final confirmation are visible. The Windows review shows the licence and the unverified-media confirmations unticked. |

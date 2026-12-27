@@ -1,115 +1,46 @@
-//! Fixed, dynamic and parented differencing VHD per Microsoft's Virtual Hard Disk Image Format
-//! Specification. Standalone imports read only the original image; differencing snapshot chains
-//! read only pre-opened layers from a local VirtualBox registry and never follow parent locators.
+//! Fixed, dynamic and parented differencing VHD reader backed by `craft-vhd`.
 use super::{
     Error,
     raw::{MAX_DISK, TOO_LARGE},
 };
 use boxcraft_model::MachineId;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::io::{self, Read, Seek};
+use std::sync::Arc;
 
-const FOOTER: usize = 512;
-const BAD: Error = Error::Appliance("Malformed or unsupported VHD disk");
-
-mod dynamic;
-
-fn word(bytes: &[u8], i: usize) -> u32 {
-    u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap())
-}
-
-fn wide(bytes: &[u8], i: usize) -> u64 {
-    u64::from_be_bytes(bytes[i..i + 8].try_into().unwrap())
-}
-
-fn checksum(bytes: &[u8], i: usize) -> u32 {
-    !bytes[..i].iter().chain(&bytes[i + 4..]).map(|&b| u32::from(b)).sum::<u32>()
-}
-
-struct FooterInfo {
-    end: u64,
-    footer: [u8; FOOTER],
-    capacity: u64,
-    offset: u64,
-    kind: u32,
-    unique_id: [u8; 16],
-}
-
-fn parse_footer<R: Read + Seek>(file: &mut R, length: u64) -> Result<FooterInfo, Error> {
-    let end = length.checked_sub(FOOTER as u64).ok_or(BAD)?;
-    let mut footer = [0; FOOTER];
-    file.seek(SeekFrom::Start(end))?;
-    file.read_exact(&mut footer)?;
-    let capacity = wide(&footer, 48);
-    if &footer[..8] != b"conectix"
-        || word(&footer, 8) & !3 != 0
-        || word(&footer, 8) & 2 == 0
-        || word(&footer, 12) != 0x0001_0000
-        || capacity == 0
-        || !capacity.is_multiple_of(512)
-        || word(&footer, 64) != checksum(&footer, 64)
-    {
-        return Err(BAD);
+fn map_error(err: craft_vhd::Error) -> Error {
+    match err {
+        craft_vhd::Error::TooLarge { .. } => TOO_LARGE,
+        craft_vhd::Error::DifferencingUnsupported => {
+            Error::Appliance("Differencing VHD disks cannot be imported; flatten the disk first")
+        }
+        craft_vhd::Error::UuidMismatch => Error::Appliance("VHD UUID does not match the media registry"),
+        craft_vhd::Error::ParentUuidMismatch => Error::Appliance("VHD parent UUID does not match"),
+        craft_vhd::Error::GeometryMismatch => {
+            Error::Appliance("VHD differencing disk geometry does not match its parent")
+        }
+        craft_vhd::Error::ParentMissing => Error::Appliance("Differencing VHD disk is missing its parent"),
+        craft_vhd::Error::ChildNotDifferencing => {
+            Error::Appliance("VirtualBox snapshot child disk is not a differencing VHD")
+        }
+        craft_vhd::Error::BudgetExceeded | craft_vhd::Error::ChainTooDeep { .. } => {
+            Error::Appliance("The snapshot chain exceeds the metadata budget")
+        }
+        craft_vhd::Error::Io(io_err) => Error::File(io_err),
+        _ => Error::Appliance("Malformed or unsupported VHD disk"),
     }
-    if capacity > MAX_DISK {
-        return Err(TOO_LARGE);
-    }
-    Ok(FooterInfo {
-        end,
-        footer,
-        capacity,
-        offset: wide(&footer, 16),
-        kind: word(&footer, 60),
-        unique_id: footer[68..84].try_into().unwrap(),
-    })
 }
 
 pub(crate) fn open<'a, R: Read + Seek + Send + 'a>(
-    mut file: R,
+    file: R,
     length: u64,
 ) -> Result<(u64, Box<dyn Read + Send + 'a>), Error> {
-    let info = parse_footer(&mut file, length)?;
-    let reader: Box<dyn Read + Send + 'a> = match info.kind {
-        2 if info.offset == u64::MAX && info.capacity == info.end => {
-            file.seek(SeekFrom::Start(0))?;
-            Box::new(file.take(info.capacity))
-        }
-        3 => Box::new(dynamic::Dynamic::open(file, &info.footer, info.end, info.offset, info.capacity)?),
-        4 => return Err(Error::Appliance("Differencing VHD disks cannot be imported; flatten the disk first")),
-        _ => return Err(BAD),
-    };
-    Ok((info.capacity, reader))
+    let options = craft_vhd::OpenOptions::with_max_virtual_size(MAX_DISK);
+    craft_vhd::open_with_options(file, length, options).map_err(map_error)
 }
 
-struct BitmapCache {
-    block_index: Option<usize>,
-    bitmap: Vec<u8>,
-}
-
-enum LayerData {
-    Fixed,
-    Sparse { offsets: Vec<u32>, bitmap_bytes: usize, block: u64 },
-}
-
-fn sector_present(bitmap: &[u8], sector: usize) -> bool {
-    bitmap[sector / 8] & (0x80 >> (sector % 8)) != 0
-}
-
-fn uuid_matches(raw: [u8; 16], id: MachineId) -> bool {
-    raw != [0; 16] && (MachineId::from_bytes(raw) == id || MachineId::from_bytes_le(raw) == id)
-}
-
-/// One parsed VHD medium shared across every checkpoint chain that references it, keeping one
-/// opened file descriptor and one parsed block table per unique VHD file.
-pub(crate) struct SharedLayer {
-    file: Arc<File>,
-    io: Mutex<BitmapCache>,
-    capacity: u64,
-    unique_id: [u8; 16],
-    data: LayerData,
-    parent: Option<Arc<Self>>,
-}
+/// One parsed VHD medium shared across every checkpoint chain that references it.
+pub(crate) struct SharedLayer(Arc<craft_vhd::SharedLayer>);
 
 impl SharedLayer {
     pub(crate) fn open_chain(
@@ -119,172 +50,36 @@ impl SharedLayer {
         parent: Option<Arc<Self>>,
         remaining_budget: &mut usize,
     ) -> Result<Arc<Self>, Error> {
-        let mut handle: &File = &file;
-        let info = parse_footer(&mut handle, length)?;
-        if !uuid_matches(info.unique_id, id) {
-            return Err(Error::Appliance("VHD UUID does not match the media registry"));
-        }
-        let (data, bitmap_len) = match (info.kind, &parent) {
-            (2, None) if info.offset == u64::MAX && info.capacity == info.end => (LayerData::Fixed, 0),
-            (3, None) => {
-                let parsed = dynamic::parse_dynamic(
-                    &mut handle,
-                    &info.footer,
-                    info.end,
-                    info.offset,
-                    info.capacity,
-                    None,
-                    Some(remaining_budget),
-                )?;
-                let len = parsed.bitmap_bytes;
-                (
-                    LayerData::Sparse {
-                        offsets: parsed.offsets,
-                        bitmap_bytes: parsed.bitmap_bytes,
-                        block: parsed.block as u64,
-                    },
-                    len,
-                )
-            }
-            (4, Some(parent)) => {
-                if info.capacity != parent.capacity {
-                    return Err(Error::Appliance("VHD differencing disk geometry does not match its parent"));
-                }
-                let parsed = dynamic::parse_dynamic(
-                    &mut handle,
-                    &info.footer,
-                    info.end,
-                    info.offset,
-                    info.capacity,
-                    Some(parent.unique_id),
-                    Some(remaining_budget),
-                )?;
-                let len = parsed.bitmap_bytes;
-                (
-                    LayerData::Sparse {
-                        offsets: parsed.offsets,
-                        bitmap_bytes: parsed.bitmap_bytes,
-                        block: parsed.block as u64,
-                    },
-                    len,
-                )
-            }
-            (4, None) => return Err(Error::Appliance("Differencing VHD disk is missing its parent")),
-            (2 | 3, Some(_)) => {
-                return Err(Error::Appliance("VirtualBox snapshot child disk is not a differencing VHD"));
-            }
-            _ => return Err(BAD),
-        };
-        Ok(Arc::new(Self {
+        let options = craft_vhd::OpenOptions::with_max_virtual_size(MAX_DISK);
+        let parent_inner = parent.map(|p| Arc::clone(&p.0));
+        let layer = craft_vhd::SharedLayer::open_chain_with_options(
             file,
-            io: Mutex::new(BitmapCache { block_index: None, bitmap: vec![0; bitmap_len] }),
-            capacity: info.capacity,
-            unique_id: info.unique_id,
-            data,
-            parent,
-        }))
-    }
-
-    pub(crate) fn virtual_size(&self) -> u64 {
-        self.capacity
-    }
-
-    fn read_exact_at(&self, mut position: u64, mut out: &mut [u8]) -> io::Result<()> {
-        while !out.is_empty() {
-            let n = self.read_at(position, out)?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated VHD parent"));
-            }
-            position += n as u64;
-            out = &mut out[n..];
-        }
-        Ok(())
-    }
-
-    fn read_at(&self, position: u64, dst: &mut [u8]) -> io::Result<usize> {
-        if dst.is_empty() || position >= self.capacity {
-            return Ok(0);
-        }
-        match &self.data {
-            LayerData::Fixed => {
-                let count = (dst.len() as u64).min(self.capacity - position) as usize;
-                let _guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
-                let mut handle: &File = &self.file;
-                handle.seek(SeekFrom::Start(position))?;
-                handle.read_exact(&mut dst[..count])?;
-                Ok(count)
-            }
-            LayerData::Sparse { offsets, bitmap_bytes, block } => {
-                let block_idx = (position / *block) as usize;
-                let in_block = position % *block;
-                let max_count = (dst.len() as u64).min(self.capacity - position).min(*block - in_block) as usize;
-                let entry = offsets[block_idx];
-                if entry == dynamic::FREE {
-                    if let Some(parent) = &self.parent {
-                        parent.read_exact_at(position, &mut dst[..max_count])?;
-                    } else {
-                        dst[..max_count].fill(0);
-                    }
-                    return Ok(max_count);
-                }
-                let mut cache = self.io.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.block_index != Some(block_idx) {
-                    cache.block_index = None;
-                    let mut handle: &File = &self.file;
-                    handle.seek(SeekFrom::Start(u64::from(entry) * dynamic::SECTOR))?;
-                    handle.read_exact(&mut cache.bitmap)?;
-                    cache.block_index = Some(block_idx);
-                }
-                let first_sector = (in_block / dynamic::SECTOR) as usize;
-                let present = sector_present(&cache.bitmap, first_sector);
-                let first_rem = (dynamic::SECTOR - (in_block % dynamic::SECTOR)) as usize;
-                let mut run = first_rem.min(max_count);
-                let mut sector = first_sector + 1;
-                while run < max_count && sector_present(&cache.bitmap, sector) == present {
-                    run = (run + dynamic::SECTOR as usize).min(max_count);
-                    sector += 1;
-                }
-                if present {
-                    let mut handle: &File = &self.file;
-                    handle.seek(SeekFrom::Start(
-                        u64::from(entry) * dynamic::SECTOR + (*bitmap_bytes as u64) + in_block,
-                    ))?;
-                    handle.read_exact(&mut dst[..run])?;
-                    Ok(run)
-                } else {
-                    drop(cache);
-                    if let Some(parent) = &self.parent {
-                        parent.read_exact_at(position, &mut dst[..run])?;
-                    } else {
-                        dst[..run].fill(0);
-                    }
-                    Ok(run)
-                }
-            }
-        }
+            length,
+            *id.as_bytes(),
+            parent_inner,
+            remaining_budget,
+            options,
+        )
+        .map_err(map_error)?;
+        Ok(Arc::new(Self(layer)))
     }
 }
 
-pub(crate) struct ChainDecoder {
-    head: Arc<SharedLayer>,
-    position: u64,
-}
+pub(crate) struct ChainDecoder(craft_vhd::ChainDecoder);
 
 impl ChainDecoder {
     pub(crate) fn new(head: Arc<SharedLayer>) -> Self {
-        Self { head, position: 0 }
+        Self(craft_vhd::ChainDecoder::new(Arc::clone(&head.0)))
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
-        self.head.virtual_size()
+        self.0.virtual_size()
     }
 }
 
 impl Read for ChainDecoder {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let count = self.head.read_at(self.position, dst)?;
-        self.position += count as u64;
-        Ok(count)
+        self.0.read(dst)
     }
 }
 
@@ -295,6 +90,12 @@ mod tests {
     use proptest::option;
     use proptest::prelude::{Just, Strategy, any, prop_assert_eq, proptest};
     use std::io::Cursor;
+
+    const FOOTER: usize = 512;
+
+    fn checksum(bytes: &[u8], i: usize) -> u32 {
+        !bytes[..i].iter().chain(&bytes[i + 4..]).map(|&b| u32::from(b)).sum::<u32>()
+    }
 
     fn image(kind: u32, size: u64) -> Vec<u8> {
         let mut image = vec![93; 1024];
@@ -357,7 +158,7 @@ mod tests {
         image[1540..1544].copy_from_slice(&u32::MAX.to_be_bytes());
         image[2048] = 0x80;
         image[2560..3072].fill(17);
-        image[3072..3584].fill(99); // Poison data for a sector the bitmap marks absent.
+        image[3072..3584].fill(99);
         image.extend(footer);
         image
     }
@@ -380,9 +181,6 @@ mod tests {
         assert_eq!(&contents[512..], vec![0; 1536]);
     }
 
-    /// A dynamic image as its generator describes it: the block size, the capacity, each block's
-    /// optional (fill seed, per-sector bitmap), the order of allocated blocks in the file, and the
-    /// sizes of successive reads.
     #[derive(Debug)]
     struct DynamicCase {
         block: usize,
@@ -416,7 +214,6 @@ mod tests {
         })
     }
 
-    /// Builds the image and the contents it should read back as.
     fn build_dynamic(case: &DynamicCase) -> (Vec<u8>, Vec<u8>) {
         let (block, count) = (case.block, case.blocks.len());
         let extent = 512 + block;
@@ -448,7 +245,6 @@ mod tests {
                     stored[sector / 8] |= 0x80 >> (sector % 8);
                 }
                 for i in sector * 512..(sector + 1) * 512 {
-                    // Absent sectors hold the same bytes, which the reader must not return.
                     stored[512 + i] = pattern(*seed, i);
                     if present {
                         expected[index * block + i] = pattern(*seed, i);
@@ -524,10 +320,6 @@ mod tests {
         image
     }
 
-    /// Build a dynamic (`parent: None`) or differencing (`parent: Some(parent_uid)`) VHD where
-    /// `blocks[b]` is `None` for an unallocated BAT entry or `Some(sector_overrides)` with
-    /// `Some(byte)` for present sectors (bitmap bit 1) and `None` for absent sectors (bitmap bit 0,
-    /// filled with poison byte `0xee` on disk).
     fn build_sparse_vhd(
         size: u64,
         block: usize,
@@ -550,7 +342,6 @@ mod tests {
         h[32..36].copy_from_slice(&(block as u32).to_be_bytes());
         if let Some(parent) = parent_uid {
             h[40..56].copy_from_slice(&parent);
-            // Populate Parent Unicode Name and a fake Parent Locator to verify they are ignored.
             h[64..70].copy_from_slice(&[0, b'.', 0, b'.', 0, b'/']);
             h[576..580].copy_from_slice(b"W2ru");
             h[580..584].copy_from_slice(&512_u32.to_be_bytes());
@@ -612,11 +403,7 @@ mod tests {
         let id_child_b: MachineId = "11223344-5566-7788-99aa-bbccddeeff03".parse().unwrap();
         let id_grandchild: MachineId = "11223344-5566-7788-99aa-bbccddeeff04".parse().unwrap();
 
-        // Fixed base (RFC 4122 big-endian UUID) with 4 sectors: [1, 2, 3, 4].
         let base_bytes = build_fixed_vhd(&[1, 2, 3, 4], *id_base.as_bytes());
-        // Branch A (VirtualBox mixed-endian UUID, 2 sectors/block):
-        // Block 0: sector 0 absent (falls through to base=1), sector 1 explicitly overwritten with 0!
-        // Block 1: unallocated (falls through to base=[3, 4]).
         let child_a_bytes = build_sparse_vhd(
             2048,
             1024,
@@ -624,7 +411,6 @@ mod tests {
             Some(*id_base.as_bytes()),
             &[Some(vec![None, Some(0)]), None],
         );
-        // Branch B (big-endian UUID, 1 sector/block): overwrites sector 2 with 9.
         let child_b_bytes = build_sparse_vhd(
             2048,
             512,
@@ -632,7 +418,6 @@ mod tests {
             Some(*id_base.as_bytes()),
             &[None, None, Some(vec![Some(9)]), None],
         );
-        // Grandchild of Branch A (4 sectors/block): overwrites sector 3 with 7, leaves sectors 0..3 absent.
         let grandchild_bytes = build_sparse_vhd(
             2048,
             2048,
@@ -659,7 +444,6 @@ mod tests {
         assert_eq!(read_chunked(ChainDecoder::new(Arc::clone(&b)), 127), expect([1, 2, 9, 4]));
         assert_eq!(read_chunked(ChainDecoder::new(Arc::clone(&g)), 513), expect([1, 0, 3, 7]));
 
-        // Dynamic base (unallocated block 1 + absent sector 0 in block 0) + differencing child.
         let id_dyn_base: MachineId = "22334455-6677-8899-aabb-ccddeeff0001".parse().unwrap();
         let id_dyn_child: MachineId = "22334455-6677-8899-aabb-ccddeeff0002".parse().unwrap();
         let dyn_base_bytes =
@@ -689,34 +473,26 @@ mod tests {
         let base_bytes = build_fixed_vhd(&[1, 2], *id_base.as_bytes());
         let (f_base, l_base) = write_temp_file(tmp.path(), "base.vhd", &base_bytes);
         let mut budget = 64 * 1024;
-        // Wrong registry UUID fails.
         assert!(SharedLayer::open_chain(Arc::clone(&f_base), l_base, id_other, None, &mut budget).is_err());
-        // Zero UUID fails.
         let zero_bytes = build_fixed_vhd(&[1, 2], [0; 16]);
         let (f_zero, l_zero) = write_temp_file(tmp.path(), "zero.vhd", &zero_bytes);
         assert!(SharedLayer::open_chain(f_zero, l_zero, MachineId::nil(), None, &mut budget).is_err());
 
         let base = SharedLayer::open_chain(Arc::clone(&f_base), l_base, id_base, None, &mut budget).unwrap();
-        // Fixed child attached to a parent fails.
         let fixed_child = build_fixed_vhd(&[3, 4], *id_child.as_bytes());
         let (f_fc, l_fc) = write_temp_file(tmp.path(), "fixed-child.vhd", &fixed_child);
         assert!(SharedLayer::open_chain(f_fc, l_fc, id_child, Some(Arc::clone(&base)), &mut budget).is_err());
-        // Differencing disk without parent fails.
         let diff_ok = build_sparse_vhd(1024, 512, *id_child.as_bytes(), Some(*id_base.as_bytes()), &[None, None]);
         let (f_diff, l_diff) = write_temp_file(tmp.path(), "diff.vhd", &diff_ok);
         assert!(SharedLayer::open_chain(Arc::clone(&f_diff), l_diff, id_child, None, &mut budget).is_err());
-        // Standalone open() still refuses differencing VHDs.
         assert!(parse(&diff_ok).is_err());
-        // Mismatched parent UUID fails.
         let wrong_parent = build_sparse_vhd(1024, 512, *id_child.as_bytes(), Some(*id_other.as_bytes()), &[None, None]);
         let (f_wp, l_wp) = write_temp_file(tmp.path(), "wrong-parent.vhd", &wrong_parent);
         assert!(SharedLayer::open_chain(f_wp, l_wp, id_child, Some(Arc::clone(&base)), &mut budget).is_err());
-        // Mismatched capacity fails.
         let wrong_size =
             build_sparse_vhd(2048, 512, *id_child.as_bytes(), Some(*id_base.as_bytes()), &[None, None, None, None]);
         let (f_ws, l_ws) = write_temp_file(tmp.path(), "wrong-size.vhd", &wrong_size);
         assert!(SharedLayer::open_chain(f_ws, l_ws, id_child, Some(Arc::clone(&base)), &mut budget).is_err());
-        // Exhausted metadata budget fails before allocation.
         let mut tiny_budget = 4;
         assert!(SharedLayer::open_chain(f_diff, l_diff, id_child, Some(base), &mut tiny_budget).is_err());
         assert_eq!(tiny_budget, 4);
@@ -808,11 +584,11 @@ mod tests {
         footer[60..64].copy_from_slice(&3u32.to_be_bytes());
         let sum = checksum(&footer, 64);
         footer[64..68].copy_from_slice(&sum.to_be_bytes());
-        let err = parse_footer(&mut io::Cursor::new(&footer), FOOTER as u64).err().unwrap().to_string();
+        let err = open(Cursor::new(&footer), FOOTER as u64).err().unwrap().to_string();
         assert!(err.contains("128 GiB"), "{err}");
 
         footer[64] ^= 0xff;
-        let err = parse_footer(&mut io::Cursor::new(&footer), FOOTER as u64).err().unwrap().to_string();
+        let err = open(Cursor::new(&footer), FOOTER as u64).err().unwrap().to_string();
         assert!(err.contains("Malformed"), "{err}");
     }
 }

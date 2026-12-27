@@ -170,7 +170,7 @@ impl Review {
             ui,
             "Read from the file only: nothing was started, mounted, copied or changed. An import copies the disk into a new QEMU disk in your library and leaves the source as it is.",
         );
-        ui.add_space(10.);
+        ui.add_space(gaps(ui).item);
         section(ui, "Found");
         let unknown = "Not recorded in a disk file";
         let (cpus, memory) =
@@ -219,12 +219,12 @@ impl Review {
             })
             .show(ui);
         }
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         section(ui, "What an import does");
         let (carried_over, not_carried_over) = import_scope_copy(self.found.kind);
         Text::new(carried_over).show(ui);
         Text::new(not_carried_over).show(ui);
-        ui.add_space(8.);
+        ui.add_space(gaps(ui).stack);
         section(ui, "Import a copy");
         if APPLE_MANAGED_HOST {
             caption(ui, IMPORT_ENGINE);
@@ -262,7 +262,7 @@ impl Review {
             );
         }
         if let (Some(architecture), Some(firmware)) = (self.form.architecture, self.form.firmware) {
-            ui.add_space(6.);
+            ui.add_space(gaps(ui).inline);
             section(ui, "Also not carried over");
             for line in boxcraft_engine::import_notes_with_vars(
                 architecture,
@@ -272,7 +272,7 @@ impl Review {
             ) {
                 Text::new(line).show(ui);
             }
-            ui.add_space(6.);
+            ui.add_space(gaps(ui).inline);
         }
         if self.form.needs_fresh_snapshot_firmware {
             Text::new("UEFI boot entries, enrolled firmware keys and TPM state are not imported. Every imported snapshot will start with fresh QEMU firmware variables. You may need to repair the boot loader or provide a recovery key.").show(ui);

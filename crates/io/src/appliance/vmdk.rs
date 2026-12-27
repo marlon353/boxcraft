@@ -1,314 +1,65 @@
-//! Adapt a single self-contained sparse VMDK to raw guest sectors.
-//! The upstream decoder receives a bounded block device, never a filename.
-use super::raw::{MAX_DISK, TOO_LARGE, basename};
+//! Standalone and differencing sparse VMDK reader backed by `craft-vmdk`.
+use super::raw::{MAX_DISK, TOO_LARGE};
 use crate::Error;
 use boxcraft_model::MachineId;
-use fs_core::BlockRead;
-use img_vmdk::{SparseHeader, VmdkReader};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::io::{self, Read};
+use std::sync::Arc;
 
-const SECTOR: u64 = 512;
-const GT_ENTRIES: usize = 512;
-const GT_BYTES: usize = GT_ENTRIES * 4;
-const GT_SECTORS: u64 = (GT_BYTES as u64) / SECTOR;
-const FLAG_VALID_NEWLINE: u32 = 1 << 0;
-const FLAG_REDUNDANT_GT: u32 = 1 << 1;
-const FLAG_ZEROED_GRAIN: u32 = 1 << 2;
-const ALLOWED_CHAIN_FLAGS: u32 = FLAG_VALID_NEWLINE | FLAG_REDUNDANT_GT | FLAG_ZEROED_GRAIN;
-const NO_PARENT_CID: u32 = 0xffff_ffff;
-const BAD_VMDK: Error = Error::Appliance("Expected a standalone sparse VMDK with bounded geometry");
-const BAD_VMDK_CHAIN: Error = Error::Appliance("Malformed or unsupported differencing VMDK disk");
-
-struct Region {
-    file: Mutex<File>,
-    offset: u64,
-    size: u64,
-    header: [u8; SECTOR as usize],
-    footer: Option<(u64, [u8; SECTOR as usize])>,
-}
-
-impl BlockRead for Region {
-    fn size_bytes(&self) -> u64 {
-        self.size
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .filter(|end| *end <= self.size)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Read outside the VMDK member"))?;
-        let mut file = self.file.lock().map_err(|_| io::Error::other("VMDK input lock poisoned"))?;
-        file.seek(SeekFrom::Start(self.offset + offset))?;
-        file.read_exact(buf)?;
-        // Keep the geometry validated in preflight stable even if a different
-        // process changes the original file before the upstream reader opens.
-        for (start, bytes) in std::iter::once((0, &self.header)).chain(self.footer.as_ref().map(|(at, b)| (*at, b))) {
-            let left = start.max(offset);
-            let right = end.min(start + SECTOR);
-            if left < right {
-                buf[(left - offset) as usize..(right - offset) as usize]
-                    .copy_from_slice(&bytes[(left - start) as usize..(right - start) as usize]);
-            }
+fn map_error(err: craft_vmdk::Error) -> Error {
+    match err {
+        craft_vmdk::Error::Malformed => Error::Appliance("Expected a standalone sparse VMDK with bounded geometry"),
+        craft_vmdk::Error::MalformedChain => Error::Appliance("Malformed or unsupported differencing VMDK disk"),
+        craft_vmdk::Error::TooLarge { .. } => TOO_LARGE,
+        craft_vmdk::Error::CapacityMismatch { .. } => {
+            Error::Appliance("VMDK capacity does not match the OVF descriptor")
         }
-        Ok(())
+        craft_vmdk::Error::UnsafeExtentName => {
+            Error::Appliance("Appliance member names must be local filenames, without paths or URLs")
+        }
+        craft_vmdk::Error::UuidMismatch => Error::Appliance("VMDK UUID does not match the media registry"),
+        craft_vmdk::Error::ParentMissing => Error::Appliance("Differencing VMDK disk is missing its parent"),
+        craft_vmdk::Error::GeometryMismatch => {
+            Error::Appliance("VMDK differencing disk geometry does not match its parent")
+        }
+        craft_vmdk::Error::ChildNotDifferencing => {
+            Error::Appliance("VirtualBox snapshot child disk is not a differencing VMDK")
+        }
+        craft_vmdk::Error::ParentMismatch => Error::Appliance("VMDK differencing disk does not match its parent"),
+        craft_vmdk::Error::BudgetExceeded | craft_vmdk::Error::ChainTooDeep { .. } => {
+            Error::Appliance("VirtualBox disk chain metadata exceeds memory budget")
+        }
+        craft_vmdk::Error::Io(io_err) => Error::File(io_err),
+        _ => Error::Appliance("Expected a standalone sparse VMDK with bounded geometry"),
     }
 }
 
-pub(crate) struct Decoder {
-    reader: VmdkReader,
-    position: u64,
-}
-
-fn checked_header(bytes: &[u8; SECTOR as usize], size: u64) -> Result<SparseHeader, Error> {
-    let header = SparseHeader::parse(bytes).map_err(|_| BAD_VMDK)?;
-    if header.capacity == 0
-        || !(8..=4096).contains(&header.grain_size)
-        || header.num_gtes_per_gt != 512
-        || !(1..=128).contains(&header.descriptor_size)
-        || header.descriptor_offset == 0
-        || header.descriptor_offset.checked_add(header.descriptor_size).is_none_or(|end| end > size / SECTOR)
-    {
-        return Err(BAD_VMDK);
-    }
-    if header.capacity > MAX_DISK / SECTOR {
-        return Err(TOO_LARGE);
-    }
-    Ok(header)
-}
+pub(crate) struct Decoder(craft_vmdk::Decoder);
 
 impl Decoder {
     pub(crate) fn open(file: File, offset: u64, size: u64, capacity: Option<u64>) -> Result<Self, Error> {
-        Self::open_region(file, offset, size, capacity, false)
+        let options = craft_vmdk::OpenOptions::with_max_virtual_size(MAX_DISK);
+        craft_vmdk::Decoder::open_region(file, offset, size, capacity, false, options).map(Self).map_err(map_error)
     }
 
     pub(crate) fn open_standalone(file: File, size: u64) -> Result<Self, Error> {
-        Self::open_region(file, 0, size, None, true)
-    }
-
-    fn open_region(
-        mut file: File,
-        offset: u64,
-        size: u64,
-        capacity: Option<u64>,
-        allow_uncompressed: bool,
-    ) -> Result<Self, Error> {
-        if size < 3 * SECTOR
-            || !size.is_multiple_of(SECTOR)
-            || offset.checked_add(size).is_none_or(|end| end > file.metadata().map_or(0, |md| md.len()))
-        {
-            return Err(BAD_VMDK);
-        }
-        if size > MAX_DISK {
-            return Err(TOO_LARGE);
-        }
-        let mut primary = [0; SECTOR as usize];
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut primary)?;
-        let header = checked_header(&primary, size)?;
-        if !header.is_stream_optimized() && (!allow_uncompressed || header.gd_offset == u64::MAX) {
-            return Err(BAD_VMDK);
-        }
-        let bytes = header.capacity * SECTOR;
-        if capacity.is_some_and(|declared| declared != bytes) {
-            return Err(Error::Appliance("VMDK capacity does not match the OVF descriptor"));
-        }
-        let footer = if header.gd_offset == u64::MAX {
-            let at = size - 2 * SECTOR;
-            let mut footer = [0; SECTOR as usize];
-            file.seek(SeekFrom::Start(offset + at))?;
-            file.read_exact(&mut footer)?;
-            let parsed = checked_header(&footer, size)?;
-            if !parsed.is_stream_optimized()
-                || parsed.gd_offset == u64::MAX
-                || parsed.capacity != header.capacity
-                || parsed.grain_size != header.grain_size
-            {
-                return Err(BAD_VMDK);
-            }
-            Some((at, footer))
-        } else {
-            None
-        };
-        let reader = VmdkReader::open_on_device(Arc::new(Region {
-            file: Mutex::new(file),
-            offset,
-            size,
-            header: primary,
-            footer,
-        }))
-        .map_err(io::Error::other)?;
-        let desc = reader.descriptor();
-        let [extent] = desc.extents.as_slice() else { return Err(BAD_VMDK) };
-        let expected_type = if header.is_stream_optimized() { "streamOptimized" } else { "monolithicSparse" };
-        if desc.create_type != expected_type || reader.virtual_size() != bytes {
-            return Err(BAD_VMDK);
-        }
-        // The established reader already refuses backing parents and split
-        // disks. Reject a nonlocal embedded extent name as well, even though
-        // this block-device API cannot resolve names in the first place.
-        basename(&extent.filename)?;
-        Ok(Self { reader, position: 0 })
+        let options = craft_vmdk::OpenOptions::with_max_virtual_size(MAX_DISK);
+        craft_vmdk::Decoder::open_region(file, 0, size, None, true, options).map(Self).map_err(map_error)
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
-        self.reader.virtual_size()
+        self.0.virtual_size()
     }
 }
 
 impl Read for Decoder {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let count = (buf.len() as u64).min(self.virtual_size() - self.position) as usize;
-        if count != 0 {
-            self.reader.read_at(self.position, &mut buf[..count]).map_err(io::Error::other)?;
-            self.position += count as u64;
-        }
-        Ok(count)
+        self.0.read(buf)
     }
 }
 
-struct ChainDescriptor {
-    cid: u32,
-    parent_cid: u32,
-    has_parent_hint: bool,
-    image_uuid: MachineId,
-    parent_uuid: Option<MachineId>,
-    sectors: u64,
-}
-
-fn parse_hex_u32(text: &str) -> Result<u32, Error> {
-    if text.is_empty() || text.len() > 8 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(BAD_VMDK_CHAIN);
-    }
-    u32::from_str_radix(text, 16).map_err(|_| BAD_VMDK_CHAIN)
-}
-
-fn parse_quoted(text: &str) -> Result<&str, Error> {
-    text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).ok_or(BAD_VMDK_CHAIN)
-}
-
-fn parse_extent_line(line: &str) -> Result<Option<u64>, Error> {
-    let mut parts = line.split_whitespace();
-    let Some(access) = parts.next() else { return Ok(None) };
-    if !matches!(access, "RW" | "RDONLY" | "NOACCESS") {
-        return Ok(None);
-    }
-    if access != "RW" {
-        return Err(BAD_VMDK_CHAIN);
-    }
-    let sectors: u64 = parts.next().and_then(|s| s.parse().ok()).filter(|&n| n > 0).ok_or(BAD_VMDK_CHAIN)?;
-    let kind = parts.next().ok_or(BAD_VMDK_CHAIN)?;
-    if kind != "SPARSE" {
-        return Err(BAD_VMDK_CHAIN);
-    }
-    let quote_start = line.find('"').ok_or(BAD_VMDK_CHAIN)?;
-    let rest = line[quote_start..].trim();
-    let filename = parse_quoted(rest)?;
-    if filename.contains('"') {
-        return Err(BAD_VMDK_CHAIN);
-    }
-    basename(filename).map_err(|_| BAD_VMDK_CHAIN)?;
-    Ok(Some(sectors))
-}
-
-fn parse_chain_descriptor(raw: &[u8]) -> Result<ChainDescriptor, Error> {
-    let body = match raw.iter().position(|&b| b == 0) {
-        Some(end) => &raw[..end],
-        None => raw,
-    };
-    let text = std::str::from_utf8(body).map_err(|_| BAD_VMDK_CHAIN)?;
-    if text.bytes().any(|b| b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t')) {
-        return Err(BAD_VMDK_CHAIN);
-    }
-    let mut version_seen = false;
-    let mut cid: Option<u32> = None;
-    let mut parent_cid: Option<u32> = None;
-    let mut create_type: Option<&str> = None;
-    let mut has_parent_hint = false;
-    let mut image_uuid: Option<MachineId> = None;
-    let mut parent_uuid: Option<MachineId> = None;
-    let mut extent_sectors: Option<u64> = None;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(sectors) = parse_extent_line(line)? {
-            if extent_sectors.replace(sectors).is_some() {
-                return Err(BAD_VMDK_CHAIN);
-            }
-            continue;
-        }
-        let Some((key, val)) = line.split_once('=') else {
-            return Err(BAD_VMDK_CHAIN);
-        };
-        let key = key.trim();
-        let val = val.trim();
-        fn set_once<T>(slot: &mut Option<T>, value: T) -> Result<(), Error> {
-            if slot.replace(value).is_some() { Err(BAD_VMDK_CHAIN) } else { Ok(()) }
-        }
-        match key {
-            "version" => {
-                if version_seen || val != "1" {
-                    return Err(BAD_VMDK_CHAIN);
-                }
-                version_seen = true;
-            }
-            "CID" => set_once(&mut cid, parse_hex_u32(val)?)?,
-            "parentCID" => set_once(&mut parent_cid, parse_hex_u32(val)?)?,
-            "createType" => set_once(&mut create_type, parse_quoted(val)?)?,
-            "parentFileNameHint" => {
-                if has_parent_hint {
-                    return Err(BAD_VMDK_CHAIN);
-                }
-                let _ = parse_quoted(val)?;
-                has_parent_hint = true;
-            }
-            "ddb.uuid.image" => {
-                let parsed: MachineId = parse_quoted(val)?.parse().map_err(|_| BAD_VMDK_CHAIN)?;
-                if parsed.is_nil() {
-                    return Err(BAD_VMDK_CHAIN);
-                }
-                set_once(&mut image_uuid, parsed)?;
-            }
-            "ddb.uuid.parent" => {
-                let parsed: MachineId = parse_quoted(val)?.parse().map_err(|_| BAD_VMDK_CHAIN)?;
-                set_once(&mut parent_uuid, parsed)?;
-            }
-            _ => {}
-        }
-    }
-
-    if !version_seen || create_type != Some("monolithicSparse") {
-        return Err(BAD_VMDK_CHAIN);
-    }
-    let cid = cid.filter(|&c| c != NO_PARENT_CID).ok_or(BAD_VMDK_CHAIN)?;
-    let parent_cid = parent_cid.ok_or(BAD_VMDK_CHAIN)?;
-    let image_uuid = image_uuid.ok_or(BAD_VMDK_CHAIN)?;
-    let sectors = extent_sectors.ok_or(BAD_VMDK_CHAIN)?;
-    Ok(ChainDescriptor { cid, parent_cid, has_parent_hint, image_uuid, parent_uuid, sectors })
-}
-
-struct GtCache {
-    gt_index: Option<usize>,
-    table: [u32; GT_ENTRIES],
-}
-
-/// One parsed monolithic-sparse VMDK layer shared across every checkpoint chain that references it,
-/// keeping one opened file descriptor and one parsed grain directory per unique VMDK file.
-/// Parent file hints in descriptors are never opened or resolved.
-pub(crate) struct SharedLayer {
-    file: Arc<File>,
-    io: Mutex<GtCache>,
-    id: MachineId,
-    cid: u32,
-    capacity: u64,
-    grain_bytes: u64,
-    gd: Vec<u32>,
-    parent: Option<Arc<Self>>,
-}
+/// One parsed monolithic-sparse VMDK layer shared across every checkpoint chain that references it.
+pub(crate) struct SharedLayer(Arc<craft_vmdk::SharedLayer>);
 
 impl SharedLayer {
     pub(crate) fn open_chain(
@@ -318,307 +69,76 @@ impl SharedLayer {
         parent: Option<Arc<Self>>,
         remaining_budget: &mut usize,
     ) -> Result<Arc<Self>, Error> {
-        if length < 3 * SECTOR || !length.is_multiple_of(SECTOR) {
-            return Err(BAD_VMDK_CHAIN);
-        }
-        if length > MAX_DISK {
-            return Err(TOO_LARGE);
-        }
-        let file_sectors = length / SECTOR;
-        let mut handle: &File = &file;
-        let mut primary = [0; SECTOR as usize];
-        handle.seek(SeekFrom::Start(0))?;
-        handle.read_exact(&mut primary)?;
-        let header = match checked_header(&primary, length) {
-            Ok(header) => header,
-            Err(err) if err.to_string().contains("128 GiB") => return Err(err),
-            Err(_) => return Err(BAD_VMDK_CHAIN),
-        };
-        if !matches!(header.version, 1 | 2)
-            || header.is_stream_optimized()
-            || header.compress_algorithm != 0
-            || header.flags & !ALLOWED_CHAIN_FLAGS != 0
-            || header.unclean_shutdown != 0
-            || !header.grain_size.is_power_of_two()
-            || header.gd_offset == 0
-            || header.gd_offset == u64::MAX
-            || header.over_head == 0
-            || header.over_head > file_sectors
-        {
-            return Err(BAD_VMDK_CHAIN);
-        }
-        let desc_bytes = (header.descriptor_size * SECTOR) as usize;
-        let mut desc_raw = vec![0; desc_bytes];
-        handle.seek(SeekFrom::Start(header.descriptor_offset * SECTOR))?;
-        handle.read_exact(&mut desc_raw)?;
-        let desc = parse_chain_descriptor(&desc_raw)?;
-        if desc.sectors != header.capacity {
-            return Err(BAD_VMDK_CHAIN);
-        }
-        let capacity = header.capacity * SECTOR;
-        if desc.image_uuid != id {
-            return Err(Error::Appliance("VMDK UUID does not match the media registry"));
-        }
-        match &parent {
-            None => {
-                if desc.parent_cid != NO_PARENT_CID
-                    || desc.has_parent_hint
-                    || desc.parent_uuid.is_some_and(|p| !p.is_nil())
-                {
-                    return Err(Error::Appliance("Differencing VMDK disk is missing its parent"));
-                }
-            }
-            Some(parent) => {
-                if capacity != parent.capacity {
-                    return Err(Error::Appliance("VMDK differencing disk geometry does not match its parent"));
-                }
-                if desc.parent_cid == NO_PARENT_CID {
-                    return Err(Error::Appliance("VirtualBox snapshot child disk is not a differencing VMDK"));
-                }
-                if desc.parent_cid != parent.cid || desc.parent_uuid != Some(parent.id) {
-                    return Err(Error::Appliance("VMDK differencing disk does not match its parent"));
-                }
-            }
-        }
-
-        let grain_size = header.grain_size;
-        let num_grains = header.capacity.div_ceil(grain_size);
-        let gd_entries = usize::try_from(num_grains.div_ceil(GT_ENTRIES as u64)).map_err(|_| BAD_VMDK_CHAIN)?;
-        let gd_bytes = gd_entries.checked_mul(4).ok_or(BAD_VMDK_CHAIN)?;
-        if gd_bytes > *remaining_budget {
-            return Err(Error::Appliance("VirtualBox disk chain metadata exceeds memory budget"));
-        }
-        *remaining_budget -= gd_bytes;
-        let gd_sectors = (gd_bytes as u64).div_ceil(SECTOR);
-        let gd_end =
-            header.gd_offset.checked_add(gd_sectors).filter(|&end| end <= file_sectors).ok_or(BAD_VMDK_CHAIN)?;
-
-        let mut gd_raw = vec![0; gd_bytes];
-        handle.seek(SeekFrom::Start(header.gd_offset * SECTOR))?;
-        handle.read_exact(&mut gd_raw)?;
-        let gd: Vec<u32> = gd_raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
-
-        let mut meta_intervals: Vec<(u64, u64)> = vec![
-            (0, 1),
-            (header.descriptor_offset, header.descriptor_offset + header.descriptor_size),
-            (header.gd_offset, gd_end),
-        ];
-        for &gt_sector in &gd {
-            if gt_sector == 0 {
-                continue;
-            }
-            let gt_start = u64::from(gt_sector);
-            let gt_end = gt_start.checked_add(GT_SECTORS).filter(|&end| end <= file_sectors).ok_or(BAD_VMDK_CHAIN)?;
-            meta_intervals.push((gt_start, gt_end));
-        }
-        // When FLAG_REDUNDANT_GT is set, reads still follow the primary `gd_offset` (matching the
-        // VMDK sparse-extent specification and `img_vmdk`); the redundant copy at `rgd_offset` is
-        // a recovery fallback. Validate its bounds and reserve its directory and tables in
-        // `meta_intervals` so no grain pointer can alias redundant metadata.
-        if (header.flags & FLAG_REDUNDANT_GT) != 0 && header.rgd_offset != 0 {
-            if header.rgd_offset == u64::MAX {
-                return Err(BAD_VMDK_CHAIN);
-            }
-            let rgd_end =
-                header.rgd_offset.checked_add(gd_sectors).filter(|&end| end <= file_sectors).ok_or(BAD_VMDK_CHAIN)?;
-            meta_intervals.push((header.rgd_offset, rgd_end));
-            handle.seek(SeekFrom::Start(header.rgd_offset * SECTOR))?;
-            handle.read_exact(&mut gd_raw)?;
-            for &chunk in gd_raw.as_chunks::<4>().0 {
-                let rgt_sector = u32::from_le_bytes(chunk);
-                if rgt_sector == 0 {
-                    continue;
-                }
-                let rgt_start = u64::from(rgt_sector);
-                let rgt_end =
-                    rgt_start.checked_add(GT_SECTORS).filter(|&end| end <= file_sectors).ok_or(BAD_VMDK_CHAIN)?;
-                meta_intervals.push((rgt_start, rgt_end));
-            }
-        }
-        drop(gd_raw);
-        meta_intervals.sort_unstable();
-        if meta_intervals.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err(BAD_VMDK_CHAIN);
-        }
-
-        let zeroed_grain = (header.flags & FLAG_ZEROED_GRAIN) != 0;
-        let mut gt_buf = [0u8; GT_BYTES];
-        let mut allocated: Vec<u32> = Vec::new();
-        for (gt_idx, &gt_sector) in gd.iter().enumerate() {
-            if gt_sector == 0 {
-                continue;
-            }
-            handle.seek(SeekFrom::Start(u64::from(gt_sector) * SECTOR))?;
-            handle.read_exact(&mut gt_buf)?;
-            for (i, &chunk) in gt_buf.as_chunks::<4>().0.iter().enumerate() {
-                let gte = u32::from_le_bytes(chunk);
-                let grain_index = (gt_idx as u64) * (GT_ENTRIES as u64) + (i as u64);
-                if grain_index >= num_grains {
-                    if gte != 0 {
-                        return Err(BAD_VMDK_CHAIN);
-                    }
-                    continue;
-                }
-                match gte {
-                    0 => {}
-                    1 if zeroed_grain => {}
-                    1 => return Err(BAD_VMDK_CHAIN),
-                    sector => {
-                        let start = u64::from(sector);
-                        if start < header.over_head
-                            || start.checked_add(grain_size).is_none_or(|end| end > file_sectors)
-                        {
-                            return Err(BAD_VMDK_CHAIN);
-                        }
-                        if (allocated.len() + 1).saturating_mul(4) > *remaining_budget {
-                            return Err(Error::Appliance("VirtualBox disk chain metadata exceeds memory budget"));
-                        }
-                        allocated.push(sector);
-                    }
-                }
-            }
-        }
-        allocated.sort_unstable();
-        if allocated.windows(2).any(|w| u64::from(w[0]) + grain_size > u64::from(w[1])) {
-            return Err(BAD_VMDK_CHAIN);
-        }
-        // Verify no allocated grain overlaps any metadata interval (header, descriptor, GD, GTs).
-        let mut meta_idx = 0;
-        for &sector in &allocated {
-            let start = u64::from(sector);
-            let end = start + grain_size;
-            while meta_idx < meta_intervals.len() && meta_intervals[meta_idx].1 <= start {
-                meta_idx += 1;
-            }
-            if meta_idx < meta_intervals.len() && meta_intervals[meta_idx].0 < end {
-                return Err(BAD_VMDK_CHAIN);
-            }
-        }
-
-        Ok(Arc::new(Self {
+        let options = craft_vmdk::OpenOptions::with_max_virtual_size(MAX_DISK);
+        let parent_inner = parent.map(|p| Arc::clone(&p.0));
+        let layer = craft_vmdk::SharedLayer::open_chain_with_options(
             file,
-            io: Mutex::new(GtCache { gt_index: None, table: [0; GT_ENTRIES] }),
-            id,
-            cid: desc.cid,
-            capacity,
-            grain_bytes: grain_size * SECTOR,
-            gd,
-            parent,
-        }))
-    }
-
-    pub(crate) fn virtual_size(&self) -> u64 {
-        self.capacity
-    }
-
-    fn read_exact_at(&self, mut position: u64, mut out: &mut [u8]) -> io::Result<()> {
-        while !out.is_empty() {
-            let n = self.read_at(position, out)?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated VMDK parent"));
-            }
-            position += n as u64;
-            out = &mut out[n..];
-        }
-        Ok(())
-    }
-
-    fn read_at(&self, position: u64, dst: &mut [u8]) -> io::Result<usize> {
-        if dst.is_empty() || position >= self.capacity {
-            return Ok(0);
-        }
-        let grain_idx = position / self.grain_bytes;
-        let in_grain = position % self.grain_bytes;
-        let count = (dst.len() as u64).min(self.capacity - position).min(self.grain_bytes - in_grain) as usize;
-        let gt_idx = (grain_idx / GT_ENTRIES as u64) as usize;
-        let gte_idx = (grain_idx % GT_ENTRIES as u64) as usize;
-        let gt_sector = self.gd[gt_idx];
-        if gt_sector == 0 {
-            if let Some(parent) = &self.parent {
-                parent.read_exact_at(position, &mut dst[..count])?;
-            } else {
-                dst[..count].fill(0);
-            }
-            return Ok(count);
-        }
-        let mut cache = self.io.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.gt_index != Some(gt_idx) {
-            cache.gt_index = None;
-            let mut buf = [0u8; GT_BYTES];
-            let mut handle: &File = &self.file;
-            handle.seek(SeekFrom::Start(u64::from(gt_sector) * SECTOR))?;
-            handle.read_exact(&mut buf)?;
-            for (slot, &chunk) in cache.table.iter_mut().zip(buf.as_chunks::<4>().0) {
-                *slot = u32::from_le_bytes(chunk);
-            }
-            cache.gt_index = Some(gt_idx);
-        }
-        let gte = cache.table[gte_idx];
-        match gte {
-            0 => {
-                drop(cache);
-                if let Some(parent) = &self.parent {
-                    parent.read_exact_at(position, &mut dst[..count])?;
-                } else {
-                    dst[..count].fill(0);
-                }
-                Ok(count)
-            }
-            1 => {
-                drop(cache);
-                dst[..count].fill(0);
-                Ok(count)
-            }
-            sector => {
-                let mut handle: &File = &self.file;
-                handle.seek(SeekFrom::Start(u64::from(sector) * SECTOR + in_grain))?;
-                handle.read_exact(&mut dst[..count])?;
-                Ok(count)
-            }
-        }
+            length,
+            *id.as_bytes(),
+            parent_inner,
+            remaining_budget,
+            options,
+        )
+        .map_err(map_error)?;
+        Ok(Arc::new(Self(layer)))
     }
 }
 
-pub(crate) struct ChainDecoder {
-    head: Arc<SharedLayer>,
-    position: u64,
-}
+pub(crate) struct ChainDecoder(craft_vmdk::ChainDecoder);
 
 impl ChainDecoder {
     pub(crate) fn new(head: Arc<SharedLayer>) -> Self {
-        Self { head, position: 0 }
+        Self(craft_vmdk::ChainDecoder::new(Arc::clone(&head.0)))
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
-        self.head.virtual_size()
+        self.0.virtual_size()
     }
 }
 
 impl Read for ChainDecoder {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let count = self.head.read_at(self.position, buf)?;
-        self.position += count as u64;
-        Ok(count)
+        self.0.read(buf)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use img_vmdk::header::offsets;
     use std::io::Write;
+
+    const SECTOR: u64 = 512;
+    const GT_ENTRIES: usize = 512;
+    const GT_BYTES: usize = GT_ENTRIES * 4;
+    const GT_SECTORS: u64 = (GT_BYTES as u64) / SECTOR;
+    const FLAG_VALID_NEWLINE: u32 = 1 << 0;
+    const FLAG_REDUNDANT_GT: u32 = 1 << 1;
+    const FLAG_ZEROED_GRAIN: u32 = 1 << 2;
+    const NO_PARENT_CID: u32 = 0xffff_ffff;
+
+    mod offsets {
+        pub const VERSION: usize = 4;
+        pub const FLAGS: usize = 8;
+        pub const CAPACITY: usize = 12;
+        pub const GRAIN_SIZE: usize = 20;
+        pub const DESCRIPTOR_OFFSET: usize = 28;
+        pub const DESCRIPTOR_SIZE: usize = 36;
+        pub const NUM_GTES_PER_GT: usize = 44;
+        pub const RGD_OFFSET: usize = 48;
+        pub const GD_OFFSET: usize = 56;
+        pub const OVER_HEAD: usize = 64;
+        pub const UNCLEAN_SHUTDOWN: usize = 72;
+        pub const COMPRESS_ALGORITHM: usize = 77;
+    }
 
     fn stream_fixture(extents: &str, parent: &str, oversized: bool) -> Vec<u8> {
         const GRAIN: usize = 64 * 1024;
-        let compressed = {
-            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder.write_all(&vec![0x5a; GRAIN]).unwrap();
-            encoder.finish().unwrap()
-        };
+        let compressed = craft_gzip::deflate_zlib(&vec![0x5a; GRAIN], craft_gzip::Level::Fast).unwrap();
         let desc = format!(
             "# Disk DescriptorFile\nversion=1\nCID=12345678\n{parent}\ncreateType=\"streamOptimized\"\n{extents}\n"
         );
-        let mut data = vec![0; 8 * SECTOR as usize];
+        let grain_sectors = (12 + compressed.len()).div_ceil(SECTOR as usize);
+        let mut data = vec![0; (7 + grain_sectors) * SECTOR as usize];
         let h = &mut data[..SECTOR as usize];
         h[..4].copy_from_slice(b"KDMV");
         h[offsets::VERSION..][..4].copy_from_slice(&3_u32.to_le_bytes());
@@ -642,9 +162,9 @@ mod tests {
 
     fn open(encoded: &[u8], size: usize, capacity: Option<u64>) -> Result<Decoder, Error> {
         let mut file = tempfile::tempfile().unwrap();
-        file.write_all(&[0x42; 512]).unwrap(); // Data before the VMDK, as in an OVA.
+        file.write_all(&[0x42; 512]).unwrap();
         file.write_all(encoded).unwrap();
-        file.write_all(&[0x43; 512]).unwrap(); // The next archive member.
+        file.write_all(&[0x43; 512]).unwrap();
         Decoder::open(file, 512, size as u64, capacity)
     }
 
@@ -832,8 +352,6 @@ mod tests {
         let child_id: MachineId = "10000000-0000-0000-0000-000000000502".parse().unwrap();
         let leaf_id: MachineId = "10000000-0000-0000-0000-000000000503".parse().unwrap();
 
-        // 32 sectors (16 KiB): root has 8-sector (4 KiB) grains, child has 16-sector (8 KiB) grains,
-        // leaf uses 8-sector grains with zeroed-grain GTE (version 2, flags = 0x5).
         let root_bytes = monolithic_vmdk(&VmdkLayerSpec {
             version: 1,
             flags: FLAG_VALID_NEWLINE,
@@ -883,7 +401,6 @@ mod tests {
             let mut dec = ChainDecoder::new(layer);
             assert_eq!(dec.virtual_size(), 32 * SECTOR);
             let mut out = Vec::new();
-            // Exercise odd-sized reads across grain boundaries.
             let mut chunk = [0u8; 777];
             loop {
                 let n = dec.read(&mut chunk).unwrap();
@@ -926,10 +443,8 @@ mod tests {
         let mut budget = 64 * 1024;
         let root = open_mem_layer(&valid_root, root_id, None, &mut budget).unwrap();
 
-        // Wrong registry UUID on root.
         assert!(open_mem_layer(&valid_root, other_id, None, &mut budget).is_err());
 
-        // Root declaring a parent hint or parent CID must be refused.
         let hinted_root = monolithic_vmdk(&VmdkLayerSpec {
             version: 1,
             flags: FLAG_VALID_NEWLINE,
@@ -945,7 +460,6 @@ mod tests {
         });
         assert!(open_mem_layer(&hinted_root, root_id, None, &mut budget).is_err());
 
-        // Wrong parent CID, wrong parent UUID, standalone child, capacity mismatch, non-monolithic createType.
         for bad_child in [
             monolithic_vmdk(&VmdkLayerSpec {
                 version: 1,
@@ -1012,7 +526,6 @@ mod tests {
                 create_type: "streamOptimized",
                 grains: &[GrainSpec::Unallocated, GrainSpec::Unallocated],
             }),
-            // Zeroed-grain GTE=1 without FLAG_ZEROED_GRAIN must be refused.
             monolithic_vmdk(&VmdkLayerSpec {
                 version: 1,
                 flags: FLAG_VALID_NEWLINE,
@@ -1030,7 +543,6 @@ mod tests {
             assert!(open_mem_layer(&bad_child, child_id, Some(Arc::clone(&root)), &mut budget).is_err());
         }
 
-        // Unclean shutdown flag, unknown high flags, overlapping grains, trailing GTE past num_grains.
         let mut unclean = valid_root.clone();
         unclean[offsets::UNCLEAN_SHUTDOWN] = 1;
         assert!(open_mem_layer(&unclean, root_id, None, &mut budget).is_err());
@@ -1042,16 +554,13 @@ mod tests {
         let mut aliased = valid_root.clone();
         let gt_sector = u32::from_le_bytes(aliased[3 * 512..3 * 512 + 4].try_into().unwrap()) as usize;
         let first_gte = u32::from_le_bytes(aliased[gt_sector * 512..gt_sector * 512 + 4].try_into().unwrap());
-        // Point grain 1 at the exact same sector as grain 0 (overlap).
         aliased[gt_sector * 512 + 4..gt_sector * 512 + 8].copy_from_slice(&first_gte.to_le_bytes());
         assert!(open_mem_layer(&aliased, root_id, None, &mut budget).is_err());
 
-        // Set a trailing GTE past num_grains (index 2 on a 2-grain disk).
         let mut trailing = valid_root.clone();
         trailing[gt_sector * 512 + 8..gt_sector * 512 + 12].copy_from_slice(&first_gte.to_le_bytes());
         assert!(open_mem_layer(&trailing, root_id, None, &mut budget).is_err());
 
-        // Exhausted memory budget must fail cleanly.
         let mut zero_budget = 0usize;
         assert!(open_mem_layer(&valid_root, root_id, None, &mut zero_budget).is_err());
     }
@@ -1059,8 +568,6 @@ mod tests {
     #[test]
     fn shared_chain_validates_redundant_grain_directory_metadata_and_reads_primary() {
         let root_id: MachineId = "10000000-0000-0000-0000-000000000651".parse().unwrap();
-        // Start from a valid single-GD image, then append a redundant GD + redundant GT after the
-        // data grain and advertise FLAG_REDUNDANT_GT with rgd_offset pointing to it.
         let base = monolithic_vmdk(&VmdkLayerSpec {
             version: 1,
             flags: FLAG_VALID_NEWLINE | FLAG_REDUNDANT_GT,
@@ -1078,7 +585,6 @@ mod tests {
         let rgt_sector = rgd_sector + 1;
         let mut with_rgd = base;
         with_rgd[offsets::RGD_OFFSET..][..8].copy_from_slice(&rgd_sector.to_le_bytes());
-        // Redundant GD sector pointing to rgt_sector, followed by GT_SECTORS for the redundant GT.
         let mut rgd_block = vec![0u8; SECTOR as usize];
         rgd_block[..4].copy_from_slice(&(rgt_sector as u32).to_le_bytes());
         with_rgd.extend_from_slice(&rgd_block);
@@ -1092,20 +598,16 @@ mod tests {
         let expected = [vec![0x7a; (8 * SECTOR) as usize], vec![0x00; (8 * SECTOR) as usize]].concat();
         assert_eq!(out, expected);
 
-        // A grain pointer overlapping the redundant GD must be rejected.
         let mut overlaps_rgd = with_rgd.clone();
         let primary_gt = u32::from_le_bytes(overlaps_rgd[3 * 512..3 * 512 + 4].try_into().unwrap()) as usize;
-        // Pad file so rgd_sector + grain_sectors fits inside file_sectors, isolating the overlap check.
         overlaps_rgd.extend(std::iter::repeat_n(0u8, (8 * SECTOR) as usize));
         overlaps_rgd[primary_gt * 512 + 4..primary_gt * 512 + 8].copy_from_slice(&(rgd_sector as u32).to_le_bytes());
         assert!(open_mem_layer(&overlaps_rgd, root_id, None, &mut budget).is_err());
 
-        // An out-of-bounds rgd_offset must be rejected.
         let mut oob_rgd = with_rgd.clone();
         oob_rgd[offsets::RGD_OFFSET..][..8].copy_from_slice(&999_999_u64.to_le_bytes());
         assert!(open_mem_layer(&oob_rgd, root_id, None, &mut budget).is_err());
 
-        // A redundant GD aliasing the primary GD must be rejected.
         let mut aliased_rgd = with_rgd;
         let gd_offset = u64::from_le_bytes(aliased_rgd[offsets::GD_OFFSET..][..8].try_into().unwrap());
         aliased_rgd[offsets::RGD_OFFSET..][..8].copy_from_slice(&gd_offset.to_le_bytes());
@@ -1194,25 +696,29 @@ mod tests {
 
     #[test]
     fn oversized_vmdk_names_the_128_gib_limit_while_corrupt_headers_stay_malformed() {
-        let mut header = [0u8; SECTOR as usize];
-        header[0..4].copy_from_slice(b"KDMV");
-        header[4..8].copy_from_slice(&1u32.to_le_bytes());
-        header[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let mut img = vec![0u8; (4 * SECTOR) as usize];
+        img[0..4].copy_from_slice(b"KDMV");
+        img[4..8].copy_from_slice(&1u32.to_le_bytes());
+        img[8..12].copy_from_slice(&1u32.to_le_bytes());
         let over_sectors = (MAX_DISK + (1u64 << 30)) / SECTOR;
-        header[12..20].copy_from_slice(&over_sectors.to_le_bytes());
-        header[20..28].copy_from_slice(&128u64.to_le_bytes());
-        header[28..36].copy_from_slice(&1u64.to_le_bytes());
-        header[36..44].copy_from_slice(&1u64.to_le_bytes());
-        header[44..48].copy_from_slice(&512u32.to_le_bytes());
-        header[73] = b'\n';
-        header[74] = b' ';
-        header[75] = b'\r';
-        header[76] = b'\n';
-        let err = checked_header(&header, 4 * SECTOR).err().unwrap().to_string();
+        img[12..20].copy_from_slice(&over_sectors.to_le_bytes());
+        img[20..28].copy_from_slice(&128u64.to_le_bytes());
+        img[28..36].copy_from_slice(&1u64.to_le_bytes());
+        img[36..44].copy_from_slice(&1u64.to_le_bytes());
+        img[44..48].copy_from_slice(&512u32.to_le_bytes());
+        img[73] = b'\n';
+        img[74] = b' ';
+        img[75] = b'\r';
+        img[76] = b'\n';
+        let mut f1 = tempfile::tempfile().unwrap();
+        f1.write_all(&img).unwrap();
+        let err = Decoder::open_standalone(f1, img.len() as u64).err().unwrap().to_string();
         assert!(err.contains("128 GiB"), "{err}");
 
-        header[12..20].copy_from_slice(&0u64.to_le_bytes());
-        let err = checked_header(&header, 4 * SECTOR).err().unwrap().to_string();
+        img[12..20].copy_from_slice(&0u64.to_le_bytes());
+        let mut f2 = tempfile::tempfile().unwrap();
+        f2.write_all(&img).unwrap();
+        let err = Decoder::open_standalone(f2, img.len() as u64).err().unwrap().to_string();
         assert!(err.contains("bounded geometry"), "{err}");
     }
 }

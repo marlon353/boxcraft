@@ -25,4 +25,8 @@ software, or boxcraft-cli licenses, shows the same information and says when no 
 
 QEMU is a trademark of Fabrice Bellard. BoxCraft is not affiliated with the QEMU project.
 
+The Android guest icon (assets/guest-icons/android.svg) is adapted from Google Material Symbols
+under the Apache License, Version 2.0 (LICENSE-APACHE); see ATTRIBUTION.md. Android is a
+trademark of Google LLC. BoxCraft is not affiliated with Google LLC.
+
 The BoxCraft host tests use Loom under MIT; see ATTRIBUTION.md.

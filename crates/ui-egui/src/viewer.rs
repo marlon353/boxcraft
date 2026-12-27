@@ -44,6 +44,8 @@ pub(super) enum Choice {
     HoldPointer,
     /// Copy everything the serial terminal holds to the host clipboard.
     CopyTerminal,
+    /// Open the inline host USB attach/detach panel for a running Linux QEMU disk guest.
+    UsbDevices,
 }
 
 /// How an item of the console's menus is marked.
@@ -204,6 +206,9 @@ impl View {
                     Choice::Traffic(!recording),
                     !options.blocked,
                 ));
+            }
+            if options.usb_hotplug {
+                devices.push(Entry::new("boxcraft.devices.usb", "USB devices…", Choice::UsbDevices, !options.blocked));
             }
             if options.balloon {
                 for (label, percent) in [

@@ -272,8 +272,9 @@ fn mcp_cli_grants_and_single_machine_inventory_are_enforced_over_stdio() {
         (tools, inventory, replies[3]["result"].clone())
     };
     let (tools, inventory, reply) = request(&[]);
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|item| item == "list_networks"));
+    assert!(tools.iter().any(|item| item == "list_cpu_models"));
     for name in ["power", "screenshot", "send_key", "create_machine"] {
         assert!(!tools.iter().any(|item| item == name));
     }
@@ -368,9 +369,44 @@ fn forwards_and_shares_are_refused_where_no_backend_applies_them() {
 }
 
 #[test]
+fn a_macos_account_password_is_read_whole_whatever_characters_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let made = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+        .arg("--library")
+        .arg(&library)
+        .args(["create", "Mac"])
+        .output()
+        .unwrap();
+    let id = serde_json::from_slice::<Value>(&made.stdout).unwrap()["id"].as_str().unwrap().to_owned();
+    // No macOS guest can be set up here, so the command stops right after it has read the password.
+    let answer = |password: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_boxcraft-cli"))
+            .arg("--library")
+            .arg(&library)
+            .args(["install-macos", &id, "--ipsw", "none.ipsw", "--user", "lab", "--full-name", "Lab"])
+            .args(["--password-stdin", "--accept-license"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refusal may come before the whole line is written.
+        let _ = writeln!(child.stdin.take().unwrap(), "{password}");
+        String::from_utf8(child.wait_with_output().unwrap().stderr).unwrap()
+    };
+    let longest = "é".repeat(128);
+    assert!(answer(&longest).contains("macOS"), "{}", answer(&longest));
+    // One more character is refused, not cut off: the account would get a password nobody typed.
+    for long in [format!("{longest}é"), "a".repeat(129), format!("a{}", "é".repeat(200))] {
+        assert!(answer(&long).contains("at most 128 characters"), "{}", answer(&long));
+    }
+}
+
+#[test]
 fn a_closed_output_pipe_ends_the_cli_without_a_panic_or_message() {
     let dir = tempfile::tempdir().unwrap();
-    for command in [&["catalog"][..], &["list"], &["credits"]] {
+    for command in [&["catalog"][..], &["list"], &["credits"], &["gpu-readiness", "--steps"]] {
         // The reader is gone before the CLI starts, so its first write to stdout fails.
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
@@ -460,6 +496,11 @@ fn catalog_and_plan_distinguish_guided_recipes_from_manual_and_foreign_media() {
             assert!(hint.contains("Arm64"), "{id}: {hint}");
         }
     }
+    let kde = rows.iter().find(|row| row["id"] == "kde-nightly").expect("kde-nightly rolling entry");
+    assert_eq!(kde["rolling"], true);
+    assert_eq!(kde["guided_recipe"], false);
+    assert_eq!(kde["guided_here"], false);
+    assert!(kde.get("filename").is_none());
 }
 
 #[test]
@@ -678,6 +719,28 @@ fn start_disposable_refuses_installer_and_diskless_machines() {
 mod clone_history;
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
 mod vbox_snapshots;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_qemu_system_disk_serial_is_saved_validated_and_clearable() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library.json");
+    let run = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+    let json = |args: &[&str]| -> Value {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let machine = json(&["create", "Lab", "--memory-mib", "512", "--disk-serial", "LAB-A.42"]);
+    let id = machine["id"].as_str().unwrap();
+    assert_eq!(machine["config"]["disk_serial"], "LAB-A.42");
+    let invalid = run(&["edit", id, "--disk-serial", "wrong,drive=other"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Disk serial"));
+    assert_eq!(json(&["config", id])["config"]["disk_serial"], "LAB-A.42");
+    let cleared = json(&["edit", id, "--disk-serial", ""]);
+    assert!(cleared["config"].get("disk_serial").is_none());
+}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
@@ -1111,8 +1174,12 @@ fn cli_exports_inspects_and_imports_portable_archive_with_branched_snapshots_and
     let _ = json(&src_lib, &["data-disk", &src_id, "--add", "1"]);
 
     // Base snapshot A (512 MiB), child B (1024 MiB), then restore A and branch C (768 MiB).
-    let _ = json(&src_lib, &["snapshot", &src_id, "create", "BaseA"]);
-    let _ = json(&src_lib, &["snapshot", &src_id, "describe", "BaseA", "--description", "Clean base"]);
+    let created = json(&src_lib, &["snapshot", &src_id, "create", "BaseA", "--description", "  Clean base  "]);
+    assert_eq!(created["tree"][0]["description"], "Clean base");
+    let invalid = run(&src_lib, &["snapshot", &src_id, "create", "Bad", "--description", "two\nlines"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("one line"));
+    assert_eq!(json(&src_lib, &["snapshot", &src_id, "list"])["snapshots"], serde_json::json!(["BaseA"]));
     let _ = json(&src_lib, &["edit", &src_id, "--memory-mib", "1024"]);
     let _ = json(&src_lib, &["snapshot", &src_id, "create", "BranchB"]);
     let _ = json(&src_lib, &["snapshot", &src_id, "restore", "BaseA", "--confirm"]);
@@ -1584,4 +1651,107 @@ fn named_virtual_networks_cli_lifecycle_and_qemu_preview() {
         serde_json::from_slice::<Value>(&run(&["network", "list"]).stdout).unwrap()["networks"],
         serde_json::json!([])
     );
+}
+
+#[test]
+fn cpu_models_mitigations_and_machine_type_round_trip_and_explain() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let run = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+
+    let probe_out = run(&["cpu-models"]);
+    assert!(probe_out.status.success(), "{}", String::from_utf8_lossy(&probe_out.stderr));
+    let probe: Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    assert!(probe.get("supported").is_some());
+
+    let created_out = run(&[
+        "create",
+        "CpuLab",
+        "--architecture",
+        "x86_64",
+        "--cpu-model",
+        "baseline",
+        "--cpu-mitigations",
+        "true",
+        "--machine-type",
+        "q35",
+    ]);
+    assert!(created_out.status.success(), "{}", String::from_utf8_lossy(&created_out.stderr));
+    let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["config"]["processor"]["model"], "baseline");
+    assert_eq!(created["config"]["processor"]["mitigations"], true);
+    assert_eq!(created["config"]["machine_type"], "q35");
+
+    // Incompatible chipset + disk controller combinations are refused.
+    assert!(!run(&["edit", id, "--machine-type", "pc"]).status.success());
+    let pc_ide = run(&["edit", id, "--machine-type", "pc", "--disk-controller", "ide"]);
+    assert!(pc_ide.status.success(), "{}", String::from_utf8_lossy(&pc_ide.stderr));
+    assert!(!run(&["edit", id, "--machine-type", "q35"]).status.success());
+
+    let explained: Value = serde_json::from_slice(&run(&["config", id, "--explain"]).stdout).unwrap();
+    let settings = explained["settings"].as_array().unwrap();
+    assert!(settings.iter().any(|r| r["setting"] == "config.machine_type" && r["value"] == "i440FX"));
+    assert!(settings.iter().any(|r| r["setting"] == "config.processor.mitigations" && r["value"] == "On"));
+
+    // On a Linux QEMU host, requesting an unrunnable model reported by QEMU is refused with QEMU's reason.
+    if cfg!(target_os = "linux")
+        && probe["supported"] == true
+        && let Some(bad) = probe["models"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|m| m["runnable"] == false))
+            .and_then(|m| m["name"].as_str())
+    {
+        let refused = run(&["edit", id, "--cpu-model", bad]);
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(bad) && stderr.contains("missing host features"), "{stderr}");
+    }
+}
+
+#[test]
+fn device_usb_rules_save_explain_and_refuse_invalid_or_stopped_hotplug() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("lab.json");
+    let run = |args: &[&str]| boxcraft().arg("--library").arg(&library).args(args).output().unwrap();
+
+    let created: Value = serde_json::from_slice(&run(&["create", "UsbLab"]).stdout).unwrap();
+    let id = created["id"].as_str().unwrap();
+
+    // Save USB rules by vendor:product and by bus/port.
+    let added = run(&["device", id, "usb-add", "1050:0407", "--label", "Security Key"]);
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let pinned = run(&["device", id, "usb-add", "1234:5678@1-2.1", "--label", "Serial Adapter"]);
+    assert!(pinned.status.success(), "{}", String::from_utf8_lossy(&pinned.stderr));
+
+    // Duplicate and malformed specs are refused.
+    assert!(!run(&["device", id, "usb-add", "1050:0407"]).status.success());
+    assert!(!run(&["device", id, "usb-add", "not-usb"]).status.success());
+
+    // `device usb-list` and `config --explain` both reflect the saved rules.
+    let listed: Value = serde_json::from_slice(&run(&["device", id, "usb-list"]).stdout).unwrap();
+    assert_eq!(listed["saved"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["attached"], serde_json::json!([]));
+
+    let explained: Value = serde_json::from_slice(&run(&["config", id, "--explain"]).stdout).unwrap();
+    assert!(
+        explained["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["setting"] == "config.usb_devices" && row["value"].as_str().unwrap().contains("1050:0407")),
+        "{explained}"
+    );
+
+    // Hot-plug attach/detach on a stopped guest is refused cleanly.
+    assert!(!run(&["device", id, "usb-attach", "1050:0407"]).status.success());
+    assert!(!run(&["device", id, "usb-detach", "1050:0407"]).status.success());
+
+    // Remove one rule, then clear the rest.
+    let removed = run(&["device", id, "usb-remove", "1050:0407"]);
+    assert!(removed.status.success(), "{}", String::from_utf8_lossy(&removed.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&removed.stdout).unwrap()["saved"].as_array().unwrap().len(), 1);
+    let cleared = run(&["device", id, "usb-clear"]);
+    assert!(cleared.status.success(), "{}", String::from_utf8_lossy(&cleared.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&cleared.stdout).unwrap()["saved"], serde_json::json!([]));
 }

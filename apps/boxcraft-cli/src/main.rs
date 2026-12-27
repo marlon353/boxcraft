@@ -13,11 +13,34 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Subcommand)]
 enum DeviceAction {
+    /// Connect the virtual network cable.
     Connect,
+    /// Disconnect the virtual network cable.
     Disconnect,
+    /// Request optical media ejection.
     Eject,
+    /// List saved USB passthrough rules, live attached USB devices, and detected host USB devices.
+    UsbList,
+    /// Save a host USB device rule (`vendor:product`, `vendor:product@bus-port`, or a `devices` ID) on a powered-off machine.
+    UsbAdd {
+        spec: String,
+        /// Optional human-readable label recorded with the rule.
+        #[arg(long)]
+        label: Option<String>,
+        /// Pin to the detected host device's bus and port when specifying a `devices` ID or `vendor:product`.
+        #[arg(long)]
+        pin_port: bool,
+    },
+    /// Remove a saved USB device rule from a powered-off machine.
+    UsbRemove { spec: String },
+    /// Clear all saved USB device rules from a powered-off machine.
+    UsbClear,
+    /// Hot-plug a host USB device into a running Linux QEMU disk guest via QMP (`device_add`).
+    UsbAttach { device: String },
+    /// Detach a host USB device from a running Linux QEMU disk guest via QMP (`device_del`).
+    UsbDetach { device: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -275,6 +298,9 @@ enum Command {
         /// Run this QEMU disk against temporary disk, UEFI variable and TPM overlays that are discarded when the guest stops. Writable shared folders still write to the host.
         #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin"])]
         disposable: bool,
+        /// Boot once from a trusted PXE server on the guest's saved bridge or tap (Linux x86-64 QEMU BIOS).
+        #[arg(long, conflicts_with_all = ["installer", "passphrase_stdin", "disposable"])]
+        pxe: bool,
     },
     /// Install a catalog image that has a guided recipe, or stock English (United States) Windows 11 media (x64 on Linux, Arm64 on an Apple silicon Mac), unattended onto a new disk. Read one password line from a pipe.
     Install {
@@ -458,8 +484,12 @@ enum Command {
         #[arg(long, conflicts_with = "image")]
         clear: bool,
     },
-    /// Connect or disconnect the virtual cable, or request optical ejection.
-    Device { id: MachineId, action: DeviceAction },
+    /// Connect or disconnect the virtual cable, request optical ejection, or manage host USB passthrough devices.
+    Device {
+        id: MachineId,
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
     /// Change the packet delay of a running Linux disk guest now, for this session only: packets are held and
     /// released together every MS milliseconds, 0 (off) to 1000. Save it with edit --network-delay-ms.
     NetworkDelay { id: MachineId, ms: u16 },
@@ -613,7 +643,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Work with QEMU disk snapshots (covering the system disk, attached data disks, UEFI variables and portable hardware settings while powered off), or on Windows full copies of a powered-off Hyper-V disk. On a running single-disk Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to. Describe takes --description. Both need a powered-off guest.
+    /// Work with QEMU disk snapshots (covering the system disk, attached data disks, UEFI variables and portable hardware settings while powered off), or on Windows full copies of a powered-off Hyper-V disk. On a running single-disk Linux BIOS guest they include memory. Restore and delete require --confirm. Rename takes --to. Create accepts an optional --description and describe takes --description. A description or rename needs a powered-off guest.
     Snapshot {
         id: MachineId,
         action: Snapshot,
@@ -621,7 +651,7 @@ enum Command {
         /// New name for rename.
         #[arg(long)]
         to: Option<String>,
-        /// Snapshot description for describe. An empty string removes it.
+        /// Optional for create and required for describe. An empty string removes an existing description.
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
@@ -636,8 +666,13 @@ enum Command {
     /// Hyper-V virtual switches on Windows. Each one that cannot be used says why and what an administrator
     /// would change. Reads only: BoxCraft never creates a bridge, tap or switch, or edits network configuration.
     Bridges,
+    /// List QEMU x86-64 CPU models reported by `query-cpu-definitions`, which ones this host can run,
+    /// the resolved migratable `host-model`, and host-supported CPU security flaw mitigation flags.
+    CpuModels,
     /// List Linux USB and display devices and reasons for blocked assignments.
     Devices,
+    /// List PCI functions, drivers and IOMMU group numbers on Linux. Reads only.
+    PciDevices,
     /// Report what GPU passthrough still needs on this Linux host, with the host steps for each adapter and
     /// what is already done, or on Windows which GPUs Hyper-V can partition for a guest. Reads only and changes
     /// nothing: you run the steps. Not yet checked on physical GPUs.
@@ -654,7 +689,7 @@ enum Command {
     /// the Guest Service Interface, into C:\Windows\System32\HostDriverStore\FileRepository. Restart the
     /// guest afterwards. Windows hosts only; nothing runs in the guest and nothing is installed on the host.
     GpuDrivers { id: MachineId },
-    /// List pinned images without contacting the network.
+    /// List catalog images without contacting the network.
     Catalog {
         /// List HTTPS installer references from the bundled osinfo-db.
         #[arg(long, conflicts_with = "osinfo_dir")]
@@ -890,9 +925,13 @@ struct Options {
     /// Logical host CPU list to pin QEMU and its vCPU threads to on Linux (e.g. 0-3,6), or auto to clear.
     #[arg(long, value_name = "CPUS")]
     cpu_affinity: Option<CpuAffinityArg>,
-    /// CPU model for QEMU: host (default) or baseline (Nehalem). Under x86-64 emulation, host means QEMU's maximum.
+    /// CPU model for QEMU: host (default), host-model (copy host CPU, migratable), baseline (Nehalem),
+    /// or a named model reported by `cpu-models`. Under x86-64 emulation, host means QEMU's maximum.
     #[arg(long)]
     cpu_model: Option<boxcraft_engine::CpuModel>,
+    /// true or false. Add available host x86 CPU security flaw mitigation flags (such as spec-ctrl, ssbd, md-clear).
+    #[arg(long)]
+    cpu_mitigations: Option<bool>,
     /// true or false. Expose or hide the host's virtualization extension in a QEMU guest on Linux.
     /// Unset, host passthrough exposes it when the host kernel allows nesting and baseline does not.
     #[arg(long)]
@@ -974,6 +1013,9 @@ struct Options {
     /// (PulseAudio or PipeWire on Linux, CoreAudio on macOS). Playback-only unless `--microphone true` is also set.
     #[arg(long)]
     sound: Option<bool>,
+    /// default or ac97. AC97 is a legacy card for an x86 or x86-64 QEMU disk guest when sound is on.
+    #[arg(long)]
+    sound_model: Option<boxcraft_engine::SoundModel>,
     /// true or false. Share the host microphone with a QEMU disk guest (Linux and macOS, requires `--sound true`).
     /// Off by default; turn off and restart the guest to revoke access.
     #[arg(long)]
@@ -1026,6 +1068,14 @@ struct Options {
     /// Arm64 guests have VirtIO block, or NVMe for Windows, whatever is saved.
     #[arg(long)]
     disk_controller: Option<boxcraft_engine::DiskController>,
+    /// Chipset / machine type for an x86-64 QEMU disk guest: auto (default), q35, or pc (i440FX).
+    /// Q35 refuses IDE; i440FX refuses SATA and Secure Boot.
+    #[arg(long)]
+    machine_type: Option<boxcraft_engine::MachineType>,
+    /// The QEMU system disk serial, up to 20 ASCII letters, digits, dots, underscores or hyphens.
+    /// An empty value restores the controller default.
+    #[arg(long)]
+    disk_serial: Option<String>,
     /// true or false. Give a QEMU disk guest a VirtIO random number generator fed from the host's /dev/urandom,
     /// at PCI slot 4. On for a new machine; a machine saved before it existed has it off. A guest without the
     /// driver ignores it.
@@ -1175,6 +1225,7 @@ impl Options {
                 threads: self.threads.unwrap_or(current.processor.threads),
                 nested: self.nested.or(current.processor.nested),
                 model: self.cpu_model.unwrap_or(current.processor.model),
+                mitigations: self.cpu_mitigations.unwrap_or(current.processor.mitigations),
             },
             cpu_priority: self.cpu_priority.unwrap_or(current.cpu_priority),
             cpu_affinity: match self.cpu_affinity {
@@ -1183,6 +1234,7 @@ impl Options {
             },
             serial: self.serial.unwrap_or(current.serial),
             sound: self.sound.unwrap_or(current.sound),
+            sound_model: self.sound_model.unwrap_or(current.sound_model),
             microphone: match self.microphone {
                 Some(value) => value,
                 None if !self.sound.unwrap_or(current.sound) => false,
@@ -1218,9 +1270,12 @@ impl Options {
             boot_order: self.boot_order.unwrap_or(current.boot_order),
             network_card: self.network_card.unwrap_or(current.network_card),
             disk_controller: self.disk_controller.unwrap_or(current.disk_controller),
+            machine_type: self.machine_type.unwrap_or(current.machine_type),
+            disk_serial: self.disk_serial.unwrap_or(current.disk_serial),
             guest_agent: self.guest_agent.or(current.guest_agent),
             rng: self.rng.unwrap_or(current.rng),
             gpu_partition: self.gpu_partition.unwrap_or(current.gpu_partition),
+            usb_devices: current.usb_devices,
         }
     }
 }
@@ -1466,8 +1521,11 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             json!(boxcraft_engine::osinfo::bundled()?)
         }
         Command::Catalog { osinfo_dir: None, .. } => {
-            use boxcraft_engine::{catalog::IMAGES, guided::RECIPES};
-            let entries = IMAGES.iter().map(|image| {
+            use boxcraft_engine::{
+                catalog::{IMAGES, ROLLING_INSTALLERS},
+                guided::RECIPES,
+            };
+            let pinned = IMAGES.iter().map(|image| {
                 let recipe = RECIPES.iter().find(|recipe| {
                     recipe.media().is_some_and(|media| media.id == image.id) && recipe.arch == image.arch
                 });
@@ -1476,7 +1534,14 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 data["guided_here"] = json!(recipe.is_some_and(|recipe| recipe.host_refusal().is_none()));
                 data
             });
-            json!(entries.collect::<Vec<_>>())
+            let rolling = ROLLING_INSTALLERS.iter().map(|image| {
+                let mut data = json!(image);
+                data["rolling"] = json!(true);
+                data["guided_recipe"] = json!(false);
+                data["guided_here"] = json!(false);
+                data
+            });
+            json!(pinned.chain(rolling).collect::<Vec<_>>())
         }
         Command::Catalog { osinfo_dir: Some(dir), .. } => json!(boxcraft_engine::osinfo::browse(&dir)?),
         Command::MacosImage { ipsw } => {
@@ -1515,7 +1580,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                         return Err("Supply one password line through a pipe with --password-stdin".into());
                     }
                     let mut text = Zeroizing::new(String::new());
-                    std::io::stdin().lock().take(131).read_to_string(&mut text)?;
+                    // 129 characters of up to four bytes and a line ending: enough to tell a line that is too long.
+                    std::io::stdin().lock().take(129 * 4 + 2).read_to_string(&mut text)?;
                     let line = Zeroizing::new(text.lines().next().unwrap_or_default().to_owned());
                     if text.lines().count() != 1 || line.contains('\r') || line.chars().count() > 128 {
                         return Err("Supply exactly one password line of at most 128 characters".into());
@@ -1625,11 +1691,13 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             };
             json!({"id":id,"floppy":manager.floppy(id)?,"changed_in_running_guest":changed})
         }
-        Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable } => {
+        Command::Start { id, installer, usb, gpu, passphrase_stdin, disposable, pxe } => {
             let manager = open()?;
-            let devices = boxcraft_engine::Passthrough { usb, gpu };
+            let devices = boxcraft_engine::Passthrough { usb, gpu, ..Default::default() };
             let resumed = !disposable && manager.is_suspended(id);
-            let session = if disposable {
+            let session = if pxe {
+                manager.start_pxe(id, &devices)?
+            } else if disposable {
                 manager.start_foreground_disposable(id, &devices)?
             } else if passphrase_stdin {
                 manager.start_encrypted(id, installer.as_deref(), &devices, &passphrases(1)?[0])?
@@ -1637,6 +1705,10 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                 manager.start_foreground(id, installer.as_deref(), &devices)?
             };
             let notice = session.notice();
+            let warnings = session.warnings().to_vec();
+            for warning in &warnings {
+                eprintln!("{warning}");
+            }
             // A Hyper-V guest ends with its session, so stay until VMConnect closes or it powers off.
             // QEMU for Windows cannot detach either: its guest ends with this command.
             if cfg!(target_os = "windows") {
@@ -1657,7 +1729,7 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                      `boxcraft-cli power {id} shutdown` or `boxcraft-cli power {id} off --confirm`."
                 );
             }
-            let boot = start_boot_label(disposable, resumed, installer.is_some());
+            let boot = if pxe { "network" } else { start_boot_label(disposable, resumed, installer.is_some()) };
             let mut result = json!({"id":id,"state":manager.machine_state(id)?,"boot":boot});
             if disposable {
                 result["disposable"] = json!(true);
@@ -1665,6 +1737,9 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             if let Some(notice) = notice {
                 eprintln!("{notice}");
                 result["notice"] = json!(notice);
+            }
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
             }
             result
         }
@@ -1881,15 +1956,103 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             open()?.scroll(id, x, y, notches)?;
             json!({"id":id,"scrolled":[x, y],"dy":notches})
         }
-        Command::Device { id, action } => {
-            let control = match action {
-                DeviceAction::Connect => Control::Link(true),
-                DeviceAction::Disconnect => Control::Link(false),
-                DeviceAction::Eject => Control::Eject,
-            };
-            open()?.control(id, control.clone())?;
-            json!({"id":id,"requested":format!("{control:?}")})
-        }
+        Command::Device { id, action } => match action {
+            DeviceAction::Connect => {
+                open()?.control(id, Control::Link(true))?;
+                json!({"id":id,"requested":"Link(true)"})
+            }
+            DeviceAction::Disconnect => {
+                open()?.control(id, Control::Link(false))?;
+                json!({"id":id,"requested":"Link(false)"})
+            }
+            DeviceAction::Eject => {
+                open()?.control(id, Control::Eject)?;
+                json!({"id":id,"requested":"Eject"})
+            }
+            DeviceAction::UsbList => {
+                let manager = open()?;
+                let saved = manager.get(id)?.config.usb_devices.clone();
+                let attached = manager.attached_usb(id)?;
+                let available: Vec<_> = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                json!({"id": id, "saved": saved, "attached": attached, "available": available})
+            }
+            DeviceAction::UsbAdd { spec, label, pin_port } => {
+                let mut manager = open()?;
+                let mut rule: boxcraft_engine::UsbDevice = spec.parse()?;
+                let trimmed = spec.trim();
+                let exact_id_query = trimmed.split(':').count() == 4;
+                let detected: Vec<_> = boxcraft_engine::devices().into_iter().filter(|d| !d.gpu).collect();
+                let found = detected.iter().find(|d| d.id == trimmed).or_else(|| {
+                    (!exact_id_query).then(|| {
+                        detected.iter().find(|d| {
+                            d.vendor.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&rule.vendor))
+                                && d.product.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&rule.product))
+                        })
+                    })?
+                });
+                if pin_port && rule.bus.is_none() {
+                    let dev = found.ok_or_else(|| {
+                        format!(
+                            "Could not find connected USB device {spec} to pin its bus and port. Supply vendor:product@bus-port explicitly."
+                        )
+                    })?;
+                    let (Some(bus), Some(port)) = (dev.bus, dev.port.clone()) else {
+                        return Err(
+                            format!("USB device {} does not expose a bus/port path on this host.", dev.id).into()
+                        );
+                    };
+                    rule.bus = Some(bus);
+                    rule.port = Some(port);
+                }
+                if let Some(custom_label) = label {
+                    rule.label = custom_label;
+                } else if let Some(dev) = found
+                    && !dev.label.is_empty()
+                {
+                    rule.label = dev
+                        .label
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(boxcraft_engine::UsbDevice::MAX_LABEL_CHARS)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned();
+                }
+                let mut saved = manager.get(id)?.config.usb_devices.clone();
+                saved.push(rule.normalized());
+                manager.set_usb_devices(id, saved)?;
+                json!({"id": id, "saved": manager.get(id)?.config.usb_devices})
+            }
+            DeviceAction::UsbRemove { spec } => {
+                let mut manager = open()?;
+                let target: boxcraft_engine::UsbDevice = spec.parse()?;
+                let mut saved = manager.get(id)?.config.usb_devices.clone();
+                let before = saved.len();
+                saved.retain(|item| {
+                    !(item.vendor.eq_ignore_ascii_case(&target.vendor)
+                        && item.product.eq_ignore_ascii_case(&target.product)
+                        && (target.bus.is_none() || (item.bus == target.bus && item.port == target.port)))
+                });
+                if saved.len() == before {
+                    return Err(format!("Saved USB device {} was not found on this machine.", target.spec()).into());
+                }
+                manager.set_usb_devices(id, saved)?;
+                json!({"id": id, "saved": manager.get(id)?.config.usb_devices})
+            }
+            DeviceAction::UsbClear => {
+                let mut manager = open()?;
+                manager.set_usb_devices(id, Vec::new())?;
+                json!({"id": id, "saved": []})
+            }
+            DeviceAction::UsbAttach { device } => {
+                let attached = open()?.attach_usb(id, &device)?;
+                json!({"id": id, "attached": attached})
+            }
+            DeviceAction::UsbDetach { device } => {
+                let detached = open()?.detach_usb(id, &device)?;
+                json!({"id": id, "detached": detached})
+            }
+        },
         Command::NetworkDelay { id, ms } => {
             open()?.network_delay(id, ms)?;
             json!({"id":id,"network_delay_ms":ms})
@@ -2002,8 +2165,8 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Snapshot { id, action, name, to, description, confirm } => {
             let mut manager = open()?;
-            if description.is_some() && !matches!(action, Snapshot::Describe) {
-                return Err("Only describe takes --description".into());
+            if description.is_some() && !matches!(action, Snapshot::Create | Snapshot::Describe) {
+                return Err("Only create and describe take --description".into());
             }
             if matches!(action, Snapshot::Describe) {
                 if to.is_some() {
@@ -2023,7 +2186,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
                     Snapshot::Delete if confirm => SnapshotAction::Delete,
                     _ => return Err("This operation discards data. Add --confirm to continue.".into()),
                 };
-                manager.snapshot(id, name.as_deref().ok_or("Enter a snapshot name")?, op)?;
+                let name = name.as_deref().ok_or("Enter a snapshot name")?;
+                if let Some(text) = description.as_deref() {
+                    manager.snapshot_with_description(id, name, text)?;
+                } else {
+                    manager.snapshot(id, name, op)?;
+                }
             } else if name.is_some() {
                 return Err("List does not take a snapshot name".into());
             }
@@ -2099,10 +2267,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             }
         }
         Command::Bridges => json!(boxcraft_engine::bridging()),
+        Command::CpuModels => json!(boxcraft_engine::cpu_models()),
         Command::Devices => json!(boxcraft_engine::devices()),
+        Command::PciDevices => json!(boxcraft_engine::pci_devices()?),
         Command::GpuReadiness { steps: false } => json!(boxcraft_engine::gpu_readiness()),
         Command::GpuReadiness { steps: true } => {
-            print!("{}", passthrough_steps(&boxcraft_engine::gpu_readiness()));
+            emit(&passthrough_steps(&boxcraft_engine::gpu_readiness()))?;
             return Ok(None);
         }
         Command::Readiness3d => json!(boxcraft_engine::readiness_3d(true)),
@@ -2112,8 +2282,12 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         }
         Command::Live { id, iso, usb, gpu, emulate_with } => {
             let manager = open()?;
-            let session =
-                manager.live(id, &iso, &boxcraft_engine::Passthrough { usb, gpu }, emulate_with.as_deref())?;
+            let session = manager.live(
+                id,
+                &iso,
+                &boxcraft_engine::Passthrough { usb, gpu, ..Default::default() },
+                emulate_with.as_deref(),
+            )?;
             if (session.emulated() || session.hypervisor_qemu()) && cfg!(target_os = "macos") {
                 let how = if session.emulated() { "under software emulation" } else { "in QEMU on Apple's hypervisor" };
                 eprintln!(

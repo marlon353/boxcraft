@@ -25,6 +25,8 @@ pub struct Preferences {
 #[serde(default)]
 pub struct ActivityPreferences {
     pub interval: ActivityInterval,
+    /// Show CPU history in visible running QEMU guest rows on Linux.
+    pub show_list_cpu: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -629,6 +631,19 @@ mod tests {
         assert_eq!(reloaded.get().json()["machine_settings"]["show_raw"], true);
         reloaded.replace(reloaded.get().reset(Some("machine_settings.show_raw")).unwrap()).unwrap();
         assert_eq!(PreferenceStore::open_at(folder.path()).get().json()["machine_settings"]["show_raw"], false);
+    }
+
+    #[test]
+    fn list_cpu_graph_is_off_for_older_profiles_and_round_trips() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(file(folder.path()), "schema_version = 1\n[new_machines]\nmemory_mib = 512\n").unwrap();
+        let mut store = PreferenceStore::open_at(folder.path());
+        assert_eq!(store.get().json()["activity"]["show_list_cpu"], false);
+        store.replace(store.get().with_text("activity.show_list_cpu", "true").unwrap()).unwrap();
+        let mut reloaded = PreferenceStore::open_at(folder.path());
+        assert_eq!(reloaded.get().json()["activity"]["show_list_cpu"], true);
+        reloaded.replace(reloaded.get().reset(Some("activity.show_list_cpu")).unwrap()).unwrap();
+        assert_eq!(PreferenceStore::open_at(folder.path()).get().json()["activity"]["show_list_cpu"], false);
     }
 
     #[test]
