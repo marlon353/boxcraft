@@ -46,4 +46,11 @@ jobs:
       lint-command: |
         cargo fmt --all --check
         cargo clippy --locked --workspace --all-targets -- -D warnings
+      # The unreached-Rust-file lint reads the app workspace, and `benchmarks/` is its own
+      # workspace (`[[bench]] path = "disk_import.rs"`), so no target in the app reaches that
+      # file. It is unreached on purpose: `cargo bench` inside `benchmarks/` compiles it.
+      # Setting this input replaces the gate's default, so keep the fixtures glob.
+      unreached-rs-allow: |
+        **/fixtures/**
+        benchmarks/disk_import.rs
       command: scripts/ci.sh
