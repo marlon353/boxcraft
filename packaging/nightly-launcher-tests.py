@@ -93,11 +93,23 @@ class LinuxLaunchers(unittest.TestCase):
         app_id = constant("NIGHTLY_APP_ID")
         package = (LINUX / "package.sh").read_text(encoding="utf-8")
         flatpak = (LINUX / "flatpak-bundle.sh").read_text(encoding="utf-8")
-        self.assertIn(f"StartupWMClass={app_id}", package)
-        self.assertIn(f"StartupWMClass={app_id}", flatpak)
+        # The line must name exactly the window's class. A plain substring check would also accept
+        # `nightly-v1`, which is how the two ids drifted apart in #736.
+        self.assertIn(f"StartupWMClass={app_id}|", package)
+        self.assertIn(f"StartupWMClass={app_id}|", flatpak)
+        self.assertNotIn("nightly-v1|", package)
+        self.assertNotIn("nightly-v1|", flatpak)
         # The stable entry keeps its own class, so the two windows never share one.
         stable = (LINUX / "ai.storyteller.boxcraft.desktop").read_text(encoding="utf-8")
         self.assertIn(f"StartupWMClass={constant('APP_ID')}\n", stable)
+
+    def test_the_nightly_desktop_and_appimage_ids_are_the_window_class(self):
+        # The deb/rpm desktop entry and the AppImage id name the same class as the window, so a
+        # running nightly is associated with its icon and its launcher (#736).
+        package = (LINUX / "package.sh").read_text(encoding="utf-8")
+        self.assertIn('NIGHTLY_DESK_ID="$APP_ID.nightly"', package)
+        self.assertIn('APPIMAGE_ID="$APP_ID.nightly"', package)
+        self.assertEqual(f"{constant('APP_ID')}.nightly", constant("NIGHTLY_APP_ID"))
 
     def test_the_flatpak_bundle_id_is_the_nightly_package_id(self):
         flatpak = (LINUX / "flatpak-bundle.sh").read_text(encoding="utf-8")
