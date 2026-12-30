@@ -101,7 +101,7 @@ add_qemu_bundle "$STAGE/usr/lib/boxcraft"
 add_virtio_win "$STAGE/usr/lib/boxcraft"
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 if [[ "$IS_NIGHTLY" = 1 ]]; then
-  sed -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.boxcraft.nightly-v1|' \
+  sed -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.boxcraft.nightly|' \
     "$STAGE/usr/share/applications/$APP_ID.desktop" >"$STAGE/usr/share/applications/$APP_ID.desktop.tmp"
   mv "$STAGE/usr/share/applications/$APP_ID.desktop.tmp" "$STAGE/usr/share/applications/$APP_ID.desktop"
 fi
@@ -181,7 +181,7 @@ if has deb || has rpm; then
   export NFPM_CLI="boxcraft-cli"
   export NFPM_SERVER="boxcraft-server"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
-    NIGHTLY_DESK_ID="$APP_ID.nightly-v1"
+    NIGHTLY_DESK_ID="$APP_ID.nightly"
     export NFPM_NAME="boxcraft-nightly"
     export NFPM_BIN="boxcraft-nightly"
     export NFPM_CLI="boxcraft-nightly-cli"
@@ -284,7 +284,7 @@ if has appimage; then
   cp -R "$STAGE" "$APPDIR"
   mv "$APPDIR/usr/share/doc" "$WORK/doc-unused"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
-    APPIMAGE_ID="$APP_ID.nightly-v1"
+    APPIMAGE_ID="$APP_ID.nightly"
     cat >"$APPDIR/AppRun" <<'APPRUN'
 #!/bin/sh
 # Start the compiled nightly-v1 flavor. A real file, never a symlink to the binary: the flavor
